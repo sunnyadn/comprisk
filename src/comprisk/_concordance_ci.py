@@ -253,6 +253,18 @@ def concordance_index_ci(
     Returns
     -------
     ConcordanceCI
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import concordance_index_ci
+    >>> score = rng.normal(size=200)  # predicted cause-1 risk
+    >>> res = concordance_index_ci(event, time, score, cause=1)
+    >>> bool(res.ci_low <= res.estimate <= res.ci_high)
+    True
     """
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
@@ -294,6 +306,31 @@ def concordance_index_delta_ci(
     Both models are scored on the same subjects and the same IPCW weights, so the
     paired covariance is captured analytically by ``phi_A - phi_B`` -- no shared
     bootstrap resampling needed. This is the inference ``model_compare`` needs.
+
+    Parameters
+    ----------
+    event, time : array-like
+        Event code (0 = censored) and observed time.
+    estimate_a, estimate_b : array-like
+        Predicted risk scores for ``cause`` from models A and B.
+    cause, confidence_level, gmin, tau
+        As in :func:`concordance_index_ci`.
+
+    Returns
+    -------
+    DeltaConcordanceCI
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import concordance_index_delta_ci
+    >>> a, b = rng.normal(size=200), rng.normal(size=200)  # two models' risk scores
+    >>> res = concordance_index_delta_ci(event, time, a, b, cause=1)
+    >>> bool(0.0 <= res.pvalue <= 1.0)
+    True
     """
     time = np.asarray(time, dtype=float)
     w = _ipcw_weights(time, event, cause=cause, gmin=gmin, tau=tau, weight_kwargs=weight_kwargs)

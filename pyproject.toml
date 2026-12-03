@@ -102,10 +102,11 @@ exclude = [
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-testpaths = ["tests"]
+testpaths = ["tests", "src/comprisk"]
 pythonpath = ["."]
 addopts = [
     "-ra",
+    "--doctest-modules",
     "--strict-markers",
     "--strict-config",
     "-m",
@@ -140,6 +141,7 @@ select = [
     "SIM", # flake8-simplify
     "N",   # pep8-naming
     "RUF", # ruff-specific
+    "D1",  # docstrings on the public API (enforced for src/ only, see per-file-ignores)
 ]
 ignore = [
     "E501",  # line too long — formatter handles line length
@@ -149,6 +151,15 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Docstring rules guard the public API in src/; numpy style documents __init__
+# parameters in the class docstring (D107).
+"src/**" = ["D107"]
+"tests/**" = ["D1"]
+"validation/**" = ["D1"]
+"bench/**" = ["D1"]
+"examples/**" = ["D1"]
+"docs/**" = ["D1"]
+"paper/**" = ["D1"]
 # Spike code is short-lived and prioritizes readable Greek/math notation
 # (×, α, β, γ, …) over ASCII conformance. Also exempt SIM115 (open without
 # context manager) for one-shot logging in main().

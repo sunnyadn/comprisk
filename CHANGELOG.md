@@ -13,9 +13,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`calibration_cr` intervals now account for censoring** (pyOpenSci review
+  #340). The per-bin Wilson interval was computed on the raw bin size, so a bin
+  where most subjects were censored before the eval time got the same interval
+  as a fully followed bin. The default interval is now the one R
+  `tidycmprsk::cuminc` reports: the Aalen-Johansen variance on the log(-log)
+  scale, checked against tidycmprsk in CI. It widens with censoring, but can
+  be much too narrow when most of a bin is censored well before the eval time. Intervals change
+  for every bin, including fully followed ones, and are NaN when the observed
+  frequency is 0 or 1. Beyond a bin's last observed time the observed frequency
+  is now NaN too, as in tidycmprsk, instead of the last value carried forward. `ci_method="conservative"` (also `score_cr(calibration_ci_method=...)`)
+  gives Clopper-Pearson limits that count each subject censored before the
+  eval time as no target event for the lower limit and as a target event for
+  the upper limit, and covers that case too. New column `n_at_risk`, the number
+  of bin subjects still under follow-up at the eval time.
+
+- `CumulativeIncidence` returns exactly 1 when every subject has the target
+  event. The running sum used to stop a rounding error short of or past 1
+  (for example 0.9999999999999999 with six events on distinct days, the same
+  value `cmprsk` gives), so the estimate could exceed 1 and the default
+  calibration interval came out as [0, 1] instead of NaN.
+
 ### Changed
 
-- Documentation only; no code or API changes since 0.8.0.
+- `gray_test` parity with `cmprsk` is now checked at 1e-12 in CI (was 1e-9 / 1e-10),
+  and the README row states that tolerance instead of an untested 1e-14.
+- Generative-AI page: states which forest checks run in CI and which are run by
+  the maintainer.
+- Paper: CRAN DOIs for `cmprsk`, `survival` and `riskRegression`.
+- Docstring checks: ruff's `D1` rules now require docstrings on the public API in
+  `src/`, and pytest runs the examples in docstrings (`--doctest-modules`).
+  Every public function now has a runnable example.
 
 ## [0.8.0] — 2026-08-17
 

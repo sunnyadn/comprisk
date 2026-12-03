@@ -2,7 +2,8 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/comprisk.svg)](https://pypi.org/project/comprisk/)
 [![CI](https://github.com/sunnyadn/comprisk/actions/workflows/ci.yml/badge.svg)](https://github.com/sunnyadn/comprisk/actions/workflows/ci.yml)
-[![docs](https://img.shields.io/badge/docs-sunnyadn.github.io%2Fcomprisk-blue)](https://sunnyadn.github.io/comprisk/)
+[![Python versions](https://img.shields.io/pypi/pyversions/comprisk.svg)](https://pypi.org/project/comprisk/)
+[![docs](https://github.com/sunnyadn/comprisk/actions/workflows/docs.yml/badge.svg)](https://sunnyadn.github.io/comprisk/)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.19876282-blue)](https://doi.org/10.5281/zenodo.19876282)
 [![arXiv](https://img.shields.io/badge/arXiv-2607.09431-b31b1b.svg)](https://arxiv.org/abs/2607.09431)
 
@@ -82,7 +83,7 @@ print(fg.coef_, fg.se_)                    # log subdistribution-HRs
 | `PenalizedFineGrayRegression` | LASSO / ridge / EN / MCP / SCAD path | `crrp::crrp()` to ~1e-6 |
 | `CauseSpecificCox` | cause-specific hazard ratios | `survival::coxph()` to 1e-9 |
 | `CumulativeIncidence` | non-parametric Aalen-Johansen CIF | `cmprsk::cuminc()` |
-| `gray_test` | K-sample test for equal CIFs | `cmprsk::cuminc()$Tests` to 1e-14 |
+| `gray_test` | K-sample test for equal CIFs | `cmprsk::cuminc()$Tests` to 1e-12 |
 
 Worked code for every row is in
 [`examples/02_regression_models.ipynb`](examples/02_regression_models.ipynb).

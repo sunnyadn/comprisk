@@ -6,7 +6,7 @@ n_eval_times) CIF probability matrix and returns per-(model, time) AUC
 and Brier with optional bootstrap CIs, plus integrated AUC and IBS.
 :func:`calibration_cr` produces tidy quantile-decile calibration plot
 data — predicted bin midpoint, Aalen-Johansen empirical CIF on bin
-subjects, and per-bin Wilson 95% CI — to feed a facet_wrap-style plot.
+subjects, and a per-bin 95% CI — to feed a facet_wrap-style plot.
 
 References
 ----------
@@ -28,9 +28,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
-from scipy.stats import norm
 
-from comprisk.cumulative_incidence import CumulativeIncidence
+from comprisk.cumulative_incidence import CI_METHODS, _cif_interval
 from comprisk.metrics import _ghat_minus
 
 __all__ = ["ScoreResult", "calibration_cr", "score_cr"]
@@ -56,26 +55,14 @@ class ScoreResult:
         ``score_cr(..., calibration_at=...)`` is supplied. Empty
         DataFrame with the canonical schema otherwise. Columns:
         ``model, times, predicted_decile, observed_freq, lower_ci,
-        upper_ci, bin_n``.
+        upper_ci, bin_n, n_at_risk``.
     """
 
     auc: pd.DataFrame
     brier: pd.DataFrame
     iauc: pd.DataFrame
     ibs: pd.DataFrame
-    calibration: pd.DataFrame = field(
-        default_factory=lambda: pd.DataFrame(
-            columns=[
-                "model",
-                "times",
-                "predicted_decile",
-                "observed_freq",
-                "lower_ci",
-                "upper_ci",
-                "bin_n",
-            ]
-        )
-    )
+    calibration: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=_CALIB_COLS))
 
 
 # ---------------------------------------------------------------------------
@@ -310,25 +297,8 @@ _CALIB_COLS = [
     "lower_ci",
     "upper_ci",
     "bin_n",
+    "n_at_risk",
 ]
-
-
-def _wilson_ci(p_hat: float, n: int, z: float) -> tuple[float, float]:
-    """Wilson score interval for a binomial proportion.
-
-    Implements the textbook formula
-    ``(p̂ + z²/2n ± z · √((p̂(1-p̂) + z²/4n)/n)) / (1 + z²/n)``.
-    Returns ``(NaN, NaN)`` when ``n == 0``. Result is clipped to
-    ``[0, 1]`` to guard against tiny negative excursions from
-    floating-point noise on near-degenerate inputs.
-    """
-    if n <= 0:
-        return float("nan"), float("nan")
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p_hat + z2 / (2.0 * n)) / denom
-    half = z * np.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * n)) / n) / denom
-    return max(0.0, center - half), min(1.0, center + half)
 
 
 def _quantile_bins(p: np.ndarray, n_bins: int) -> np.ndarray:
@@ -351,13 +321,12 @@ def _calibration_one_model(
     eval_times: np.ndarray,
     cause: int,
     n_bins: int,
-    z: float,
+    level: float,
+    ci_method: str,
 ) -> list[dict]:
     """Per-(time, bin) calibration rows for one model."""
     rows: list[dict] = []
-    T = eval_times.size
-    for k in range(T):
-        t = float(eval_times[k])
+    for k, t in enumerate(eval_times.tolist()):
         p_t = probs[:, k]
         bin_id = _quantile_bins(p_t, n_bins)
         for b in range(n_bins):
@@ -365,27 +334,20 @@ def _calibration_one_model(
             bin_count = int(mask.sum())
             if bin_count == 0:
                 continue
-            pred_mean = float(p_t[mask].mean())
-            # Fit AJ on every observed cause within the bin so the
-            # at-risk denominator decrements correctly for competing
-            # events; then read off the requested cause's curve.
-            ci = CumulativeIncidence().fit(time=test_time[mask], event=test_event[mask])
-            curve = ci.curves_.get((None, cause))
-            if curve is None:
-                obs = 0.0
-            else:
-                cif_at, _ = curve.evaluate(np.array([t], dtype=float))
-                obs = float(cif_at[0])
-            lo, hi = _wilson_ci(obs, bin_count, z)
+            bin_time = test_time[mask]
+            obs, lo, hi = _cif_interval(
+                bin_time, test_event[mask], t, cause=cause, level=level, method=ci_method
+            )
             rows.append(
                 {
                     "model": name,
                     "times": t,
-                    "predicted_decile": pred_mean,
+                    "predicted_decile": float(p_t[mask].mean()),
                     "observed_freq": obs,
                     "lower_ci": lo,
                     "upper_ci": hi,
                     "bin_n": bin_count,
+                    "n_at_risk": int(np.count_nonzero(bin_time >= t)),
                 }
             )
     return rows
@@ -400,8 +362,9 @@ def calibration_cr(
     cause: int = 1,
     n_bins: int = 10,
     confidence_level: float = 0.95,
+    ci_method: str = "loglog",
 ) -> pd.DataFrame:
-    """Quantile-decile calibration plot data with per-bin Wilson CI.
+    """Quantile-decile calibration plot data with a per-bin confidence interval.
 
     Tidy / long-form one-call replacement for the R
     ``riskRegression::plotCalibration(method="quantile", q=10)`` block.
@@ -409,8 +372,28 @@ def calibration_cr(
     partitioned into ``n_bins`` quantile bins; per bin the predicted
     midpoint is the bin mean of predicted CIF, the observed frequency is
     the Aalen-Johansen empirical cumulative incidence (cause of interest)
-    fit on the bin's subjects and evaluated at the eval time, and the
-    confidence interval is a textbook Wilson score interval.
+    fit on the bin's subjects and evaluated at the eval time.
+
+    The default interval (``ci_method="loglog"``) is the one R
+    ``tidycmprsk::cuminc`` reports: the Aalen-Johansen variance on the
+    log(-log) scale. It is NaN when the observed frequency is 0 or 1. When the
+    eval time is beyond the last observed time in a bin, the observed
+    frequency and this interval are NaN, as in tidycmprsk.
+
+    The default interval is approximate and pointwise, and assumes censoring
+    independent of the outcome within a bin. It widens with censoring, but
+    when most of a bin is censored well before the eval time it can be much
+    too narrow. The variance changes only at target-event times, so censoring
+    after the last target event does not widen it at all. ``n_at_risk``, the
+    number of bin subjects still followed at the eval time, flags these bins.
+
+    ``ci_method="conservative"`` gives Clopper-Pearson limits that treat each
+    subject censored before the eval time as having no target event (lower
+    limit) or a target event (upper limit). For independent, identically
+    distributed subjects within a bin its coverage is at least
+    ``confidence_level`` for any censoring pattern, and it also gives limits
+    for bins with no target events. It is wide when much of the bin is
+    censored early.
 
     Parameters
     ----------
@@ -428,14 +411,32 @@ def calibration_cr(
         Number of quantile bins per (model, time). Mirrors R's
         ``q`` parameter.
     confidence_level : float, default 0.95
-        Confidence level for the Wilson score interval.
+        Confidence level of the per-bin interval.
+    ci_method : {"loglog", "conservative"}, default "loglog"
+        Per-bin interval, as described above.
 
     Returns
     -------
     pandas.DataFrame
         Long-form, one row per (model, eval_time, bin). Columns:
         ``model, times, predicted_decile, observed_freq, lower_ci,
-        upper_ci, bin_n``. Rows for empty bins are dropped.
+        upper_ci, bin_n, n_at_risk``. ``n_at_risk`` is the number of
+        bin subjects still under follow-up at the eval time. Rows for empty
+        bins are dropped.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import calibration_cr
+    >>> pred = rng.uniform(0, 0.6, (200, 1))  # predicted cause-1 CIF at t = 1
+    >>> calib = calibration_cr({"model": pred}, time, event, np.array([1.0]), n_bins=4)
+    >>> len(calib)
+    4
+    >>> list(calib.columns)
+    ['model', 'times', 'predicted_decile', 'observed_freq', 'lower_ci', 'upper_ci', 'bin_n', 'n_at_risk']
     """
     test_time = np.asarray(test_time, dtype=float)
     test_event = np.asarray(test_event)
@@ -455,8 +456,8 @@ def calibration_cr(
         raise ValueError("n_bins must be >= 2")
     if not (0.0 < confidence_level < 1.0):
         raise ValueError("confidence_level must be in (0, 1)")
-
-    z = float(norm.ppf(0.5 + confidence_level / 2.0))
+    if ci_method not in CI_METHODS:
+        raise ValueError(f"ci_method must be one of {CI_METHODS}, got {ci_method!r}")
 
     rows: list[dict] = []
     for name, arr in predictions.items():
@@ -464,7 +465,17 @@ def calibration_cr(
         if probs.shape != (n, T):
             raise ValueError(f"predictions[{name!r}] shape {probs.shape} != expected ({n}, {T})")
         rows.extend(
-            _calibration_one_model(name, probs, test_time, test_event, eval_times, cause, n_bins, z)
+            _calibration_one_model(
+                name,
+                probs,
+                test_time,
+                test_event,
+                eval_times,
+                cause,
+                n_bins,
+                confidence_level,
+                ci_method,
+            )
         )
     return pd.DataFrame(rows, columns=_CALIB_COLS)
 
@@ -488,6 +499,7 @@ def score_cr(
     random_state: int | None = None,
     calibration_at: Sequence[float] | None = None,
     calibration_n_bins: int = 10,
+    calibration_ci_method: str = "loglog",
 ) -> ScoreResult:
     """Competing-risks time-dep AUC, Brier, IBS, iAUC.
 
@@ -531,10 +543,27 @@ def score_cr(
         ``calibration_at`` must be present in ``eval_times``.
     calibration_n_bins : int, default 10
         Number of quantile bins for the calibration block.
+    calibration_ci_method : {"loglog", "conservative"}, default "loglog"
+        Per-bin interval for the calibration block. See :func:`calibration_cr`.
 
     Returns
     -------
     ScoreResult
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> X = rng.normal(size=(200, 3))
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import CompetingRiskForest, score_cr
+    >>> forest = CompetingRiskForest(n_estimators=20, random_state=0).fit(X[:150], time[:150], event[:150])
+    >>> eval_times = np.array([0.5, 1.0])
+    >>> cif = forest.predict_cif(X[150:], times=eval_times)[:, 0, :]  # cause 1
+    >>> res = score_cr({"forest": cif}, time[150:], event[150:], eval_times, cause=1)
+    >>> list(res.auc.columns[:3])
+    ['model', 'times', 'AUC']
     """
     test_time = np.asarray(test_time, dtype=float)
     test_event = np.asarray(test_event)
@@ -716,6 +745,7 @@ def score_cr(
             cause=cause,
             n_bins=calibration_n_bins,
             confidence_level=confidence_level,
+            ci_method=calibration_ci_method,
         )
 
     return ScoreResult(auc=auc_df, brier=brier_df, iauc=iauc_df, ibs=ibs_df, calibration=calib_df)

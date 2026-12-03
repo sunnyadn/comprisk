@@ -205,6 +205,20 @@ def gray_test(
     Gray, R.J. (1988). "A class of K-sample tests for comparing the
     cumulative incidence of a competing risk." *Annals of Statistics*
     16(3):1141-1154.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import gray_test
+    >>> group = rng.integers(0, 2, 200)
+    >>> res = gray_test(time, event, group, cause=1)
+    >>> res.df
+    1
+    >>> 0.0 <= res.pvalue <= 1.0
+    True
     """
     time_sorted, m_sorted, group_idx_sorted, n_groups = _coerce_inputs(time, event, group, cause)
     unique_times, cause1_count, cause2_count, cens_count = _per_time_counts(

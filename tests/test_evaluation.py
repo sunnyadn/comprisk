@@ -19,7 +19,8 @@ import pandas as pd
 import pytest
 
 from comprisk import ScoreResult, calibration_cr, score_cr
-from comprisk.evaluation import _km_censoring_cr, _trap_mean, _wilson_ci
+from comprisk.cumulative_incidence import _cif_interval
+from comprisk.evaluation import _km_censoring_cr, _quantile_bins, _trap_mean
 
 _FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _PBC_TEST = _FIXTURE_DIR / "pbc_test_data.csv"
@@ -291,6 +292,7 @@ _CAL_COLS = [
     "lower_ci",
     "upper_ci",
     "bin_n",
+    "n_at_risk",
 ]
 
 
@@ -350,49 +352,118 @@ def test_calibration_cr_matches_riskregression_within_1e3():
     assert d_n.max() == 0, f"bin_n mismatch: {d_n.max()}"
 
 
-def test_calibration_cr_wilson_ci_hand_computed():
-    """Hand-computed Wilson 95% CI on a 3-bin synthetic fixture."""
-    rng = np.random.default_rng(7)
-    n_per_bin = 30
-    # Construct predictions in three tight clusters so quantile binning
-    # produces three exactly-equal bins.
-    p = np.concatenate(
-        [
-            rng.uniform(0.05, 0.06, n_per_bin),
-            rng.uniform(0.30, 0.31, n_per_bin),
-            rng.uniform(0.80, 0.81, n_per_bin),
-        ]
-    )
-    # Plant cause-1 event rates per bin: 5/30, 12/30, 24/30. All events
-    # at t=1.0 < eval; no censoring, no competing events.
-    n_event = [5, 12, 24]
-    event = np.concatenate(
-        [np.array([1] * n_event[k] + [0] * (n_per_bin - n_event[k]), dtype=int) for k in range(3)]
-    )
-    time = np.where(event == 1, 1.0, 5.0)  # cause-1 at t=1, censored at t=5
-
+def _one_bin(time, event, t=2.0, ci_method="loglog"):
+    """calibration_cr on a single bin (constant prediction) at one eval time."""
+    pred = np.full((len(time), 1), 0.3)
     df = calibration_cr(
-        {"M": p[:, None]},
-        time,
-        event,
-        np.array([2.0]),
-        cause=1,
-        n_bins=3,
+        {"M": pred},
+        np.asarray(time, float),
+        np.asarray(event),
+        np.array([t]),
+        n_bins=2,
+        ci_method=ci_method,
     )
-    df = df.sort_values("predicted_decile").reset_index(drop=True)
-    # R 4.5.2: prop.test(k, 30, correct = FALSE)$conf.int for k = 5, 12, 24 (Wilson score).
-    wilson_expected = [
-        (0.07336542371848552, 0.3356435050641603),
-        (0.24590628116801858, 0.57679639746677525),
-        (0.62694303586851763, 0.90494892822710127),
-    ]
-    for k, k_event in enumerate(n_event):
-        p_hat = k_event / n_per_bin
-        lo_expected, hi_expected = wilson_expected[k]
-        assert df.loc[k, "observed_freq"] == pytest.approx(p_hat, abs=1e-12)
-        assert df.loc[k, "lower_ci"] == pytest.approx(lo_expected, abs=1e-12)
-        assert df.loc[k, "upper_ci"] == pytest.approx(hi_expected, abs=1e-12)
-        assert df.loc[k, "bin_n"] == n_per_bin
+    assert len(df) == 1
+    return df.iloc[0]
+
+
+_REVIEW_FULL = (np.repeat([1.0, 2.0], [50, 50]), np.repeat([1, 0], [50, 50]))
+_REVIEW_EARLY = (np.repeat([0.5, 1.0, 2.0], [90, 5, 5]), np.repeat([0, 1, 0], [90, 5, 5]))
+
+
+def test_calibration_cr_interval_widens_under_early_censoring():
+    """pyOpenSci review #340, item 1. Same 50% estimate, once with complete
+    follow-up of 100 subjects and once with 90 of 100 censored before any
+    event. The censored bin gets the wider interval tidycmprsk reports
+    (tests/fixtures/cuminc_ci.csv) and only 5 subjects at risk."""
+    full = _one_bin(*_REVIEW_FULL, t=1.5)
+    early = _one_bin(*_REVIEW_EARLY, t=1.5)
+    assert full["observed_freq"] == pytest.approx(0.5, abs=1e-12)
+    assert early["observed_freq"] == pytest.approx(0.5, abs=1e-12)
+    assert full["bin_n"] == early["bin_n"] == 100
+    assert full["n_at_risk"] == 50
+    assert early["n_at_risk"] == 5
+    # tidycmprsk 1.1.2: tidy(cuminc(Surv(time, status) ~ 1), times = 1.5)
+    assert full["lower_ci"] == pytest.approx(0.398131771846238, abs=1e-12)
+    assert full["upper_ci"] == pytest.approx(0.593522454084641, abs=1e-12)
+    assert early["lower_ci"] == pytest.approx(0.16881314293373, abs=1e-12)
+    assert early["upper_ci"] == pytest.approx(0.763322403837439, abs=1e-12)
+
+
+def test_calibration_cr_conservative_interval():
+    """ci_method="conservative": Clopper-Pearson with the 90 early-censored
+    subjects counted as target events for the upper limit (R qbeta values
+    in tests/fixtures/cuminc_ci.csv)."""
+    early = _one_bin(*_REVIEW_EARLY, t=1.5, ci_method="conservative")
+    assert early["observed_freq"] == pytest.approx(0.5, abs=1e-12)
+    assert early["lower_ci"] == pytest.approx(0.0164318791820522, abs=1e-12)
+    assert early["upper_ci"] == pytest.approx(0.983568120817948, abs=1e-12)
+
+
+def test_calibration_cr_matches_cif_interval_per_bin():
+    """Each row is _cif_interval on that bin's subjects: calibration only bins."""
+    rng = np.random.default_rng(3)
+    n = 120
+    time = rng.exponential(2.0, n)
+    event = rng.choice([0, 1, 2], n)
+    pred = rng.uniform(0, 0.6, (n, 2))
+    eval_times = np.array([1.0, 2.0])
+    for method in ("loglog", "conservative"):
+        df = calibration_cr({"M": pred}, time, event, eval_times, n_bins=3, ci_method=method)
+        for k, t in enumerate(eval_times):
+            bins = _quantile_bins(pred[:, k], 3)
+            rows = df[df["times"] == t].sort_values("predicted_decile").reset_index(drop=True)
+            for b in range(3):
+                m = bins == b
+                est, lo, hi = _cif_interval(time[m], event[m], t, method=method)
+                np.testing.assert_allclose(
+                    rows.loc[b, ["observed_freq", "lower_ci", "upper_ci"]].to_numpy(float),
+                    [est, lo, hi],
+                    rtol=0,
+                    atol=0,
+                )
+                assert rows.loc[b, "n_at_risk"] == np.count_nonzero(time[m] >= t)
+
+
+def test_calibration_cr_censoring_after_the_last_event():
+    """One event, then 94 censored before t, 5 followed to t. The
+    Aalen-Johansen variance does not change after the event, so the default
+    interval stays narrow (as in tidycmprsk) and n_at_risk shows that only 5
+    subjects are left. The conservative interval covers the unknown outcomes."""
+    time = np.concatenate([[0.1], np.full(94, 0.5), np.full(5, 5.0)])
+    event = np.array([1] + [0] * 99)
+    row = _one_bin(time, event)
+    assert row["observed_freq"] == pytest.approx(0.01, abs=1e-12)
+    assert row["n_at_risk"] == 5
+    assert row["upper_ci"] < 0.06
+    row = _one_bin(time, event, ci_method="conservative")
+    assert row["upper_ci"] > 0.95
+
+
+def test_calibration_cr_beyond_last_follow_up():
+    """Nobody in the bin is followed to t: the estimate is not identified, so
+    the observed frequency and the default interval are NaN (tidycmprsk gives
+    NA), while the conservative limits stay finite."""
+    time = np.repeat([2.0, 3.0, 2.0, 3.0, 4.0], [10, 10, 5, 15, 20])
+    event = np.repeat([1, 1, 2, 2, 0], [10, 10, 5, 15, 20])
+    row = _one_bin(time, event, t=5.0)
+    assert row["n_at_risk"] == 0
+    assert np.isnan(row["observed_freq"])
+    assert np.isnan(row["lower_ci"]) and np.isnan(row["upper_ci"])
+    row = _one_bin(time, event, t=5.0, ci_method="conservative")
+    assert 0.0 < row["lower_ci"] < row["upper_ci"] < 1.0
+    # At the last observed time the estimate is still reported.
+    assert _one_bin(time, event, t=4.0)["observed_freq"] == pytest.approx(1 / 3)
+
+
+def test_calibration_cr_all_censored_before_t():
+    """No outcome observed: loglog is undefined (NaN), conservative is [0, 1]."""
+    time, event = np.full(20, 0.5), np.zeros(20, dtype=int)
+    row = _one_bin(time, event)
+    assert row["n_at_risk"] == 0
+    assert np.isnan(row["lower_ci"]) and np.isnan(row["upper_ci"])
+    row = _one_bin(time, event, ci_method="conservative")
+    assert (row["lower_ci"], row["upper_ci"]) == (0.0, 1.0)
 
 
 def test_calibration_cr_rejects_invalid_inputs():
@@ -415,6 +486,8 @@ def test_calibration_cr_rejects_invalid_inputs():
         calibration_cr({"M": probs}, time, event, eval_times, confidence_level=1.5)
     with pytest.raises(ValueError, match="shape"):
         calibration_cr({"M": probs[:, :1]}, time, event, eval_times)
+    with pytest.raises(ValueError, match="ci_method"):
+        calibration_cr({"M": probs}, time, event, eval_times, ci_method="wilson")
 
 
 def test_score_cr_calibration_at_populates_result():
@@ -436,8 +509,8 @@ def test_score_cr_calibration_at_populates_result():
     assert sorted(res.calibration["times"].unique().tolist()) == sorted(
         float(d) for d in target_days
     )
-    # Wilson CIs respect lower_ci <= observed_freq <= upper_ci.
-    finite = res.calibration.dropna(subset=["observed_freq"])
+    # Intervals contain the estimate wherever they are defined.
+    finite = res.calibration.dropna(subset=["lower_ci"])
     assert (finite["lower_ci"] <= finite["observed_freq"] + 1e-12).all()
     assert (finite["observed_freq"] <= finite["upper_ci"] + 1e-12).all()
 
@@ -465,15 +538,3 @@ def test_score_cr_no_calibration_returns_empty_calibration_df():
     res = score_cr({"M": probs}, time, event, np.array([1.0, 2.0]))
     assert list(res.calibration.columns) == _CAL_COLS
     assert len(res.calibration) == 0
-
-
-def test_wilson_ci_zero_n_returns_nan():
-    lo, hi = _wilson_ci(0.5, 0, 1.96)
-    assert np.isnan(lo) and np.isnan(hi)
-
-
-def test_wilson_ci_p_zero_clipped():
-    """Wilson CI with p=0 has lower bound at 0 (not negative)."""
-    lo, hi = _wilson_ci(0.0, 30, 1.959963984540054)
-    assert lo == 0.0
-    assert hi > 0

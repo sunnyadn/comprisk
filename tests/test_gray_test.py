@@ -24,8 +24,8 @@ def test_synth_grouped_matches_cmprsk(cause):
         df["group"].to_numpy(),
         cause=cause,
     )
-    assert abs(res.stat - R.stat) < 1e-10
-    assert abs(res.pvalue - R.pv) < 1e-10
+    assert abs(res.stat - R.stat) < 1e-12
+    assert abs(res.pvalue - R.pv) < 1e-12
     assert res.df == int(R.df)
 
 
@@ -40,8 +40,8 @@ def test_follic_clinstg_groups_match_cmprsk(cause):
         df["clinstg"].to_numpy(),
         cause=cause,
     )
-    assert abs(res.stat - R.stat) < 1e-9
-    assert abs(res.pvalue - R.pv) < 1e-9
+    assert abs(res.stat - R.stat) < 1e-12
+    assert abs(res.pvalue - R.pv) < 1e-12
     assert res.df == int(R.df)
 
 

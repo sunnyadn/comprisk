@@ -6,8 +6,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from comprisk import CumulativeIncidence
+from comprisk.cumulative_incidence import _cif_interval
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -140,3 +142,83 @@ def test_restricted_cause_codes_grouped_matches_full():
         f_cif, f_var = full.curves_[(g, 1)].evaluate(grid)
         np.testing.assert_allclose(r_cif, f_cif, atol=1e-12)
         np.testing.assert_allclose(r_var, f_var, atol=1e-12)
+
+
+def _ci_fixture_data(dataset: str, group: str) -> tuple[np.ndarray, np.ndarray]:
+    if dataset == "follic":
+        df = pd.read_csv(FIXTURES_DIR / "cmprsk_follic_data.csv")
+        return df["time"].to_numpy(float), df["status"].to_numpy(int)
+    if dataset == "synth":
+        df = pd.read_csv(FIXTURES_DIR / "cuminc_synth_data.csv")
+        df = df[df["group"] == group]
+        return df["time"].to_numpy(float), df["event"].to_numpy(int)
+    if dataset == "review_full":
+        return np.repeat([1.0, 2.0], [50, 50]), np.repeat([1, 0], [50, 50])
+    if dataset == "review_early":
+        return np.repeat([0.5, 1.0, 2.0], [90, 5, 5]), np.repeat([0, 1, 0], [90, 5, 5])
+    raise KeyError(dataset)
+
+
+_CI_REF = pd.read_csv(FIXTURES_DIR / "cuminc_ci.csv", keep_default_na=False, na_values=["NA"])
+
+
+@pytest.mark.parametrize(
+    "row",
+    _CI_REF.to_dict("records"),
+    ids=lambda r: f"{r['dataset']}{r['group']}-c{r['cause']}-t{r['t']}",
+)
+def test_cif_interval_matches_tidycmprsk(row):
+    """Default interval equals tidycmprsk::tidy(cuminc(...)) conf.low/conf.high
+    (tests/cross_check_cuminc_ci.R); the conservative one equals the R qbeta
+    limits in the same fixture."""
+    time, event = _ci_fixture_data(row["dataset"], row["group"])
+    t, cause = float(row["t"]), int(row["cause"])
+
+    est, lo, hi = _cif_interval(time, event, t, cause=cause)
+    if np.isnan(row["estimate"]):  # t beyond the last observed time
+        assert np.isnan(est)
+    else:
+        assert est == pytest.approx(row["estimate"], abs=1e-9)
+    if np.isnan(row["conf.low"]):
+        assert np.isnan(lo) and np.isnan(hi)
+    else:
+        assert lo == pytest.approx(row["conf.low"], abs=1e-9)
+        assert hi == pytest.approx(row["conf.high"], abs=1e-9)
+
+    est_c, lo_c, hi_c = _cif_interval(time, event, t, cause=cause, method="conservative")
+    np.testing.assert_equal(est_c, est)
+    assert lo_c == pytest.approx(row["cons.low"], abs=1e-9)
+    assert hi_c == pytest.approx(row["cons.high"], abs=1e-9)
+
+
+def test_cif_interval_widens_under_early_censoring():
+    """pyOpenSci review #340, item 1: the same 50% estimate with 90 of 100
+    censored before any event has a much wider interval than with complete
+    follow-up, under both methods."""
+    full = _ci_fixture_data("review_full", "")
+    early = _ci_fixture_data("review_early", "")
+    for method in ("loglog", "conservative"):
+        est_f, lo_f, hi_f = _cif_interval(*full, 1.5, method=method)
+        est_e, lo_e, hi_e = _cif_interval(*early, 1.5, method=method)
+        assert est_f == pytest.approx(0.5) and est_e == pytest.approx(0.5)
+        assert hi_e - lo_e > 2.5 * (hi_f - lo_f)
+
+
+def test_cif_interval_rejects_unknown_method():
+    with pytest.raises(ValueError, match="method"):
+        _cif_interval(np.ones(3), np.ones(3, dtype=int), 1.0, method="wilson")
+
+
+@pytest.mark.parametrize("n", range(2, 12))
+def test_cif_is_exactly_one_when_every_subject_has_the_target_event(n):
+    """Target events on n distinct days: the running sum reaches 1 only up to
+    rounding (cmprsk gives 1.0000000000000002 for n = 5 and 0.9999999999999999
+    for n = 6). The estimate must be exactly 1, so the default interval is NaN
+    rather than [0, 1] or a value above 1."""
+    time, event = np.arange(1.0, n + 1), np.ones(n, dtype=int)
+    est, lo, hi = _cif_interval(time, event, float(n))
+    assert est == 1.0
+    assert np.isnan(lo) and np.isnan(hi)
+    # Censoring before the events does not change this.
+    est, _, _ = _cif_interval(np.append(0.5, time), np.append(0, event), float(n))
+    assert est == 1.0

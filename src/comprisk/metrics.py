@@ -80,6 +80,19 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
     ------
     ValueError
         If ``cause`` is strictly larger than every observed event code.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> X = rng.normal(size=(200, 3))
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import concordance_index_cr
+    >>> score = X[:, 0]  # any risk score, higher meaning earlier cause-1 event
+    >>> c = concordance_index_cr(event, time, score, cause=1)
+    >>> 0.0 <= c <= 1.0
+    True
     """
     event = np.asarray(event)
     time = np.asarray(time, dtype=float)
@@ -270,6 +283,17 @@ def compute_uno_weights(
     -------
     np.ndarray
         ``float64`` array of length ``n``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import compute_uno_weights
+    >>> w = compute_uno_weights(time, event)
+    >>> w.shape, bool(np.all(w >= 0))
+    ((200,), True)
     """
     time = np.asarray(time, dtype=float)
     event = np.asarray(event)
@@ -349,6 +373,19 @@ def concordance_index_uno_cr(
     float
         Concordance value, or ``NaN`` if there are fewer than two
         retained observations or the denominator is zero.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import compute_uno_weights, concordance_index_uno_cr
+    >>> score = rng.normal(size=200)  # predicted cause-1 risk
+    >>> w = compute_uno_weights(time, event)
+    >>> c = concordance_index_uno_cr(event, time, score, cause=1, weights=w)
+    >>> 0.0 <= c <= 1.0
+    True
     """
     event = np.asarray(event)
     time = np.asarray(time, dtype=float)

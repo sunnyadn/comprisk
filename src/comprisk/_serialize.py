@@ -292,7 +292,24 @@ def save_estimator(estimator, path, *, compress: bool = True) -> None:
 
 def load(path):
     """Load an estimator saved with ``estimator.save(path)``; executes no
-    pickled code (JSON metadata plus ``np.load(allow_pickle=False)`` arrays)."""
+    pickled code (JSON metadata plus ``np.load(allow_pickle=False)`` arrays).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> X = rng.normal(size=(200, 3))
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> import os, tempfile
+    >>> from comprisk import CompetingRiskForest, load
+    >>> forest = CompetingRiskForest(n_estimators=10, random_state=0).fit(X, time, event)
+    >>> path = os.path.join(tempfile.mkdtemp(), "forest.comprisk")
+    >>> forest.save(path)
+    >>> restored = load(path)
+    >>> bool(np.array_equal(restored.predict_cif(X[:3]), forest.predict_cif(X[:3])))
+    True
+    """
     with zipfile.ZipFile(path) as zf:
         try:
             meta = json.loads(zf.read("meta.json"))

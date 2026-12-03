@@ -30,6 +30,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.stats import beta, norm
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -148,6 +149,7 @@ def _aalen_johansen_curves(
     acc_bb: dict[int, float] = {k: 0.0 for k in cause_codes}
 
     surv = 1.0  # left-continuous KM survival, S(t-)
+    causes_seen: set[int] = set()
 
     for j in range(n_t):
         y = at_risk[j]
@@ -164,6 +166,14 @@ def _aalen_johansen_curves(
                 cif_running[k] = cif_left[k] + surv_left * d_k / y
         # Update KM survival.
         surv = surv_left * (y - d) / y
+        causes_seen.update(k for k in cause_codes if cause_event_counts[k][j] > 0)
+        if surv == 0.0 and len(causes_seen) == 1:
+            # Everyone is accounted for and every event so far is this cause,
+            # so its CIF is exactly 1. The running sum only reaches 1 up to
+            # rounding (0.9999999999999999 or 1.0000000000000002), which would
+            # put the estimate just inside or outside the [0, 1] boundary.
+            (only,) = causes_seen
+            cif_running[only] = 1.0
 
         # Variance accumulator updates use the post-jump F(t) and S(t).
         for k in cause_codes:
@@ -244,6 +254,18 @@ class CumulativeIncidence:
     competing causes. The estimator is consistent under independent
     right-censoring with discrete or continuous event-time distributions
     (Aalen & Johansen, 1978).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import CumulativeIncidence
+    >>> ci = CumulativeIncidence().fit(time=time, event=event)
+    >>> cif, var = ci.curves_[(None, 1)].evaluate(np.array([0.5, 1.0]))
+    >>> bool(np.all((cif >= 0) & (cif <= 1)))
+    True
     """
 
     def __init__(self, cause_codes: list[int] | None = None) -> None:
@@ -349,3 +371,68 @@ class CumulativeIncidence:
             est[i] = cif_at
             var[i] = var_at
         return est, var
+
+
+CI_METHODS = ("loglog", "conservative")
+
+
+def _cif_interval(
+    time: np.ndarray,
+    event: np.ndarray,
+    t: float,
+    *,
+    cause: int = 1,
+    level: float = 0.95,
+    method: str = "loglog",
+) -> tuple[float, float, float]:
+    """Aalen-Johansen cumulative incidence of ``cause`` at ``t`` with a confidence interval.
+
+    Returns ``(estimate, lower, upper)``.
+
+    ``method="loglog"`` is the interval of R ``tidycmprsk::cuminc``, the method
+    Pintilie (2006) recommends: the Aalen-Johansen variance on the log(-log) scale,
+    ``F ** exp(±z · se / (F · log F))``. It is undefined, and returned as NaN,
+    when the estimate is 0 or 1. The variance changes only at target-event
+    times, so censoring after the last target event before ``t`` does not
+    widen this interval. Beyond the last observed time (``t > max(time)``) the
+    estimate and this interval are NaN, as in ``cmprsk::timepoints``.
+
+    ``method="conservative"`` gives Clopper-Pearson limits on the bin size
+    ``n``. The lower limit counts only the target events observed by ``t``.
+    The upper limit also counts every subject censored before ``t`` as a target
+    event. Each subject's true outcome at ``t`` lies between these two counts,
+    so for independent, identically distributed subjects the coverage is at
+    least ``level`` for any censoring pattern. These limits stay defined beyond
+    the last observed time. The interval is wide when much of the follow-up is
+    censored before ``t``.
+
+    Pintilie, M. (2006). *Competing Risks: A Practical Perspective*. Wiley.
+    https://doi.org/10.1002/9780470870709
+    """
+    if method not in CI_METHODS:
+        raise ValueError(f"method must be one of {CI_METHODS}, got {method!r}")
+    curve = CumulativeIncidence().fit(time=time, event=event).curves_.get((None, cause))
+    est, var = 0.0, 0.0
+    if t > time.max():
+        # No subject is followed to t, so the estimate is not identified.
+        est = float("nan")
+    elif curve is not None:
+        cif_at, var_at = curve.evaluate(np.array([t], dtype=np.float64))
+        est, var = float(cif_at[0]), float(var_at[0])
+    alpha = 1.0 - level
+    if method == "loglog":
+        if not 0.0 < est < 1.0:
+            return est, float("nan"), float("nan")
+        z = float(norm.ppf(1.0 - alpha / 2.0))
+        shift = z * np.sqrt(var) / (est * np.log(est))
+        # A huge shift (estimate near 0 or 1) overflows exp; the limits then
+        # go to 0 and 1, as in R.
+        with np.errstate(over="ignore"):
+            lo, hi = sorted((est ** np.exp(shift), est ** np.exp(-shift)))
+        return est, float(lo), float(hi)
+    n = time.size
+    known = int(np.count_nonzero((event == cause) & (time <= t)))
+    possible = known + int(np.count_nonzero((event == 0) & (time < t)))
+    lo = 0.0 if known == 0 else float(beta.ppf(alpha / 2.0, known, n - known + 1))
+    hi = 1.0 if possible == n else float(beta.ppf(1.0 - alpha / 2.0, possible + 1, n - possible))
+    return est, lo, hi

@@ -216,8 +216,16 @@ print(res.ibs)    # columns: model, IBS, lower, upper
 
 `calibration_cr` returns tidy / long-form calibration-plot data — one row
 per `(model, time, quantile-bin)` with the predicted bin midpoint, the
-Aalen-Johansen empirical CIF on that bin's subjects, and a per-bin Wilson
-confidence interval (the CR-mode analogue of
+Aalen-Johansen empirical CIF on that bin's subjects, and a per-bin
+confidence interval from the Aalen-Johansen variance on the log(-log) scale,
+as in R `tidycmprsk`. It is NaN when the bin's observed frequency is 0 or 1, or
+when no one in the bin is followed to the eval time. It widens with censoring,
+but when most of a bin is censored well before the eval time it can be much too
+narrow, so check `n_at_risk`, the number of bin subjects still followed at the
+eval time. `ci_method="conservative"` gives wider Clopper-Pearson limits whose
+coverage is at least nominal for any censoring pattern when the subjects in a
+bin are independent and identically distributed, including bins with no target
+events (the CR-mode analogue of
 `riskRegression::plotCalibration(method="quantile", q=10)`). It is also
 reachable from `score_cr(..., calibration_at=...)` (which populates
 `res.calibration`).
@@ -228,7 +236,7 @@ from comprisk import calibration_cr
 calib = calibration_cr(
     preds, test_time=tte, test_event=ete, eval_times=eval_times, cause=1, n_bins=10,
 )
-# columns: model, times, predicted_decile, observed_freq, lower_ci, upper_ci, bin_n
+# columns: model, times, predicted_decile, observed_freq, lower_ci, upper_ci, bin_n, n_at_risk
 # feed straight into a facet_wrap-style plot (matplotlib / seaborn / plotnine)
 ```
 

@@ -183,6 +183,22 @@ class CompetingRiskForest(BaseEstimator):
         GPU rewrite is scheduled for v1.1. ``"cuda"`` requires the optional
         ``comprisk[gpu]`` install and is incompatible with
         ``equivalence="rfsrc"`` / ``rng_mode="rfsrc_aligned"``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(0)
+    >>> X = rng.normal(size=(200, 3))
+    >>> time = rng.exponential(1.0, 200)
+    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
+    >>> from comprisk import CompetingRiskForest
+    >>> forest = CompetingRiskForest(n_estimators=20, random_state=0).fit(X, time, event)
+    >>> cif = forest.predict_cif(X[:5])  # cumulative incidence per cause on the time grid
+    >>> cif.shape[:2]
+    (5, 2)
+    >>> risk = forest.predict(X[:5])  # cause-1 risk score, higher means earlier event
+    >>> risk.shape
+    (5,)
     """
 
     def __init__(
@@ -230,6 +246,38 @@ class CompetingRiskForest(BaseEstimator):
         self.device = device
 
     def fit(self, X, time, event=None):
+        """Grow the forest on competing-risks training data.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Covariates. A pandas DataFrame records its column names in
+            ``feature_names_in_``.
+        time : array-like of shape (n_samples,), or structured array
+            Observed follow-up times. For scikit-learn style calls, pass a
+            structured array with ``time`` and ``event`` fields here and
+            leave ``event`` as ``None``.
+        event : array-like of shape (n_samples,), optional
+            Event codes: ``0`` is censoring, ``1..K`` are the competing causes.
+
+        Returns
+        -------
+        self : CompetingRiskForest
+            The fitted forest.
+
+        Examples
+        --------
+        The scikit-learn form takes one structured ``y``:
+
+        >>> import numpy as np
+        >>> from comprisk import CompetingRiskForest, Surv
+        >>> rng = np.random.default_rng(0)
+        >>> X = rng.normal(size=(200, 3))
+        >>> y = Surv.from_arrays(event=rng.integers(0, 3, 200), time=rng.exponential(1.0, 200))
+        >>> forest = CompetingRiskForest(n_estimators=10, random_state=0).fit(X, y)
+        >>> forest.predict(X[:2]).shape
+        (2,)
+        """
         # Dual signature for sklearn drop-in compatibility:
         # - fit(X, time, event): legacy three-positional, two 1-D arrays
         # - fit(X, y) where y is structured with 'time' and 'event' fields:
