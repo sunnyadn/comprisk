@@ -28,8 +28,12 @@ from dataclasses import dataclass
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from comprisk._sklearn_compat import is_structured_survival_y, unpack_structured_y
-from comprisk._validation import record_feature_names, validate_predict_X
+from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
+from comprisk._validation import (
+    record_feature_names,
+    validate_predict_X,
+    warn_if_not_converged,
+)
 
 __all__ = ["FineGrayRegression"]
 
@@ -391,7 +395,7 @@ class _FGState:
     baseline_hazard_increments: np.ndarray  # (n_e,) hazard increments
 
 
-class FineGrayRegression(BaseEstimator):
+class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     """Fine-Gray subdistribution-hazard regression for competing risks.
 
     Fits the proportional subdistribution-hazards model of Fine & Gray
@@ -459,10 +463,10 @@ class FineGrayRegression(BaseEstimator):
     def fit(
         self,
         X,
-        y=None,
         time=None,
         event=None,
         *,
+        y=None,
         cengroup=None,
     ) -> FineGrayRegression:
         """Fit the Fine-Gray model.
@@ -470,13 +474,14 @@ class FineGrayRegression(BaseEstimator):
         Parameters
         ----------
         X : array-like, shape (n_samples, n_features)
+        time : array-like of shape (n_samples,), or structured array
+            Observed times. For the scikit-learn form ``fit(X, y)``, pass a
+            structured array with ``time`` and ``event`` fields here (see
+            :class:`comprisk.Surv`) and leave ``event`` as ``None``.
+        event : array-like of shape (n_samples,), optional
+            Event codes: ``0`` is censoring, ``1..K`` are the competing causes.
         y : structured array, optional
-            ``Surv``-style structured array with ``event`` and ``time``
-            fields. Mutually exclusive with the legacy ``time``/``event``
-            kwargs.
-        time, event : array-like, shape (n_samples,), optional
-            Legacy three-argument form ``fit(X, time=, event=)`` mirroring
-            ``CompetingRiskForest``.
+            The same structured array passed by keyword, ``fit(X, y=...)``.
         cengroup : array-like of int, shape (n_samples,), optional
             Censoring stratum for each subject (``cmprsk`` ``cengroup``).
             ``None`` (default) places all subjects in a single stratum.
@@ -490,7 +495,7 @@ class FineGrayRegression(BaseEstimator):
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
 
-        time_arr, event_arr = self._unpack_y(y, time, event)
+        time_arr, event_arr = resolve_time_event(time, event, y)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
         n = X.shape[0]
@@ -613,6 +618,7 @@ class FineGrayRegression(BaseEstimator):
         self.se_ = np.sqrt(np.maximum(np.diag(var), 0.0))
         self.n_iter_ = int(n_iter)
         self.converged_ = bool(converged)
+        warn_if_not_converged(self)
         self.log_likelihood_ = -float(nll)
         self.log_likelihood_null_ = -float(nll0)
         self.score_ = score
@@ -765,7 +771,12 @@ class FineGrayRegression(BaseEstimator):
         save_estimator(self, path, compress=compress)
 
     def predict(self, X) -> np.ndarray:
-        """Linear predictor ``X @ coef_``."""
+        """Linear predictor ``X @ coef_``, a relative risk score.
+
+        Not an absolute risk: use :meth:`predict_cumulative_incidence` for the
+        cause-specific cumulative incidence. ``CompetingRiskForest.predict``
+        is also a risk score (higher means higher risk), on a different scale.
+        """
         X = validate_predict_X(self, X)
         return X @ self.coef_
 
@@ -801,20 +812,3 @@ class FineGrayRegression(BaseEstimator):
         # F(t|x) = 1 - exp(-Λ̂_0(t) * exp(η))
         F = 1.0 - np.exp(-Lambda_at[None, :] * np.exp(eta)[:, None])
         return F
-
-    def _unpack_y(self, y, time, event) -> tuple[np.ndarray, np.ndarray]:
-        if y is not None and (time is not None or event is not None):
-            raise ValueError(
-                "pass either y= (structured Surv array) or time=, event= keyword args, not both"
-            )
-        if y is None:
-            if time is None or event is None:
-                raise ValueError("must provide y= or both time= and event= keywords")
-            return np.asarray(time), np.asarray(event)
-        if is_structured_survival_y(y):
-            t, e = unpack_structured_y(y)
-            return t, e
-        raise TypeError(
-            "y must be a Surv structured array (event, time fields). "
-            "Use comprisk.Surv.from_arrays(event=..., time=...)."
-        )

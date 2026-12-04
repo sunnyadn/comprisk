@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
+from sklearn.exceptions import ConvergenceWarning
 
 
 def extract_feature_names(X):
@@ -80,6 +81,39 @@ def validate_predict_X(estimator, X):
     return X
 
 
+def check_time(time) -> np.ndarray:
+    """Return ``time`` as a 1-D float64 array of finite, non-negative values."""
+    time = np.asarray(time, dtype=np.float64)
+    if time.ndim != 1:
+        raise ValueError(f"time must be 1-D; got ndim={time.ndim}")
+    if not np.all(np.isfinite(time)):
+        raise ValueError("time contains non-finite values (NaN or inf)")
+    if np.any(time < 0):
+        raise ValueError("time values must be non-negative")
+    return time
+
+
+def check_event_codes(event) -> np.ndarray:
+    """Return ``event`` as int64, rejecting non-integer codes.
+
+    Float arrays are accepted only when every value is a whole number, so a
+    time array passed where the events go (``fit(X, event, time)``) fails
+    here instead of being truncated to integer codes.
+    """
+    event_raw = np.asarray(event)
+    if event_raw.ndim != 1:
+        raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
+    if np.issubdtype(event_raw.dtype, np.floating):
+        if not np.all(event_raw == np.floor(event_raw)):
+            raise ValueError(
+                "event values must be integer-valued; "
+                "were time and event swapped? The order is fit(X, time, event)"
+            )
+    elif not np.issubdtype(event_raw.dtype, np.integer):
+        raise ValueError(f"event must be integer-typed; got dtype={event_raw.dtype}")
+    return event_raw.astype(np.int64)
+
+
 def check_inputs(X, time, event):
     """Validate and canonicalize (X, time, event) for a CR forest fit.
 
@@ -102,38 +136,21 @@ def check_inputs(X, time, event):
     n_causes : int
     """
     X = np.asarray(X, dtype=np.float64)
-    time = np.asarray(time, dtype=np.float64)
-    event_raw = np.asarray(event)
+    time = check_time(time)
+    event = check_event_codes(event)
 
     if X.ndim != 2:
         raise ValueError(f"X must be 2-D; got ndim={X.ndim}")
-    if time.ndim != 1:
-        raise ValueError(f"time must be 1-D; got ndim={time.ndim}")
-    if event_raw.ndim != 1:
-        raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
-
     n = X.shape[0]
     if n == 0:
         raise ValueError("X must have at least one row")
-    if time.shape[0] != n or event_raw.shape[0] != n:
+    if time.shape[0] != n or event.shape[0] != n:
         raise ValueError(
-            f"length mismatch: X has {n} rows, "
-            f"time has {time.shape[0]}, event has {event_raw.shape[0]}"
+            f"length mismatch: X has {n} rows, time has {time.shape[0]}, event has {event.shape[0]}"
         )
 
     if not np.all(np.isfinite(X)):
         raise ValueError("X contains non-finite values (NaN or inf)")
-    if not np.all(np.isfinite(time)):
-        raise ValueError("time contains non-finite values (NaN or inf)")
-    if np.any(time < 0):
-        raise ValueError("time values must be non-negative")
-
-    if np.issubdtype(event_raw.dtype, np.floating):
-        if not np.all(event_raw == np.floor(event_raw)):
-            raise ValueError("event values must be integer-valued")
-    elif not np.issubdtype(event_raw.dtype, np.integer):
-        raise ValueError(f"event must be integer-typed; got dtype={event_raw.dtype}")
-    event = event_raw.astype(np.int64)
     if np.any(event < 0):
         raise ValueError("event codes must be non-negative integers (0=censored)")
 
@@ -149,3 +166,14 @@ def check_inputs(X, time, event):
         )
 
     return X, time, event, n_causes
+
+
+def warn_if_not_converged(estimator) -> None:
+    """Warn when a fitted estimator's ``converged_`` is False."""
+    if not estimator.converged_:
+        warnings.warn(
+            f"{type(estimator).__name__} did not converge in {estimator.max_iter} "
+            "iterations; increase max_iter. converged_ is False.",
+            ConvergenceWarning,
+            stacklevel=3,
+        )

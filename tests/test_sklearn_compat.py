@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.base import BaseEstimator, clone
-from sklearn.exceptions import NotFittedError
+from sklearn.exceptions import ConvergenceWarning, NotFittedError
 from sklearn.model_selection import GridSearchCV, KFold, cross_val_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -384,3 +384,75 @@ def test_check_estimator_failures_are_all_expected(cls):
     unexpected = failed - _TOLERATED_CHECKS
     assert not unexpected, f"{cls.__name__} fails checks it should pass: {sorted(unexpected)}"
     assert len(results) - len(failed) >= _MIN_PASSING_CHECKS
+
+
+@pytest.mark.parametrize(
+    "est",
+    [
+        CompetingRiskForest(n_estimators=3, random_state=0),
+        FineGrayRegression(),
+        CauseSpecificCox(),
+        PenalizedFineGrayRegression(n_lambda=5),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_fit_accepts_every_call_form(est):
+    """Every estimator takes (X, time, event), time=/event= keywords, and a
+    structured y positionally or as y=, with the same result."""
+    X, time, event = _toy_cr(n=150, p=3)
+    y = Surv.from_arrays(event=event, time=time)
+    expected = clone(est).fit(X, time, event).predict(X)
+    for fitted in (
+        clone(est).fit(X, time=time, event=event),
+        clone(est).fit(X, y),
+        clone(est).fit(X, y=y),
+    ):
+        np.testing.assert_array_equal(fitted.predict(X), expected)
+    with pytest.raises(ValueError, match="not both"):
+        clone(est).fit(X, y, event)
+    with pytest.raises(TypeError, match=r"\(X, time, event\)"):
+        clone(est).fit(X, time)
+    with pytest.raises(ValueError, match="integer-valued"):
+        clone(est).fit(X, event, time)  # swapped
+
+
+@pytest.mark.parametrize(
+    "est",
+    [
+        FineGrayRegression(max_iter=1),
+        CauseSpecificCox(max_iter=1),
+        PenalizedFineGrayRegression(max_iter=1, lambdas=[0.001]),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_fit_warns_when_not_converged(est):
+    X, time, event = _toy_cr()
+    with pytest.warns(ConvergenceWarning, match="did not converge"):
+        clone(est).fit(X, time, event)
+
+
+def test_penalized_cv_warns_once_not_per_fold():
+    X, time, event = _toy_cr()
+    est = PenalizedFineGrayRegression(max_iter=1, lambdas=[0.001, 0.0005], cv=3, cv_random_state=0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        est.fit(X, time, event)
+    assert sum(issubclass(w.category, ConvergenceWarning) for w in caught) == 1
+
+
+@pytest.mark.parametrize(
+    "est",
+    [
+        CompetingRiskForest(n_estimators=5, random_state=0),
+        FineGrayRegression(),
+        CauseSpecificCox(),
+        PenalizedFineGrayRegression(n_lambda=5),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_cross_val_score_without_scoring(est):
+    """Every estimator has score(), so cross_val_score needs no scoring= argument."""
+    X, time, event = _toy_cr()
+    y = Surv.from_arrays(event=event, time=time)
+    scores = cross_val_score(est, X, y, cv=KFold(3, shuffle=True, random_state=0))
+    assert scores.shape == (3,) and np.all((scores >= 0) & (scores <= 1))

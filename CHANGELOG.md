@@ -11,6 +11,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [Unreleased]
+
+Responses to pyOpenSci review #340 (reviewer 1).
+
+### Added
+
+- `FineGrayRegression`, `PenalizedFineGrayRegression` and `CauseSpecificCox`
+  accept the forest's positional call `fit(X, time, event)`. All four
+  estimators now have the same `fit(X, time=None, event=None, *, y=None)`
+  slots and share one argument parser, so `fit(X, time, event)`,
+  `fit(X, time=..., event=...)`, `fit(X, y)` and `fit(X, y=...)` work
+  everywhere, and a wrong call gets the same error everywhere.
+- The regression estimators check `time` and `event` as the forest does
+  (finite, non-negative times and integer event codes). Swapped arrays,
+  `fit(X, event, time)`, with fractional times now raise an error that names the
+  expected order instead of truncating the times to event codes.
+- `FineGrayRegression`, `PenalizedFineGrayRegression` and `CauseSpecificCox`
+  have a `score` method (the Wolbers cause-specific C-index of `predict`), so
+  `cross_val_score` works on them without `scoring=`, as the README says.
+- `FineGrayRegression`, `PenalizedFineGrayRegression` (at the selected lambda)
+  and `CauseSpecificCox` emit a `ConvergenceWarning` when the fit stops at
+  `max_iter` (`converged_` is `False`).
+- Tests that run the README's code blocks and that require an Examples section
+  on every public function and estimator.
+- CI tests Python 3.10 to 3.13 on every push to `main` and every pull request
+  (pushes to `main` ran 3.12 only). Python 3.13 classifier. Coverage is
+  uploaded to Codecov, with a README badge.
+
+### Changed
+
+- On the regression estimators `y` is now keyword-only and comes after
+  `time` and `event`. `fit(X, y)` and `fit(X, y=...)` are unchanged. A call
+  that passed `None` positionally for `y`, such as `fit(X, None, time, event)`,
+  must drop the `None`.
+- `predict` docstrings say what each estimator returns and where to get
+  absolute risk.
+- README quickstart builds its own data, with cause-1 risk that depends on
+  `X`, so it runs as copied and prints a meaningful C-index. The regression
+  section says that `predict` is the linear predictor and points to
+  `predict_cumulative_incidence` for absolute risk.
+- `oob_score` and `score` docstrings name the index they compute, the Wolbers
+  cause-specific C-index, and note that OOB importance uses the Uno IPCW index.
+- Paper: DOIs for DeepHit and statsmodels.
+- Removed a stale "v0.1" from the `device` docstring.
+
 ## [0.9.0] — 2026-12-03
 
 ### Fixed

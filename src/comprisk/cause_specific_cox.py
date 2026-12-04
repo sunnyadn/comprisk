@@ -20,8 +20,12 @@ from __future__ import annotations
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from comprisk._sklearn_compat import is_structured_survival_y, unpack_structured_y
-from comprisk._validation import record_feature_names, validate_predict_X
+from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
+from comprisk._validation import (
+    record_feature_names,
+    validate_predict_X,
+    warn_if_not_converged,
+)
 
 __all__ = ["CauseSpecificCox"]
 
@@ -96,7 +100,7 @@ def _cox_breslow_pl(
     return nll, score, info
 
 
-class CauseSpecificCox(BaseEstimator):
+class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
     """Cause-specific Cox proportional-hazards regression.
 
     Fits a Cox PH model with the cause-specific censoring rule: subjects
@@ -148,22 +152,26 @@ class CauseSpecificCox(BaseEstimator):
         self.max_iter = max_iter
         self.gtol = gtol
 
-    def fit(self, X, y=None, time=None, event=None) -> CauseSpecificCox:
+    def fit(self, X, time=None, event=None, *, y=None) -> CauseSpecificCox:
         """Fit cause-specific Cox PH.
 
         Parameters
         ----------
         X : array-like, shape (n_samples, n_features)
+        time : array-like of shape (n_samples,), or structured array
+            Observed times. For the scikit-learn form ``fit(X, y)``, pass a
+            structured array with ``time`` and ``event`` fields here (see
+            :class:`comprisk.Surv`) and leave ``event`` as ``None``.
+        event : array-like of shape (n_samples,), optional
+            Event codes: ``0`` is censoring, ``1..K`` are the competing causes.
         y : structured array, optional
-            ``Surv`` array carrying ``event`` and ``time`` fields.
-        time, event : array-like, optional
-            Legacy three-argument form.
+            The same structured array passed by keyword, ``fit(X, y=...)``.
         """
         record_feature_names(self, X)
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
-        time_arr, event_arr = self._unpack_y(y, time, event)
+        time_arr, event_arr = resolve_time_event(time, event, y)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
         n = X.shape[0]
@@ -218,25 +226,18 @@ class CauseSpecificCox(BaseEstimator):
         self.se_ = np.sqrt(np.maximum(np.diag(inv_info), 0.0))
         self.n_iter_ = int(n_iter)
         self.converged_ = bool(converged)
+        warn_if_not_converged(self)
         self.log_likelihood_ = -float(nll)
         self.log_likelihood_null_ = -float(nll0)
         self.n_features_in_ = X.shape[1]
         return self
 
     def predict(self, X) -> np.ndarray:
-        """Linear predictor ``X @ coef_``."""
+        """Linear predictor ``X @ coef_``, a relative risk score.
+
+        This estimator gives the cause-specific hazard ratio only, not an
+        absolute risk. For cumulative incidence use :class:`FineGrayRegression`
+        or :class:`CompetingRiskForest`.
+        """
         X = validate_predict_X(self, X)
         return X @ self.coef_
-
-    def _unpack_y(self, y, time, event) -> tuple[np.ndarray, np.ndarray]:
-        if y is not None and (time is not None or event is not None):
-            raise ValueError("pass either y= or time=/event= keywords, not both")
-        if y is None:
-            if time is None or event is None:
-                raise ValueError("must provide y= or time=, event= keywords")
-            return np.asarray(time), np.asarray(event)
-        if is_structured_survival_y(y):
-            return unpack_structured_y(y)
-        raise TypeError(
-            "y must be a Surv structured array. Use comprisk.Surv.from_arrays(event=..., time=...)."
-        )

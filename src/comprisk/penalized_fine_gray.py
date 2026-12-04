@@ -60,8 +60,12 @@ from joblib import Parallel, delayed
 from sklearn.base import BaseEstimator, clone
 from sklearn.utils.validation import check_is_fitted
 
-from comprisk._sklearn_compat import is_structured_survival_y, unpack_structured_y
-from comprisk._validation import record_feature_names, validate_predict_X
+from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
+from comprisk._validation import (
+    record_feature_names,
+    validate_predict_X,
+    warn_if_not_converged,
+)
 from comprisk.fine_gray import (
     _baseline_subdist_hazard,
     _build_event_time_grid,
@@ -502,7 +506,7 @@ class _PFGState:
     baseline_cum_hazard: np.ndarray
 
 
-class PenalizedFineGrayRegression(BaseEstimator):
+class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     """Penalized Fine-Gray subdistribution-hazard regression.
 
     Fits the proportional subdistribution-hazards model with a sparsity- or
@@ -668,23 +672,6 @@ class PenalizedFineGrayRegression(BaseEstimator):
 
     # -- input handling -----------------------------------------------------
 
-    @staticmethod
-    def _unpack_y(y, time, event) -> tuple[np.ndarray, np.ndarray]:
-        if y is not None and (time is not None or event is not None):
-            raise ValueError(
-                "pass either y= (structured Surv array) or time=, event= keywords, not both"
-            )
-        if y is None:
-            if time is None or event is None:
-                raise ValueError("must provide y= or both time= and event= keywords")
-            return np.asarray(time), np.asarray(event)
-        if is_structured_survival_y(y):
-            return unpack_structured_y(y)
-        raise TypeError(
-            "y must be a Surv structured array (event, time fields). "
-            "Use comprisk.Surv.from_arrays(event=..., time=...)."
-        )
-
     def _prepare(self, x, time_arr, event_arr, cengroup):
         """Validate / normalize inputs; build the IPCW machinery once.
 
@@ -748,30 +735,13 @@ class PenalizedFineGrayRegression(BaseEstimator):
 
     # -- fit ----------------------------------------------------------------
 
-    def fit(
-        self, X, y=None, *, time=None, event=None, cengroup=None
-    ) -> PenalizedFineGrayRegression:
-        """Fit the penalized Fine-Gray model.
+    def _path(self, X, time_arr, event_arr, cengroup) -> dict:
+        """Fit the coefficient path over the lambda grid.
 
-        Parameters
-        ----------
-        X : array-like, shape (n_samples, n_features)
-        y : structured array, optional
-            ``Surv``-style structured array with ``event`` and ``time``
-            fields. Mutually exclusive with ``time`` / ``event``.
-        time, event : array-like, shape (n_samples,), optional
-            Legacy three-argument form ``fit(X, time=, event=)``.
-        cengroup : array-like of int, shape (n_samples,), optional
-            Censoring stratum for each subject. ``None`` -> single stratum.
-
-        Returns
-        -------
-        self
+        Shared by :meth:`fit` and the cross-validation folds, which need only
+        ``coef_path``. Returns the intermediate arrays :meth:`fit` uses for
+        standard errors, BIC and the baseline hazard.
         """
-        if self.cv is not None and not (isinstance(self.cv, (int, np.integer)) and self.cv >= 2):
-            raise ValueError("cv must be None or an integer >= 2")
-        record_feature_names(self, X)
-        time_arr, event_arr = self._unpack_y(y, time, event)
         prox_kind, alpha, gamma = self._resolve_penalty()
         (
             x,
@@ -783,7 +753,7 @@ class PenalizedFineGrayRegression(BaseEstimator):
             g_at_event_times,
             g_at_subject_times,
         ) = self._prepare(X, time_arr, event_arr, cengroup)
-        n, p = x.shape
+        p = x.shape[1]
         ncg = cengroups.shape[0]
 
         if self.standardize:
@@ -840,6 +810,68 @@ class PenalizedFineGrayRegression(BaseEstimator):
         # Unstandardize.
         coef_path = np.zeros((p, lambdas.shape[0]))
         coef_path[keep] = coef_path_std / scale_keep[:, None]
+        return dict(
+            x=x,
+            x_kept=x_kept,
+            keep=keep,
+            scale_keep=scale_keep,
+            time_arr=time_arr,
+            event_internal=event_internal,
+            cg_index=cg_index,
+            ncg=ncg,
+            event_times=event_times,
+            g_at_event_times=g_at_event_times,
+            g_at_subject_times=g_at_subject_times,
+            prox_kind=prox_kind,
+            gamma=gamma,
+            lambdas=lambdas,
+            coef_path_std=coef_path_std,
+            coef_path=coef_path,
+            n_iter_path=n_iter_path,
+            deviance_path=deviance_path,
+            null_dev=null_dev,
+            conv_flags=conv_flags,
+            last_w=last_w,
+        )
+
+    def fit(
+        self, X, time=None, event=None, *, y=None, cengroup=None
+    ) -> PenalizedFineGrayRegression:
+        """Fit the penalized Fine-Gray model.
+
+        Parameters
+        ----------
+        X : array-like, shape (n_samples, n_features)
+        time : array-like of shape (n_samples,), or structured array
+            Observed times. For the scikit-learn form ``fit(X, y)``, pass a
+            structured array with ``time`` and ``event`` fields here (see
+            :class:`comprisk.Surv`) and leave ``event`` as ``None``.
+        event : array-like of shape (n_samples,), optional
+            Event codes: ``0`` is censoring, ``1..K`` are the competing causes.
+        y : structured array, optional
+            The same structured array passed by keyword, ``fit(X, y=...)``.
+        cengroup : array-like of int, shape (n_samples,), optional
+            Censoring stratum for each subject. ``None`` -> single stratum.
+
+        Returns
+        -------
+        self
+        """
+        if self.cv is not None and not (isinstance(self.cv, (int, np.integer)) and self.cv >= 2):
+            raise ValueError("cv must be None or an integer >= 2")
+        record_feature_names(self, X)
+        time_arr, event_arr = resolve_time_event(time, event, y)
+        path = self._path(X, time_arr, event_arr, cengroup)
+        x, x_kept, keep, scale_keep = path["x"], path["x_kept"], path["keep"], path["scale_keep"]
+        time_arr, event_internal = path["time_arr"], path["event_internal"]
+        cg_index, event_times = path["cg_index"], path["event_times"]
+        g_at_event_times = path["g_at_event_times"]
+        g_at_subject_times = path["g_at_subject_times"]
+        prox_kind, gamma, lambdas = path["prox_kind"], path["gamma"], path["lambdas"]
+        coef_path_std, coef_path = path["coef_path_std"], path["coef_path"]
+        n_iter_path, deviance_path = path["n_iter_path"], path["deviance_path"]
+        null_dev, conv_flags, last_w = path["null_dev"], path["conv_flags"], path["last_w"]
+        n, p = x.shape
         se_path = np.zeros((p, lambdas.shape[0]))
         se_path[keep] = _sandwich_se_path(
             x_kept, coef_path_std, last_w, lambdas, scale_keep, prox_kind, gamma
@@ -883,6 +915,7 @@ class PenalizedFineGrayRegression(BaseEstimator):
         self.lambda_ = float(lambdas[sel])
         self.n_iter_ = int(n_iter_path[sel])
         self.converged_ = bool(conv_flags[sel])
+        warn_if_not_converged(self)
         self.log_likelihood_ = float(-0.5 * deviance_path[sel])
 
         bt, bdl = _baseline_subdist_hazard(
@@ -944,16 +977,16 @@ class PenalizedFineGrayRegression(BaseEstimator):
             if not np.any(event_arr[train] == cause) or not np.any(event_arr[test] == cause):
                 return np.full(n_lambda, np.nan)
             cg_train = None if cengroup_arr is None else cengroup_arr[train]
-            sub = clone(template).fit(
-                x[train], time=time_arr[train], event=event_arr[train], cengroup=cg_train
-            )
+            coef_path = template._path(x[train], time_arr[train], event_arr[train], cg_train)[
+                "coef_path"
+            ]
             test_cause = test & (event_full == cause)
             if not np.any(test_cause):
                 return np.full(n_lambda, np.nan)
             eidx_test = np.searchsorted(event_times_full, time_full[test_cause])
             dev = np.full(n_lambda, np.nan)
             for li in range(n_lambda):
-                eta_full = x @ sub.coef_path_[:, li]
+                eta_full = x @ coef_path[:, li]
                 res = _psh_working(
                     eta_full,
                     time_full,
@@ -983,7 +1016,11 @@ class PenalizedFineGrayRegression(BaseEstimator):
     # -- predict ------------------------------------------------------------
 
     def predict(self, X) -> np.ndarray:
-        """Linear predictor ``X @ coef_`` at the selected ``lambda``."""
+        """Linear predictor ``X @ coef_`` at the selected ``lambda``, a relative risk score.
+
+        Not an absolute risk: use :meth:`predict_cumulative_incidence` for the
+        cause-specific cumulative incidence.
+        """
         check_is_fitted(self, "coef_")
         X = validate_predict_X(self, X)
         return X @ self.coef_

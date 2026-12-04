@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.10", "3.11", "3.12"]') || fromJSON('["3.12"]') }}
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -73,7 +73,16 @@ jobs:
 
       # tests/validation covers the maintainer harness, which users never run.
       - name: Run pytest with coverage
-        run: uv run pytest --cov=comprisk --cov-report=term-missing ${{ runner.os == 'Windows' && '--ignore=tests/validation' || '' }}
+        run: uv run pytest --cov=comprisk --cov-report=term-missing --cov-report=xml ${{ runner.os == 'Windows' && '--ignore=tests/validation' || '' }}
+
+      # One upload is enough for the README badge.
+      - name: Upload coverage to Codecov
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
   # The locked jobs above pin every dependency so an unrelated upstream release
   # cannot break a build that changed nothing. That alone would make us blind:

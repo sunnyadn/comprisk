@@ -8,15 +8,17 @@ array.
 
 This module exposes :class:`Surv` mirroring scikit-survival's API so
 existing sksurv users can pipe their ``y`` straight into comprisk, plus
-:func:`is_structured_survival_y` and :func:`unpack_structured_y` used by
-``CompetingRiskForest.fit`` / ``score`` to dispatch between the
-three-positional-argument legacy form and the sklearn-friendly
-``fit(X, y)`` form.
+:func:`resolve_time_event`, which every estimator's ``fit`` (and the forest's
+``score``) uses to accept ``(X, time, event)``, ``time=`` / ``event=``
+keywords, or the scikit-learn form ``fit(X, y)``.
 """
 
 from __future__ import annotations
 
 import numpy as np
+
+from comprisk._validation import check_event_codes, check_time
+from comprisk.metrics import concordance_index_cr
 
 
 class Surv:
@@ -103,3 +105,41 @@ def unpack_structured_y(y) -> tuple[np.ndarray, np.ndarray]:
             "use the legacy three-argument form fit(X, time, event)."
         )
     return np.asarray(y["time"]), np.asarray(y["event"])
+
+
+def resolve_time_event(time, event, y=None) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(time, event)`` from any supported ``fit`` / ``score`` call.
+
+    Every estimator's ``fit`` has the slots ``(X, time=None, event=None, *, y=None)``.
+    The second positional argument is the time array or, in the scikit-learn
+    form ``fit(X, y)``, a structured array with ``time`` and ``event`` fields.
+    ``y=`` is the same structured array passed by keyword.
+    """
+    if y is not None:
+        if time is not None or event is not None:
+            raise ValueError("pass either a structured y or time and event, not both")
+        time = y
+    if is_structured_survival_y(time):
+        if event is not None:
+            raise ValueError("pass either a structured y or time and event, not both")
+        time, event = unpack_structured_y(time)
+        return check_time(time), check_event_codes(event)
+    if time is None or event is None:
+        raise TypeError(
+            "expected (X, time, event), time= and event= keywords, or a structured array y "
+            "from comprisk.Surv.from_arrays(event=..., time=...)"
+        )
+    return check_time(time), check_event_codes(event)
+
+
+class ConcordanceScoreMixin:
+    """``score`` for the regression estimators, so scikit-learn's default scorer works.
+
+    Returns the Wolbers cause-specific C-index of ``predict(X)`` for the
+    estimator's ``cause``, the same index ``CompetingRiskForest.score`` uses.
+    """
+
+    def score(self, X, time=None, event=None, *, y=None) -> float:
+        """Cause-specific concordance index (Wolbers et al., 2009) of ``predict(X)``."""
+        time, event = resolve_time_event(time, event, y)
+        return float(concordance_index_cr(event, time, self.predict(X), cause=self.cause))

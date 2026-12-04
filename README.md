@@ -2,6 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/comprisk.svg)](https://pypi.org/project/comprisk/)
 [![CI](https://github.com/sunnyadn/comprisk/actions/workflows/ci.yml/badge.svg)](https://github.com/sunnyadn/comprisk/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/sunnyadn/comprisk/graph/badge.svg)](https://codecov.io/gh/sunnyadn/comprisk)
 [![Python versions](https://img.shields.io/pypi/pyversions/comprisk.svg)](https://pypi.org/project/comprisk/)
 [![docs](https://github.com/sunnyadn/comprisk/actions/workflows/docs.yml/badge.svg)](https://sunnyadn.github.io/comprisk/)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.19876282-blue)](https://doi.org/10.5281/zenodo.19876282)
@@ -44,13 +45,22 @@ Python ≥ 3.10. Core deps: numpy, scipy, pandas, joblib, numba, scikit-learn.
 ## Quickstart
 
 ```python
+import numpy as np
 from comprisk import CompetingRiskForest
 
-# event: 0 = censored, k≥1 = cause-k event. Defaults: 100 trees, logrankCR, n_jobs=-1.
+rng = np.random.default_rng(42)
+X = rng.normal(size=(500, 6))                 # (n, p) features
+t1 = rng.exponential(np.exp(-(X[:, 0] + 0.5 * X[:, 1])))  # cause 1, depends on X
+t2 = rng.exponential(2.0, size=500)           # cause 2 (competing)
+tc = rng.exponential(4.0, size=500)           # censoring
+time = np.minimum.reduce([t1, t2, tc])        # (n,) follow-up time
+event = np.where((t1 <= t2) & (t1 <= tc), 1, np.where(t2 <= tc, 2, 0))  # 0 = censored
+
+# Defaults: 100 trees, logrankCR, n_jobs=-1.
 forest = CompetingRiskForest(n_estimators=200, random_state=42).fit(X, time, event)
 
 cif  = forest.predict_cif(X[:5])          # (5, n_causes, n_times) — Aalen-Johansen
-print(forest.oob_score(cause=1))          # honest out-of-bag C-index (no holdout split)
+print(forest.oob_score(cause=1))          # out-of-bag Wolbers cause-specific C-index
 shap, base = forest.shap_values(X[:10])   # exact TreeSHAP (n, p, n_times, n_causes)
 ```
 
@@ -73,9 +83,15 @@ and sparse `X`, which is unsupported — is covered by
 ```python
 from comprisk import FineGrayRegression
 
-fg = FineGrayRegression(cause=1, robust_se=True).fit(X, time=time, event=event)
+fg = FineGrayRegression(cause=1, robust_se=True).fit(X, time, event)
 print(fg.coef_, fg.se_)                    # log subdistribution-HRs
+risk = fg.predict_cumulative_incidence(X[:5], times=[1.0])  # cause-1 absolute risk by t = 1
 ```
+
+`predict` returns a risk score on every estimator: the linear predictor `X @ coef_`
+on the regression models and a cause-1 score on the forest. For absolute risk use
+`predict_cumulative_incidence` (Fine-Gray) or `predict_cif` (forest).
+`CauseSpecificCox` gives hazard ratios only.
 
 | Estimator | Estimates | R parity |
 |---|---|---|

@@ -20,6 +20,7 @@ from comprisk._shap import shap_values as _shap_values_impl
 from comprisk._sklearn_compat import (
     Surv,
     is_structured_survival_y,
+    resolve_time_event,
     unpack_structured_y,
 )
 from comprisk._time_grid import coarsen_time_grid, fit_time_grid
@@ -174,7 +175,7 @@ class CompetingRiskForest(BaseEstimator):
         (SUN-44 tracks the Phase 1d fix). For bit-identity, fit with
         ``samptype="swor", sampsize=1.0``.
     device : {"auto", "cpu", "cuda"}, default="auto"
-        Compute backend for the flat-tree path. In v0.1, ``"auto"`` resolves
+        Compute backend for the flat-tree path. ``"auto"`` resolves
         to ``"cpu"`` — the cuda backend is shipped as a preview and is
         faster only at low feature count (p ≲ 20); at typical clinical
         workloads (p ≈ 58) it is ~1.15x slower than cpu on the same machine
@@ -245,7 +246,7 @@ class CompetingRiskForest(BaseEstimator):
         self.equivalence = equivalence
         self.device = device
 
-    def fit(self, X, time, event=None):
+    def fit(self, X, time=None, event=None, *, y=None):
         """Grow the forest on competing-risks training data.
 
         Parameters
@@ -259,6 +260,8 @@ class CompetingRiskForest(BaseEstimator):
             leave ``event`` as ``None``.
         event : array-like of shape (n_samples,), optional
             Event codes: ``0`` is censoring, ``1..K`` are the competing causes.
+        y : structured array, optional
+            The same structured array passed by keyword, ``fit(X, y=...)``.
 
         Returns
         -------
@@ -278,12 +281,7 @@ class CompetingRiskForest(BaseEstimator):
         >>> forest.predict(X[:2]).shape
         (2,)
         """
-        # Dual signature for sklearn drop-in compatibility:
-        # - fit(X, time, event): legacy three-positional, two 1-D arrays
-        # - fit(X, y) where y is structured with 'time' and 'event' fields:
-        #   sklearn-friendly form, used by cross_val_score / Pipeline / etc.
-        if event is None:
-            time, event = unpack_structured_y(time)
+        time, event = resolve_time_event(time, event, y)
         if self.mode not in ("default", "reference"):
             raise ValueError(f"mode must be 'default' or 'reference'; got {self.mode!r}")
         if self.splitrule not in ("logrankCR", "logrank"):
@@ -576,7 +574,7 @@ class CompetingRiskForest(BaseEstimator):
         return trees, oob_indices
 
     def _select_backend(self) -> str:
-        """Resolve ``device`` to ``'cpu'`` or ``'cuda'``. v0.1: ``auto`` → cpu (see class docstring)."""
+        """Resolve ``device`` to ``'cpu'`` or ``'cuda'``. ``auto`` → cpu (see class docstring)."""
         if self.device == "cuda":
             available, reason = _detect_cuda_cached()
             if not available:
@@ -768,7 +766,7 @@ class CompetingRiskForest(BaseEstimator):
 
             - ``"integrated_chf"`` (default) — sum of cause-specific CHF
               over the training time grid. Mirrors rfSRC's
-              ``predict$predicted[, cause]`` convention. Better Harrell
+              ``predict$predicted[, cause]`` convention. Better Wolbers
               C-index discrimination than ``cif_last`` when many subjects
               share similar end-of-followup CIF but different hazard
               accumulation paths.
@@ -829,32 +827,42 @@ class CompetingRiskForest(BaseEstimator):
         return pred[0] / np.maximum(count, 1)
 
     def oob_score(self, cause: int = 1) -> float:
-        """OOB Harrell C-index on the training set for ``cause``.
+        """Out-of-bag cause-specific concordance index on the training set.
 
-        Computed against the cached training outcomes using the OOB
-        integrated-CHF risk from :meth:`predict_oob_risk`. Requires an OOB
-        set (``samptype="swr"`` or ``"swor"`` with ``sampsize < n``).
+        The index is Wolbers et al. (2009)'s cause-specific C-index (Harrell's C
+        adapted to competing risks, :func:`concordance_index_cr`), computed
+        against the cached training outcomes with the OOB integrated-CHF risk
+        from :meth:`predict_oob_risk`. OOB permutation importance
+        (:meth:`compute_importance` without an evaluation set) scores with the Uno
+        IPCW index instead. Requires an OOB set (``samptype="swr"`` or
+        ``"swor"`` with ``sampsize < n``).
         """
         risk = self.predict_oob_risk(cause=cause)
         time, event = unpack_structured_y(self._y_train_oob_)
         return float(concordance_index_cr(event, time, risk, cause=cause))
 
-    def score(self, X, time, event=None, cause: int = 1, kind: str = "integrated_chf") -> float:
-        """Cause-specific Harrell C-index. ``kind`` forwards to predict_risk.
+    def score(
+        self, X, time=None, event=None, cause: int = 1, kind: str = "integrated_chf", *, y=None
+    ) -> float:
+        """Cause-specific concordance index (Wolbers et al., 2009) of ``predict_risk``.
+
+        The index is :func:`concordance_index_cr`. ``kind`` forwards to
+        :meth:`predict_risk`.
 
         Accepts either the three-positional legacy form ``score(X, time, event)``
         or the sklearn-friendly ``score(X, y)`` where ``y`` is a structured
         array with ``time`` and ``event`` fields (see :class:`comprisk.Surv`).
         """
         check_is_fitted(self, "trees_")
-        if event is None:
-            time, event = unpack_structured_y(time)
+        time, event = resolve_time_event(time, event, y)
         risk = self.predict_risk(X, cause=cause, kind=kind)
         return concordance_index_cr(event, time, risk, cause=cause)
 
     def predict(self, X) -> np.ndarray:
         """sklearn-style alias for ``predict_risk(X, cause=1)``.
 
+        A risk score for cause 1 (higher means higher risk), not a probability.
+        The regression estimators' ``predict`` is a linear predictor instead.
         Returned shape ``(n_samples,)``. The cause-1 default lets comprisk
         slot into ``Pipeline`` / ``cross_val_predict`` without a wrapper;
         for cause-k risk or for CIF / CHF curves, call
