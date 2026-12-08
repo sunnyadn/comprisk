@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
-## [Unreleased]
+## [0.11.0] — 2026-12-08
 
 Responses to pyOpenSci review #340 (reviewer 2, second round), and an audit of
 the same kind of problem across the package.
