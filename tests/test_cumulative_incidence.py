@@ -74,9 +74,10 @@ def test_evaluate_outside_range():
     event = rng.choice([0, 1], size=100)
     ci = CumulativeIncidence().fit(time=time, event=event)
     curve = next(iter(ci.curves_.values()))
-    cif, var = curve.evaluate(np.asarray([-1.0, 1e9]))
+    cif, var = curve.evaluate(np.asarray([-1.0, curve.last_time, 1e9]))
     assert cif[0] == 0 and var[0] == 0  # below first event
-    assert cif[1] == curve.cif[-1]  # above last event
+    assert cif[1] == curve.cif[-1]  # at the last observed time: last jump value
+    assert np.isnan(cif[2]) and np.isnan(var[2])  # beyond follow-up, as cmprsk
 
 
 def test_restricted_cause_codes_matches_full_fit_repro():
@@ -222,3 +223,18 @@ def test_cif_is_exactly_one_when_every_subject_has_the_target_event(n):
     # Censoring before the events does not change this.
     est, _, _ = _cif_interval(np.append(0.5, time), np.append(0, event), float(n))
     assert est == 1.0
+
+
+def test_timepoints_is_nan_beyond_last_follow_up_like_cmprsk():
+    """cmprsk::timepoints returns NA after the last observed time of a group."""
+    time = np.array([1.0, 2.0, 3.0, 4.0, 2.0, 5.0])
+    event = np.array([1, 2, 0, 1, 1, 0])
+    group = np.array(["a", "a", "a", "a", "b", "b"])
+    ci = CumulativeIncidence().fit(time=time, event=event, group=group)
+    est, var = ci.timepoints([3.0, 4.5, 6.0])
+    keys = ci._timepoints_keys_
+    for i, (g, _c) in enumerate(keys):
+        last = 4.0 if g == "a" else 5.0
+        beyond = np.array([3.0, 4.5, 6.0]) > last
+        assert np.all(np.isnan(est[i][beyond])) and np.all(np.isnan(var[i][beyond]))
+        assert np.all(np.isfinite(est[i][~beyond]))

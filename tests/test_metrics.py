@@ -1,9 +1,14 @@
 """Tests for cause-specific concordance index."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from comprisk.metrics import concordance_index_cr
+from comprisk.metrics import concordance_index_cr, concordance_index_uno_cr
+
+# The deprecated weights= path and compute_uno_weights, removed in 0.12.0.
+legacy = pytest.mark.filterwarnings(r"ignore:.*removed in 0\.12\.0:FutureWarning")
 
 
 def test_perfect_ordering_returns_one():
@@ -28,21 +33,15 @@ def test_all_tied_returns_half():
     assert concordance_index_cr(event, time, risk, cause=1) == 0.5
 
 
-def test_no_events_of_cause_returns_half():
-    event = np.array([2, 2, 0, 0])
-    time = np.array([1.0, 2.0, 3.0, 4.0])
-    risk = np.array([0.1, 0.2, 0.3, 0.4])
-    assert concordance_index_cr(event, time, risk, cause=1) == 0.5
-
-
-def test_competing_event_before_index_time_is_incomparable():
-    # Subject 2 has a cause-2 event at t=1, before subject 0's cause-1 at t=3
+def test_competing_event_before_index_time_is_a_comparator():
+    """Wolbers et al. (2014): a subject with a competing event never has the
+    event of interest, so it is compared with every case after it."""
     event = np.array([1, 0, 2])
     time = np.array([3.0, 5.0, 1.0])
-    risk = np.array([0.5, 0.1, 0.9])  # high risk for subject 2 should not count
-    # Only comparable pair is (subject 0 index, subject 1): time 3 < 5 with
-    # risk 0.5 > 0.1, so concordant.
-    assert concordance_index_cr(event, time, risk, cause=1) == 1.0
+    risk = np.array([0.5, 0.1, 0.9])
+    # (0, 1): 3 < 5 and 0.5 > 0.1, concordant. (0, 2): competing at 1 <= 3 and
+    # 0.5 < 0.9, discordant.
+    assert concordance_index_cr(event, time, risk, cause=1) == 0.5
 
 
 def test_random_risk_close_to_half():
@@ -57,26 +56,39 @@ def test_random_risk_close_to_half():
     assert 0.4 < c < 0.6
 
 
-def test_cause_not_in_event_raises():
-    event = np.array([1, 0, 1])
-    time = np.array([1.0, 2.0, 3.0])
-    risk = np.array([0.1, 0.2, 0.3])
-    with pytest.raises(ValueError, match="cause=3"):
-        concordance_index_cr(event, time, risk, cause=3)
+def test_cause_without_events_warns_whatever_the_numbering():
+    """No events of the cause: 0.5 with a warning, for a code above the
+    largest one and for one below it alike (pyOpenSci review #340)."""
+    time = np.array([1.0, 2.0, 3.0, 4.0])
+    risk = np.array([0.1, 0.2, 0.3, 0.4])
+    for event, cause in ((np.array([1, 0, 1, 0]), 2), (np.array([2, 0, 2, 0]), 1)):
+        with pytest.warns(RuntimeWarning, match=f"no events of cause {cause}"):
+            assert concordance_index_cr(event, time, risk, cause=cause) == 0.5
+
+
+def test_rows_with_missing_event_code_are_dropped():
+    time = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    event = np.array([1, 0, 2, 1, 0], dtype=float)
+    risk = np.array([0.9, 0.1, 0.5, 0.6, 0.2])
+    full = concordance_index_uno_cr(event, time, risk, cause=1)
+    with_nan = concordance_index_uno_cr(
+        np.append(event, np.nan), np.append(time, 2.5), np.append(risk, 0.0), cause=1
+    )
+    assert with_nan == full
 
 
 # ---- Uno IPCW weights ----------------------------------------------------
 
 
 def _naive_km_censor_fit(time, event):
-    """Brute-force KM-of-censoring matching rfSRC km_censor_fit
-    (utilities_survival.R:419). At each unique time t_k:
-        d_one_k   = #{i: time[i] == t_k AND event[i] == 1}  (rfSRC's d_death)
-        d_other_k = #{i: time[i] == t_k AND event[i] != 1}  (rfSRC's d_cens)
+    """Brute-force Kaplan-Meier of the censoring distribution. At each unique
+    time t_k, with events first at tied times:
+        d_event_k = #{i: time[i] == t_k AND event[i] != 0}
+        d_cens_k  = #{i: time[i] == t_k AND event[i] == 0}
         n_risk_k  = #{i: time[i] >= t_k}
-    Survivor: surv *= (1 - d_other / (n_risk - d_one))  if d_other > 0.
-    For CR data with cause >= 2, those events go into d_other (lumped with
-    true censoring) — this is rfSRC's convention.
+    Survivor: surv *= (1 - d_cens / (n_risk - d_event)) if d_cens > 0.
+    Competing events are observed outcomes, not censoring (Wolbers et al.
+    2014); randomForestSRC instead counts every code other than 1 as censoring.
     """
     time = np.asarray(time, dtype=float)
     event = np.asarray(event)
@@ -85,11 +97,11 @@ def _naive_km_censor_fit(time, event):
     surv = 1.0
     for k, t_k in enumerate(t_unique):
         n_risk = int((time >= t_k).sum())
-        d_one = int(((time == t_k) & (event == 1)).sum())
-        d_other = int(((time == t_k) & (event != 1)).sum())
-        if d_other > 0:
-            denom = n_risk - d_one
-            surv = 0.0 if denom <= 0 else surv * (1.0 - d_other / denom)
+        d_event = int(((time == t_k) & (event != 0)).sum())
+        d_cens = int(((time == t_k) & (event == 0)).sum())
+        if d_cens > 0:
+            denom = n_risk - d_event
+            surv = 0.0 if denom <= 0 else surv * (1.0 - d_cens / denom)
         G[k] = surv
     return t_unique, G
 
@@ -163,19 +175,18 @@ def _naive_compute_uno_weights(
     return w
 
 
+@legacy
 def test_compute_uno_weights_all_cause_one_yields_unit_weights():
     from comprisk.metrics import compute_uno_weights
 
-    # rfSRC's km_censor_fit treats cause-1 specially (s==1 → "death", removed
-    # first), so all-cause-1 means d_other == 0 everywhere → G stays at 1.
-    # Pure cause-2 or mixed CR would NOT yield unit weights under this
-    # convention (cause-2 is lumped with censoring).
+    # No censoring, so G stays at 1 whatever the causes are.
     time = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
     event = np.array([1, 1, 1, 1, 1])
     w = compute_uno_weights(time, event, gmin="none")
     np.testing.assert_allclose(w, np.ones(5), atol=1e-12)
 
 
+@legacy
 def test_compute_uno_weights_naive_ref_mixed():
     from comprisk.metrics import compute_uno_weights
 
@@ -190,6 +201,7 @@ def test_compute_uno_weights_naive_ref_mixed():
     np.testing.assert_allclose(w_prod, w_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_compute_uno_weights_naive_ref_high_censoring():
     from comprisk.metrics import compute_uno_weights
 
@@ -204,6 +216,7 @@ def test_compute_uno_weights_naive_ref_high_censoring():
     np.testing.assert_allclose(w_prod, w_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_compute_uno_weights_naive_ref_competing_risks():
     from comprisk.metrics import compute_uno_weights
 
@@ -220,6 +233,7 @@ def test_compute_uno_weights_naive_ref_competing_risks():
     np.testing.assert_allclose(w_prod, w_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_compute_uno_weights_gmin_none_disables_gating():
     from comprisk.metrics import compute_uno_weights
 
@@ -234,6 +248,7 @@ def test_compute_uno_weights_gmin_none_disables_gating():
     np.testing.assert_array_equal(w_none, w_zero)
 
 
+@legacy
 def test_compute_uno_weights_eps_keep_for_gated_out():
     from comprisk.metrics import compute_uno_weights
 
@@ -249,6 +264,7 @@ def test_compute_uno_weights_eps_keep_for_gated_out():
     assert (w == eps_keep).any()
 
 
+@legacy
 def test_compute_uno_weights_handles_single_observation():
     from comprisk.metrics import compute_uno_weights
 
@@ -257,6 +273,7 @@ def test_compute_uno_weights_handles_single_observation():
     assert w[0] == 1.0
 
 
+@legacy
 def test_compute_uno_weights_handles_all_censored():
     from comprisk.metrics import compute_uno_weights
 
@@ -379,6 +396,7 @@ def _naive_concordance_index_uno_cr(event, time, estimate, *, cause, weights, ep
     return numer / denom
 
 
+@legacy
 def test_concordance_index_uno_cr_perfect_ranking():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -389,6 +407,7 @@ def test_concordance_index_uno_cr_perfect_ranking():
     assert concordance_index_uno_cr(event, time, risk, cause=1, weights=w) == 1.0
 
 
+@legacy
 def test_concordance_index_uno_cr_anti_ranking():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -399,6 +418,7 @@ def test_concordance_index_uno_cr_anti_ranking():
     assert concordance_index_uno_cr(event, time, risk, cause=1, weights=w) == 0.0
 
 
+@legacy
 def test_concordance_index_uno_cr_all_tied_estimate():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -409,6 +429,7 @@ def test_concordance_index_uno_cr_all_tied_estimate():
     assert concordance_index_uno_cr(event, time, risk, cause=1, weights=w) == 0.5
 
 
+@legacy
 def test_concordance_index_uno_cr_no_events_returns_nan():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -420,6 +441,7 @@ def test_concordance_index_uno_cr_no_events_returns_nan():
     assert np.isnan(c)
 
 
+@legacy
 def test_concordance_index_uno_cr_naive_ref_no_censoring():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -435,6 +457,7 @@ def test_concordance_index_uno_cr_naive_ref_no_censoring():
     np.testing.assert_allclose(c_prod, c_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_concordance_index_uno_cr_naive_ref_mixed_censoring():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -453,6 +476,7 @@ def test_concordance_index_uno_cr_naive_ref_mixed_censoring():
     np.testing.assert_allclose(c_prod, c_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_concordance_index_uno_cr_naive_ref_with_time_ties():
     from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 
@@ -471,6 +495,7 @@ def test_concordance_index_uno_cr_naive_ref_with_time_ties():
     np.testing.assert_allclose(c_prod, c_ref, atol=1e-12, rtol=0)
 
 
+@legacy
 def test_concordance_index_uno_cr_zero_weights_filtered():
     from comprisk.metrics import concordance_index_uno_cr
 
@@ -483,6 +508,7 @@ def test_concordance_index_uno_cr_zero_weights_filtered():
     assert c == 1.0
 
 
+@legacy
 def test_concordance_index_uno_cr_empty_input_returns_nan():
     from comprisk.metrics import concordance_index_uno_cr
 
@@ -494,3 +520,130 @@ def test_concordance_index_uno_cr_empty_input_returns_nan():
         weights=np.array([1.0]),
     )
     assert np.isnan(c)
+
+
+# ---------------------------------------------------------------------------
+# Wolbers et al. (2014) estimator: pec reference and one source for every path
+# ---------------------------------------------------------------------------
+
+_PEC_DATA = Path(__file__).parent / "fixtures" / "pec_cindex_data.csv"
+_PEC_REF = Path(__file__).parent / "fixtures" / "pec_cindex.csv"
+
+
+def _pec_rows():
+    import pandas as pd
+
+    data = pd.read_csv(_PEC_DATA)
+    return data, pd.read_csv(_PEC_REF).to_dict("records")
+
+
+@pytest.mark.parametrize(
+    "row", _pec_rows()[1], ids=lambda r: f"{r['dataset']}-c{r['cause']}-t{r['tau']:.3g}"
+)
+def test_ipcw_cindex_matches_pec(row):
+    """pec::cindex(cause=, cens.model="marginal") from tests/cross_check_pec_cindex.R,
+    on continuous and tied times, tied scores, no censoring and heavy censoring."""
+    data, _ = _pec_rows()
+    d = data[data["dataset"] == row["dataset"]]
+    args = (d["status"].to_numpy(), d["time"].to_numpy(), d["risk"].to_numpy())
+    kwargs = dict(cause=int(row["cause"]), tau=float(row["tau"]))
+    if np.isnan(row["C"]):
+        # pec gives NaN when a case's censoring survival is 0; that case is left out here.
+        with pytest.warns(RuntimeWarning, match="zero estimated censoring survival"):
+            c = concordance_index_uno_cr(*args, **kwargs)
+        assert np.isfinite(c)
+    else:
+        c = concordance_index_uno_cr(*args, **kwargs)
+        assert c == pytest.approx(row["C"], abs=1e-12)
+
+
+def test_cindex_invariant_to_relabelling_causes():
+    """pyOpenSci review #340, reviewer 2: recoding events 1 -> 2 (and cause=1
+    -> cause=2) changes nothing."""
+    data, _ = _pec_rows()
+    d = data[data["dataset"] == "heavy_censoring"]
+    t, e, r = d["time"].to_numpy(), d["status"].to_numpy(), d["risk"].to_numpy()
+    swapped = np.where(e == 1, 2, np.where(e == 2, 1, e))
+    for fn in (
+        lambda ev, c: concordance_index_cr(ev, t, r, cause=c),
+        lambda ev, c: concordance_index_uno_cr(ev, t, r, cause=c),
+    ):
+        assert fn(e, 1) == pytest.approx(fn(swapped, 2), abs=1e-14)
+
+
+def test_no_censoring_ipcw_equals_unweighted():
+    """With nothing censored every weight is 1, so both estimators agree."""
+    data, _ = _pec_rows()
+    d = data[data["dataset"] == "no_censoring"]
+    t, e, r = d["time"].to_numpy(), d["status"].to_numpy(), d["risk"].to_numpy()
+    for cause in (1, 2):
+        assert concordance_index_uno_cr(e, t, r, cause=cause) == pytest.approx(
+            concordance_index_cr(e, t, r, cause=cause), abs=1e-14
+        )
+
+
+def test_crux_four_person_example():
+    """Competing, case, competing, case; scores 0.5, 0.8, 0.9, 0.1: five usable
+    pairs, two concordant (Wolbers 0.40)."""
+    t = np.array([1.0, 2.0, 3.0, 4.0])
+    e = np.array([2, 1, 2, 1])
+    r = np.array([0.5, 0.8, 0.9, 0.1])
+    assert concordance_index_cr(e, t, r, cause=1) == pytest.approx(0.4)
+    assert concordance_index_uno_cr(e, t, r, cause=1) == pytest.approx(0.4)
+
+
+@legacy
+def test_compute_uno_weights_ignore_cause_numbering():
+    """pyOpenSci review #340, reviewer 2: no censoring means unit weights for
+    any mix of causes, and swapping cause codes changes nothing."""
+    from comprisk.metrics import compute_uno_weights
+
+    rng = np.random.default_rng(3)
+    time = rng.exponential(1.0, 200)
+    event = rng.integers(1, 3, 200)
+    np.testing.assert_allclose(compute_uno_weights(time, event, gmin="none"), 1.0, atol=1e-12)
+    event[:40] = 0
+    swapped = np.where(event == 1, 2, np.where(event == 2, 1, event))
+    np.testing.assert_array_equal(
+        compute_uno_weights(time, event), compute_uno_weights(time, swapped)
+    )
+
+
+def test_uno_cr_weights_argument_is_deprecated_but_honoured():
+    """Externally estimated weights must still be used during deprecation:
+    two different weight vectors give two different answers, with a warning."""
+    rng = np.random.default_rng(4)
+    n = 200
+    t = rng.exponential(1.0, n)
+    e = rng.integers(0, 3, n)
+    r = rng.normal(size=n)
+    w1 = np.ones(n)
+    w2 = rng.uniform(0.5, 4.0, n)
+    with pytest.warns(FutureWarning, match="deprecated"):
+        c1 = concordance_index_uno_cr(e, t, r, cause=1, weights=w1)
+    with pytest.warns(FutureWarning):
+        c2 = concordance_index_uno_cr(e, t, r, cause=1, weights=w2)
+    assert c1 != c2
+
+
+def test_case_with_zero_censoring_survival_is_left_out_with_a_warning():
+    """A case at the time where everyone left is censored has an infinite
+    weight: pec returns NaN, comprisk leaves the case out and says so."""
+    time = np.array([1.0, 2.0, 3.0, 3.0, 3.0])
+    event = np.array([1, 2, 1, 0, 0])
+    risk = np.array([0.9, 0.2, 0.5, 0.1, 0.3])
+    with pytest.warns(RuntimeWarning, match="zero estimated censoring survival"):
+        c = concordance_index_uno_cr(event, time, risk, cause=1)
+    assert np.isfinite(c)
+
+
+def test_large_integer_cause_codes_are_not_merged():
+    """Codes above 2**53 stay distinct (no float round trip; pyOpenSci review #340)."""
+    time = np.arange(1.0, 7.0)
+    event = np.array([1, 2, 1, 0, 2, 1], dtype=np.int64)
+    risk = np.array([0.3, 0.9, 0.6, 0.8, 0.5, 0.2])
+    big = np.where(event == 1, 2**53, np.where(event == 2, 2**53 + 1, 0)).astype(np.int64)
+    for fn in (concordance_index_uno_cr, concordance_index_cr):
+        assert fn(big, time, risk, cause=2**53) == pytest.approx(
+            fn(event, time, risk, cause=1), abs=1e-15
+        )

@@ -74,6 +74,11 @@ def _read_array(zf: zipfile.ZipFile, name: str) -> np.ndarray:
         return np.load(f, allow_pickle=False)
 
 
+def _read_optional(zf: zipfile.ZipFile, name: str, present: set[str]) -> np.ndarray | None:
+    """``_read_array``, or ``None`` when an older file does not have the array."""
+    return _read_array(zf, name) if f"arrays/{name}.npy" in present else None
+
+
 def _write_meta(zf: zipfile.ZipFile, meta: dict) -> None:
     info = zipfile.ZipInfo("meta.json", date_time=_ZIP_EPOCH)
     info.compress_type = zf.compression
@@ -156,6 +161,9 @@ def _save_forest(forest, zf: zipfile.ZipFile) -> None:
     for field in _TREE_LEAF_FIELDS:
         _write_array(zf, f"leaf_{field}", np.concatenate([s["leaves"][field] for s in states]))
 
+    if all("leaf_n" in s for s in states):
+        _write_array(zf, "leaf_n", np.concatenate([s["leaf_n"] for s in states]))
+
     # forest-level arrays
     _write_array(zf, "time_grid", forest.time_grid_)
     _write_array(zf, "bin_edges_concat", np.concatenate(list(forest.bin_edges_)))
@@ -199,6 +207,10 @@ def _load_forest(meta: dict, zf: zipfile.ZipFile):
     ):
         leaves[field] = _split(_read_array(zf, f"leaf_{field}"), nnz)
 
+    present = set(zf.namelist())
+    leaf_n = _read_optional(zf, "leaf_n", present)
+    leaf_n = None if leaf_n is None else _split(leaf_n, n_leaves)
+
     trees = []
     for i in range(meta["n_trees"]):
         state = {
@@ -209,6 +221,8 @@ def _load_forest(meta: dict, zf: zipfile.ZipFile):
                 **{field: leaves[field][i] for field in _TREE_LEAF_FIELDS},
             },
         }
+        if leaf_n is not None:
+            state["leaf_n"] = leaf_n[i]
         tree = FlatTree.__new__(FlatTree)
         tree.__setstate__(state)
         trees.append(tree)
@@ -218,9 +232,8 @@ def _load_forest(meta: dict, zf: zipfile.ZipFile):
         _read_array(zf, "bin_edges_concat"), _read_array(zf, "bin_edges_len")
     )
     forest.oob_indices_ = _split(_read_array(zf, "oob_concat"), _read_array(zf, "oob_len"))
-    present = set(zf.namelist())
     for name, attr in _FOREST_OPTIONAL_ARRAYS.items():
-        setattr(forest, attr, _read_array(zf, name) if f"arrays/{name}.npy" in present else None)
+        setattr(forest, attr, _read_optional(zf, name, present))
     return forest
 
 

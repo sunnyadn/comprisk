@@ -22,6 +22,7 @@ event times." *Biometrical Journal* 48(6): 1029-1040.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -29,8 +30,9 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
+from comprisk._validation import check_event_codes, check_time
 from comprisk.cumulative_incidence import CI_METHODS, _cif_interval
-from comprisk.metrics import _ghat_minus
+from comprisk.metrics import _ghat_at, _ghat_minus, _km_censoring_cr
 
 __all__ = ["ScoreResult", "calibration_cr", "score_cr"]
 
@@ -49,7 +51,11 @@ class ScoreResult:
     iauc : pandas.DataFrame
         Columns ``model, iAUC, lower, upper``.
     ibs : pandas.DataFrame
-        Columns ``model, IBS, lower, upper``.
+        Columns ``model, IBS, lower, upper``. IBS is the trapezoidal
+        average of Brier(t) over the eval times where it is defined, divided
+        by the length of that span. riskRegression's ``IBS`` instead
+        integrates from time 0 to each eval time, so the two agree only on the
+        same span.
     calibration : pandas.DataFrame
         Quantile-decile calibration plot data, populated when
         ``score_cr(..., calibration_at=...)`` is supplied. Empty
@@ -68,55 +74,6 @@ class ScoreResult:
 # ---------------------------------------------------------------------------
 # KM-of-censoring under CR with the events-first tie convention
 # ---------------------------------------------------------------------------
-
-
-def _km_censoring_cr(time: np.ndarray, event: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """KM survivor of the censoring distribution under competing risks.
-
-    Treats every observation with ``event != 0`` as a non-censoring
-    "event" (i.e. cause-of-interest *and* competing events both shrink
-    the at-risk set without contributing to the censoring decrement).
-    At a tied time ``t`` the events-first convention places non-
-    censoring events just before ``t``, so the censoring decrement uses
-    ``n_risk - d_event`` in the denominator.
-    """
-    n = len(time)
-    if n == 0:
-        return np.empty(0, dtype=float), np.empty(0, dtype=float)
-
-    order = np.argsort(time, kind="stable")
-    t_sorted = time[order]
-    e_sorted = event[order]
-    is_event = (e_sorted != 0).astype(np.int64)
-    is_cens = (e_sorted == 0).astype(np.int64)
-
-    t_unique, first_idx = np.unique(t_sorted, return_index=True)
-    bounds = np.append(first_idx, n)
-
-    G = np.empty(t_unique.shape[0], dtype=float)
-    surv = 1.0
-    for k in range(t_unique.shape[0]):
-        s, e = int(bounds[k]), int(bounds[k + 1])
-        n_risk = n - s
-        d_event = int(is_event[s:e].sum())
-        c = int(is_cens[s:e].sum())
-        if c > 0:
-            denom = n_risk - d_event
-            surv = 0.0 if denom <= 0 else surv * (1.0 - c / denom)
-        G[k] = surv
-    return t_unique, G
-
-
-def _ghat_at(t_unique: np.ndarray, G: np.ndarray, query: np.ndarray) -> np.ndarray:
-    """Right-continuous KM survivor at each ``query`` time. ``1`` below
-    the first knot; equal to ``G[k]`` for the largest knot ``<= q``."""
-    if t_unique.size == 0:
-        return np.ones(query.shape, dtype=float)
-    idx = np.searchsorted(t_unique, query, side="right")
-    out = np.ones(query.shape, dtype=float)
-    has = idx > 0
-    out[has] = G[idx[has] - 1]
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -160,25 +117,31 @@ def _per_time_auc_brier(
 
     is_known = event != 0
     is_cause = event == cause
+    t_max = time.max()
+
+    # Case-side weight 1/G(T_i^-); guard against zero G_left_T.
+    # Subjects censored before t (event==0 & time<=t) contribute zero.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_GleftT = np.where(G_left_T > 0, 1.0 / G_left_T, 0.0)
 
     for k in range(T):
         t = float(eval_times[k])
+        if t > t_max:
+            break  # nobody is followed to t (eval_times increase)
         p = probs[:, k]
         G_t = float(G_at_eval[k])
-        if not np.isfinite(G_t) or G_t <= 0.0:
-            continue
+        is_cont = time > t
+        has_cont = bool(is_cont.any())
+        if has_cont and not (np.isfinite(G_t) and G_t > 0.0):
+            continue  # 1/G(t) is needed for the subjects still followed
+        # 1/G(t) only weights subjects still followed; with none, G(t) can be 0.
+        G_cont = G_t if has_cont else 1.0
 
         # is_case: experienced cause-of-interest by t
         # is_cont: still at risk past t (event-free past t)
         # is_other_event: experienced any event by t with known status (cases or competing-by-t)
         is_case = is_cause & (time <= t)
-        is_cont = time > t
         is_event_by_t = is_known & (time <= t)
-
-        # Case-side weight 1/G(T_i^-); guard against zero G_left_T.
-        # Subjects censored before t (event==0 & time<=t) contribute zero.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            inv_GleftT = np.where(G_left_T > 0, 1.0 / G_left_T, 0.0)
 
         # ---- IPCW Brier ----
         # Three contribution paths (subjects censored before t are dropped):
@@ -188,7 +151,7 @@ def _per_time_auc_brier(
         is_comp_by_t = is_event_by_t & ~is_cause
         sq_case = np.where(is_case, (1.0 - p) ** 2 * inv_GleftT, 0.0)
         sq_comp = np.where(is_comp_by_t, p**2 * inv_GleftT, 0.0)
-        sq_cont = np.where(is_cont, p**2 / G_t, 0.0)
+        sq_cont = np.where(is_cont, p**2 / G_cont, 0.0)
         brier_out[k] = float(sq_case.sum() + sq_comp.sum() + sq_cont.sum()) / n
 
         # ---- IPCW AUC (Blanche 2013, cumulative-cases / dynamic-controls) ----
@@ -208,7 +171,7 @@ def _per_time_auc_brier(
 
         cont_idx = np.concatenate([cont_surv_idx, cont_comp_idx])
         w_j = np.empty(cont_idx.size, dtype=float)
-        w_j[: cont_surv_idx.size] = 1.0 / G_t
+        w_j[: cont_surv_idx.size] = 1.0 / G_cont
         w_j[cont_surv_idx.size :] = inv_GleftT[cont_comp_idx]
 
         # Sort-based concordance count weighted by w_i, w_j.
@@ -233,15 +196,23 @@ def _per_time_auc_brier(
     return auc_out, brier_out
 
 
-def _trap_mean(times: np.ndarray, vals: np.ndarray) -> float:
-    """Trapezoidal time-average of ``vals`` over ``times`` (NaN-safe).
+def _trap_mean(times: np.ndarray, vals: np.ndarray, window: np.ndarray | None = None) -> float:
+    """Trapezoidal time-average of ``vals`` over ``times``.
 
-    Returns ``NaN`` if fewer than two finite values remain or the time
-    span is zero.
+    Without ``window`` the average runs over the times where ``vals`` is
+    finite. With a boolean ``window`` it runs over exactly those times, and is
+    NaN if any of them is not finite, so averages that share a window are
+    over the same span. Returns ``NaN`` if fewer than two values remain or
+    the time span is zero.
     """
     times = np.asarray(times, dtype=float)
     vals = np.asarray(vals, dtype=float)
-    mask = np.isfinite(vals) & np.isfinite(times)
+    if window is None:
+        mask = np.isfinite(vals) & np.isfinite(times)
+    else:
+        mask = np.asarray(window, dtype=bool)
+        if not np.all(np.isfinite(vals[mask])):
+            return float("nan")
     times = times[mask]
     vals = vals[mask]
     if times.size < 2:
@@ -255,6 +226,22 @@ def _trap_mean(times: np.ndarray, vals: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # Bootstrap workhorse
 # ---------------------------------------------------------------------------
+
+# (per-time label, time-averaged label, ``metrics`` key), in auc/brier order.
+_METRICS = (("AUC", "iAUC", "auc"), ("Brier", "IBS", "brier"))
+
+
+def _pct_interval(boot, lo_q, hi_q, defined=None):
+    """Percentile interval over the replicate axis, ignoring NaN replicates;
+    NaN where every replicate is NaN or where ``defined`` is False."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
+        lo = np.nanpercentile(boot, lo_q, axis=0)
+        hi = np.nanpercentile(boot, hi_q, axis=0)
+    if defined is not None:
+        lo[~defined] = np.nan
+        hi[~defined] = np.nan
+    return lo, hi
 
 
 def _bootstrap_one(
@@ -353,6 +340,48 @@ def _calibration_one_model(
     return rows
 
 
+def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
+    """Validate the inputs ``score_cr`` and ``calibration_cr`` share.
+
+    Times must be finite and non-negative, event codes non-negative integers
+    with 0 for censoring, ``cause`` a positive code (a warning if it never
+    occurs in ``test_event``), and every prediction a finite
+    ``(n_test, n_eval_times)`` matrix.
+    """
+    test_time = check_time(test_time)
+    test_event = check_event_codes(test_event)
+    eval_times = np.asarray(eval_times, dtype=float)
+    n, T = test_time.size, eval_times.size
+    if test_event.size != n:
+        raise ValueError("test_time and test_event must have the same length")
+    if np.any(test_event < 0):
+        raise ValueError("event codes must be non-negative (0 = censored)")
+    if T == 0:
+        raise ValueError("eval_times must be non-empty")
+    if not np.all(np.diff(eval_times) > 0):
+        raise ValueError("eval_times must be strictly increasing")
+    if not predictions:
+        raise ValueError("predictions must contain at least one model")
+    if cause < 1:
+        raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
+    if not np.any(test_event == cause):
+        warnings.warn(
+            f"no events of cause {cause} in test_event; the scores for this cause are not "
+            "informative.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    arrays = {}
+    for name, arr in predictions.items():
+        probs = np.asarray(arr, dtype=float)
+        if probs.shape != (n, T):
+            raise ValueError(f"predictions[{name!r}] shape {probs.shape} != expected ({n}, {T})")
+        if not np.all(np.isfinite(probs)):
+            raise ValueError(f"predictions[{name!r}] contains missing or non-finite values")
+        arrays[name] = probs
+    return arrays, test_time, test_event, eval_times
+
+
 def calibration_cr(
     predictions: Mapping[str, np.ndarray],
     test_time: np.ndarray,
@@ -438,20 +467,9 @@ def calibration_cr(
     >>> list(calib.columns)
     ['model', 'times', 'predicted_decile', 'observed_freq', 'lower_ci', 'upper_ci', 'bin_n', 'n_at_risk']
     """
-    test_time = np.asarray(test_time, dtype=float)
-    test_event = np.asarray(test_event)
-    eval_times = np.asarray(eval_times, dtype=float)
-    n = test_time.size
-    T = eval_times.size
-
-    if test_event.size != n:
-        raise ValueError("test_time and test_event must have the same length")
-    if T == 0:
-        raise ValueError("eval_times must be non-empty")
-    if not np.all(np.diff(eval_times) > 0):
-        raise ValueError("eval_times must be strictly increasing")
-    if not predictions:
-        raise ValueError("predictions must contain at least one model")
+    arrays, test_time, test_event, eval_times = _check_eval_inputs(
+        predictions, test_time, test_event, eval_times, cause
+    )
     if n_bins < 2:
         raise ValueError("n_bins must be >= 2")
     if not (0.0 < confidence_level < 1.0):
@@ -460,10 +478,7 @@ def calibration_cr(
         raise ValueError(f"ci_method must be one of {CI_METHODS}, got {ci_method!r}")
 
     rows: list[dict] = []
-    for name, arr in predictions.items():
-        probs = np.asarray(arr, dtype=float)
-        if probs.shape != (n, T):
-            raise ValueError(f"predictions[{name!r}] shape {probs.shape} != expected ({n}, {T})")
+    for name, probs in arrays.items():
         rows.extend(
             _calibration_one_model(
                 name,
@@ -565,18 +580,10 @@ def score_cr(
     >>> list(res.auc.columns[:3])
     ['model', 'times', 'AUC']
     """
-    test_time = np.asarray(test_time, dtype=float)
-    test_event = np.asarray(test_event)
-    eval_times = np.asarray(eval_times, dtype=float)
-    n = test_time.size
+    arrays, test_time, test_event, eval_times = _check_eval_inputs(
+        predictions, test_time, test_event, eval_times, cause
+    )
     T = eval_times.size
-
-    if test_event.size != n:
-        raise ValueError("test_time and test_event must have the same length")
-    if T == 0:
-        raise ValueError("eval_times must be non-empty")
-    if not np.all(np.diff(eval_times) > 0):
-        raise ValueError("eval_times must be strictly increasing")
 
     metric_set = {m.lower() for m in metrics}
     bad = metric_set - {"auc", "brier"}
@@ -588,16 +595,17 @@ def score_cr(
     if not (0.0 < confidence_level < 1.0):
         raise ValueError("confidence_level must be in (0, 1)")
 
-    if not predictions:
-        raise ValueError("predictions must contain at least one model")
-
-    model_names: list[str] = list(predictions.keys())
-    pred_arrs: list[np.ndarray] = []
-    for name in model_names:
-        arr = np.asarray(predictions[name], dtype=float)
-        if arr.shape != (n, T):
-            raise ValueError(f"predictions[{name!r}] shape {arr.shape} != expected ({n}, {T})")
-        pred_arrs.append(arr)
+    model_names: list[str] = list(arrays)
+    pred_arrs: list[np.ndarray] = list(arrays.values())
+    beyond = eval_times > test_time.max()
+    if beyond.any():
+        warnings.warn(
+            f"eval_times {eval_times[beyond].tolist()} are beyond the last observed time "
+            f"({test_time.max():g}); AUC and Brier are NaN there and iAUC and IBS average "
+            "over the remaining times.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     tu, G = _km_censoring_cr(test_time, test_event)
 
@@ -609,6 +617,22 @@ def score_cr(
         a, b = _per_time_auc_brier(p, test_time, test_event, eval_times, tu, G, cause)
         auc_pt[m] = a
         brier_pt[m] = b
+
+    # iAUC and IBS average over the eval times where the point estimate is
+    # defined (AUC is undefined before the first case). Bootstrap replicates
+    # use the same window, so the interval describes the same average.
+    auc_window = np.isfinite(auc_pt)
+    brier_window = np.isfinite(brier_pt)
+    windows = (auc_window, brier_window)
+    for (label, avg, metric), window in zip(_METRICS, windows, strict=True):
+        undefined = ~window.all(axis=0) & ~beyond
+        if metric in metric_set and undefined.any():
+            warnings.warn(
+                f"{label} is not estimable at eval_times {eval_times[undefined].tolist()}; "
+                f"{avg} averages over the remaining times.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     # Bootstrap CIs
     auc_lo = np.full_like(auc_pt, np.nan)
@@ -635,26 +659,36 @@ def score_cr(
         hi_q = 100.0 * (1.0 - alpha / 2.0)
         auc_b = boot[..., 0]
         brier_b = boot[..., 1]
-        with np.errstate(invalid="ignore"):
-            auc_lo = np.nanpercentile(auc_b, lo_q, axis=0)
-            auc_hi = np.nanpercentile(auc_b, hi_q, axis=0)
-            brier_lo = np.nanpercentile(brier_b, lo_q, axis=0)
-            brier_hi = np.nanpercentile(brier_b, hi_q, axis=0)
+        for (label, avg, metric), vals, window in zip(
+            _METRICS, (auc_b, brier_b), windows, strict=True
+        ):
+            n_short = int((np.isnan(vals) & window).any(axis=(1, 2)).sum())
+            if metric in metric_set and n_short:
+                warnings.warn(
+                    f"In {n_short} of {n_bootstrap} bootstrap replicates {label} could not be "
+                    f"scored at some eval times; they are left out of the {label} interval "
+                    f"at those times and out of the {avg} interval.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        # No interval where the point estimate itself is undefined.
+        auc_lo, auc_hi = _pct_interval(auc_b, lo_q, hi_q, auc_window)
+        brier_lo, brier_hi = _pct_interval(brier_b, lo_q, hi_q, brier_window)
 
         iauc_b = np.array(
-            [[_trap_mean(eval_times, auc_b[b, m]) for m in range(n_m)] for b in range(n_bootstrap)]
-        )
-        ibs_b = np.array(
             [
-                [_trap_mean(eval_times, brier_b[b, m]) for m in range(n_m)]
+                [_trap_mean(eval_times, auc_b[b, m], auc_window[m]) for m in range(n_m)]
                 for b in range(n_bootstrap)
             ]
         )
-        with np.errstate(invalid="ignore"):
-            iauc_lo = np.nanpercentile(iauc_b, lo_q, axis=0)
-            iauc_hi = np.nanpercentile(iauc_b, hi_q, axis=0)
-            ibs_lo = np.nanpercentile(ibs_b, lo_q, axis=0)
-            ibs_hi = np.nanpercentile(ibs_b, hi_q, axis=0)
+        ibs_b = np.array(
+            [
+                [_trap_mean(eval_times, brier_b[b, m], brier_window[m]) for m in range(n_m)]
+                for b in range(n_bootstrap)
+            ]
+        )
+        iauc_lo, iauc_hi = _pct_interval(iauc_b, lo_q, hi_q)
+        ibs_lo, ibs_hi = _pct_interval(ibs_b, lo_q, hi_q)
 
     # Pack DataFrames
     auc_rows = []
@@ -684,7 +718,7 @@ def score_cr(
         iauc_rows.append(
             {
                 "model": name,
-                "iAUC": _trap_mean(eval_times, auc_pt[m]),
+                "iAUC": _trap_mean(eval_times, auc_pt[m], auc_window[m]),
                 "lower": float(iauc_lo[m]),
                 "upper": float(iauc_hi[m]),
             }
@@ -692,7 +726,7 @@ def score_cr(
         ibs_rows.append(
             {
                 "model": name,
-                "IBS": _trap_mean(eval_times, brier_pt[m]),
+                "IBS": _trap_mean(eval_times, brier_pt[m], brier_window[m]),
                 "lower": float(ibs_lo[m]),
                 "upper": float(ibs_hi[m]),
             }

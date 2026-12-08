@@ -30,6 +30,7 @@ from sklearn.base import BaseEstimator
 
 from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
 from comprisk._validation import (
+    recode_censoring,
     record_feature_names,
     validate_predict_X,
     warn_if_not_converged,
@@ -92,6 +93,9 @@ def _km_censoring_left_limit(
         # before that gives G = 1.
         idx = np.searchsorted(u_t, eval_at, side="right") - 1
         G_col = np.where(idx >= 0, G_at_unique[np.clip(idx, 0, None)], 1.0)
+        # Past the stratum's last observed time nobody in it is followed, so
+        # its censoring survival is 0, as in cmprsk::crr.
+        G_col[eval_at > u_t[-1]] = 0.0
         G[:, ki] = G_col
     return G
 
@@ -504,30 +508,23 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if cengroup is None:
             cengroup_arr = np.zeros(n, dtype=np.int64)
         else:
-            cengroup_arr = np.asarray(cengroup, dtype=np.int64)
+            cengroup_arr = np.asarray(cengroup)  # any labels; strata by np.unique
             if cengroup_arr.shape[0] != n:
                 raise ValueError("cengroup length must match X")
 
-        # Normalise event coding: censored subjects must be event == 0
-        # internally for the IPCW reweighting. cmprsk uses cencode=0 by
-        # default; if the user passes a different cencode, remap.
-        event_internal = event_arr.copy()
-        if self.cencode != 0:
-            cens_mask = event_arr == self.cencode
-            event_internal[event_arr == 0] = -999  # avoid collision
-            event_internal[cens_mask] = 0
+        event_internal, cause = recode_censoring(event_arr, self.cause, self.cencode)
 
         # Index cengroups 0..ncg-1
         cgs = np.unique(cengroup_arr)
         cg_index = np.searchsorted(cgs, cengroup_arr)
 
-        if not np.any(event_internal == self.cause):
+        if not np.any(event_internal == cause):
             raise ValueError(
                 f"no subjects have event == cause ({self.cause}); "
                 f"unique events seen: {sorted(np.unique(event_arr).tolist())}"
             )
 
-        event_times = _build_event_time_grid(time_arr, event_internal, self.cause)
+        event_times = _build_event_time_grid(time_arr, event_internal, cause)
         if event_times.size == 0:
             raise ValueError("no positive-time cause-of-interest events; cannot fit")
 
@@ -552,7 +549,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             time_arr,
             event_internal,
             cengroup_arr,
-            self.cause,
+            cause,
             cg_index,
             G_at_event_times,
             G_at_subject_times,
@@ -582,6 +579,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                 G_at_event_times,
                 G_at_subject_times,
                 inv_info,
+                cause,
             )
         else:
             var = inv_info
@@ -593,7 +591,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             time_arr,
             event_internal,
             cg_index,
-            self.cause,
+            cause,
             event_times,
             G_at_event_times,
             G_at_subject_times,
@@ -607,7 +605,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             time_arr,
             event_internal,
             cg_index,
-            self.cause,
+            cause,
             event_times,
             G_at_event_times,
             G_at_subject_times,
@@ -646,6 +644,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         G_at_event_times: np.ndarray,
         G_at_subject_times: np.ndarray,
         inv_info: np.ndarray,
+        cause: int,
     ) -> np.ndarray:
         """Geskus-style per-subject score-residual cluster sandwich.
 
@@ -673,7 +672,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         idx_e_asc = np.searchsorted(t_asc, event_times, side="left")
         S0 = r_rev_p[idx_e_asc].astype(np.float64)
         S1 = Xr_rev_p[idx_e_asc].astype(np.float64)
-        is_competing = (event != self.cause) & (event != 0)
+        is_competing = (event != cause) & (event != 0)
         for k in range(ncg):
             mask = is_competing & (cg_index == k)
             if not np.any(mask):
@@ -700,7 +699,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         s1_over_s0 = S1 / S0[:, None]
 
         # dN_i (cause events) per subject.
-        is_cause = event == self.cause
+        is_cause = event == cause
         eidx_for_event = np.searchsorted(event_times, time[is_cause])
 
         # Score residual per subject:

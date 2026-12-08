@@ -9,6 +9,7 @@ from comprisk._hist_splits import (
     _best_split_in_feature,
     _best_split_in_feature_lr,
     _node_histograms,
+    find_best_split_hist,
     find_best_split_hist_batched,
 )
 
@@ -39,17 +40,19 @@ def _legacy_best(
     mtry = X_binned.shape[1]
     selected = np.arange(mtry, dtype=np.int64)
     bin_sub = np.ascontiguousarray(X_binned[:, selected])
-    event_hist, at_risk = _node_histograms(bin_sub, t_idx, event, n_bins, n_causes, n_time_bins)
+    event_hist, at_risk, n_bin = _node_histograms(
+        bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
+    )
     mask = np.ones(n_bins - 1, dtype=np.bool_)
     best_f, best_b, best_s = -1, 0, 0.0
     for f in range(mtry):
         if splitrule == "logrankCR":
             bi, st = _best_split_in_feature(
-                event_hist[f], at_risk[f], X_binned.shape[0], min_samples_leaf, mask
+                event_hist[f], at_risk[f], n_bin[f], min_samples_leaf, mask
             )
         else:
             bi, st = _best_split_in_feature_lr(
-                event_hist[f], at_risk[f], X_binned.shape[0], min_samples_leaf, cause, mask
+                event_hist[f], at_risk[f], n_bin[f], min_samples_leaf, cause, mask
             )
         if st > best_s:
             best_s, best_b, best_f = st, int(bi), f
@@ -145,7 +148,6 @@ def test_batched_all_false_mask_returns_minus_one() -> None:
 
 def test_find_best_split_hist_use_batched_matches_legacy() -> None:
     """Full-path dispatcher: use_batched=True should agree with use_batched=False on the same inputs."""
-    from comprisk._hist_splits import find_best_split_hist
 
     rng = np.random.default_rng(3)
     n, p = 1500, 8
@@ -190,3 +192,30 @@ def test_find_best_split_hist_use_batched_matches_legacy() -> None:
     assert f_new == f_leg
     assert b_new == b_leg
     assert abs(s_new - s_leg) / max(abs(s_leg), 1e-12) < 1e-8
+
+
+@pytest.mark.parametrize("use_batched", [False, True])
+@pytest.mark.parametrize("splitrule", ["logrankCR", "logrank"])
+def test_min_samples_leaf_counts_subjects_censored_before_first_grid_time(use_batched, splitrule):
+    """A subject censored before the first grid time (t_idx = -1) is at risk
+    nowhere but is still in the node, so it counts toward min_samples_leaf on
+    the side it falls. Bin 0: three such subjects and one early event. Bin 1:
+    four later events. The 4 / 4 split is legal at min_samples_leaf=4."""
+    X_binned = np.array([[0]] * 4 + [[1]] * 4, dtype=np.uint8)
+    t_idx = np.array([-1, -1, -1, 0, 1, 1, 1, 1], dtype=np.int32)
+    event = np.array([0, 0, 0, 1, 1, 1, 1, 1], dtype=np.int64)
+    f, b, s = find_best_split_hist(
+        X_binned,
+        t_idx,
+        event,
+        np.array([0], dtype=np.int64),
+        2,
+        1,
+        2,
+        4,
+        splitrule=splitrule,
+        cause=1,
+        use_batched=use_batched,
+    )
+    assert (f, b) == (0, 0)
+    assert s > 0.0

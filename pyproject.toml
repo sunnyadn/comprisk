@@ -160,7 +160,6 @@ ignore = [
 "bench/**" = ["D1"]
 "examples/**" = ["D1"]
 "docs/**" = ["D1"]
-"paper/**" = ["D1"]
 # Spike code is short-lived and prioritizes readable Greek/math notation
 # (×, α, β, γ, …) over ASCII conformance. Also exempt SIM115 (open without
 # context manager) for one-shot logging in main().

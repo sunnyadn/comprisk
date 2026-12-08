@@ -347,3 +347,72 @@ def test_shap_repeated_calls_are_identical():
     sa2, ba2 = f.shap_values(X, time_aggregate="sum")
     assert np.array_equal(sa1, sa2)
     assert np.array_equal(ba1, ba2)
+
+
+def _early_censored_cr(seed=0, n=300):
+    """Competing-risks data where 30% of subjects are censored before the
+    first event time, so they are never in any risk set."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 4))
+    time = rng.exponential(1.0, n) + 0.5
+    event = rng.integers(1, 3, n)
+    early = rng.random(n) < 0.3
+    time[early] = rng.uniform(0.0, 0.4, early.sum())
+    event[early] = 0
+    return X, time, event
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{}, {"mode": "reference"}, {"equivalence": "rfsrc"}],
+    ids=["default", "reference", "rfsrc"],
+)
+def test_shap_cover_counts_every_in_bag_sample(kw):
+    """The SHAP cover of a tree's root is its in-bag sample size, including
+    subjects censored before the first event time (never at risk)."""
+    from comprisk._shap import _get_flat_and_leaf_counts
+
+    X, time, event = _early_censored_cr()
+    f = CompetingRiskForest(n_estimators=4, random_state=0, **kw).fit(X, time, event)
+    for tree in f.trees_:
+        _, leaf_counts = _get_flat_and_leaf_counts(tree)
+        assert leaf_counts.sum() == f._resolved_sampsize_
+
+
+def test_flat_tree_leaf_n_counts_in_bag_rows_per_leaf():
+    """leaf_n is the number of in-bag rows (with multiplicity) that descend
+    into each leaf, so the SHAP base is the in-bag mean of the tree's CIF."""
+    from comprisk._flat_tree_builder import build_flat_tree
+    from comprisk._shap import _base_value, _compute_node_covers
+    from comprisk._tree_flat import predict_leaf_indices
+
+    rng = np.random.default_rng(1)
+    n, n_bins, n_time = 400, 16, 20
+    Xb = rng.integers(0, n_bins, size=(n, 5), dtype=np.uint8)
+    t_idx = rng.integers(-1, n_time, size=n).astype(np.int32)  # -1: censored before the grid
+    event = np.where(t_idx < 0, 0, rng.integers(0, 3, size=n)).astype(np.int64)
+    boot = rng.choice(n, size=n, replace=True).astype(np.int32)
+    flat = build_flat_tree(
+        Xb,
+        t_idx,
+        t_idx,
+        event,
+        bootstrap_indices=boot,
+        n_bins=n_bins,
+        n_causes=2,
+        n_time_bins_split=n_time,
+        n_time_bins_full=n_time,
+        max_features=3,
+        seed=0,
+    )
+    leaves = predict_leaf_indices(flat, Xb[boot])
+    n_leaves = flat.leaf_table.shape[0]
+    np.testing.assert_array_equal(flat.leaf_n, np.bincount(leaves, minlength=n_leaves))
+    covers = _compute_node_covers(
+        flat.is_leaf_flags,
+        flat.left_children,
+        flat.right_children,
+        flat.leaf_idx_of_node,
+        flat.leaf_n.astype(np.int64),
+    )
+    np.testing.assert_allclose(_base_value(flat, covers), flat.leaf_table[leaves].mean(axis=0))

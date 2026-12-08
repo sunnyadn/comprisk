@@ -23,6 +23,7 @@ import numpy as np
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._binning import apply_bins
+from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
 from comprisk._tree_flat import FlatTree, flatten_tree
 from comprisk._validation import validate_predict_X
@@ -49,6 +50,10 @@ def _extract_leaf_counts_reftree(node) -> list[int]:
 def _extract_leaf_counts_histtree(node) -> list[int]:
     """Recursively extract leaf sample counts from a HistTreeNode."""
     if node.is_leaf:
+        if node.n_samples is not None:
+            return [node.n_samples]
+        # Trees built before n_samples was recorded: every in-bag sample was
+        # at risk at the first grid time then.
         if node.at_risk_sparse is not None and len(node.at_risk_sparse.values) > 0:
             return [int(node.at_risk_sparse.values[0])]
         return [0]
@@ -64,7 +69,11 @@ def _get_flat_and_leaf_counts(tree):
     """Return (FlatTree, leaf_counts) for any tree representation."""
     if isinstance(tree, FlatTree):
         flat = tree
-        if flat.leaf_at_risk is not None:
+        if flat.leaf_n is not None:
+            leaf_counts = flat.leaf_n.astype(np.int64)
+        elif flat.leaf_at_risk is not None:
+            # Trees built before leaf_n was recorded: every in-bag sample was
+            # at risk at the first grid time then.
             leaf_counts = flat.leaf_at_risk[:, 0].astype(np.int64)
         else:
             leaf_counts = None
@@ -126,7 +135,7 @@ def _compute_node_covers(
 # ---------------------------------------------------------------------------
 
 
-_TIME_AGGREGATORS = ("sum", "trapezoid")
+_TIME_AGGREGATORS = ("integrated_cif", "sum", "trapezoid")
 
 
 def shap_values(
@@ -143,7 +152,7 @@ def shap_values(
     times : array-like of float or None, default=None
         Time points at which to evaluate SHAP.  If ``None``, uses
         the model's ``unique_times_`` grid.
-    time_aggregate : {None, "sum", "trapezoid"}, default=None
+    time_aggregate : {None, "integrated_cif", "sum", "trapezoid"}, default=None
         If set, collapse the time axis to one scalar per cause *before* the
         attribution (see :meth:`CompetingRiskForest.shap_values`).
     n_jobs : int, default=-1
@@ -233,7 +242,10 @@ def _resolve_threads(n_jobs) -> int:
 
 
 def _reduce_time_axis(arr: np.ndarray, time_aggregate, times_out: np.ndarray) -> np.ndarray:
-    """Collapse the last (time) axis of ``arr`` — plain sum or trapezoidal rule."""
+    """Collapse the last (time) axis of ``arr``: left Riemann sum (the
+    ``predict_risk`` default), plain sum, or trapezoidal rule."""
+    if time_aggregate == "integrated_cif":
+        return _left_riemann(arr, times_out)
     if time_aggregate == "sum":
         return arr.sum(axis=-1)
     return np.trapezoid(arr, x=times_out, axis=-1)

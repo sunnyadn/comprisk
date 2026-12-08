@@ -44,9 +44,11 @@ def main() -> None:
     # warm numba
     X_binned, t_idx, event, sel = _make_node_inputs(1000, mtry, 0, n_bins, n_time_bins)
     bin_sub = np.ascontiguousarray(X_binned[:, sel])
-    event_hist, at_risk = _node_histograms(bin_sub, t_idx, event, n_bins, n_causes, n_time_bins)
+    event_hist, at_risk, n_bin = _node_histograms(
+        bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
+    )
     mask = np.ones(n_bins - 1, dtype=np.bool_)
-    _best_split_in_feature(event_hist[0], at_risk[0], 1000, 3, mask)
+    _best_split_in_feature(event_hist[0], at_risk[0], n_bin[0], 3, mask)
     _ = find_best_split_hist(X_binned, t_idx, event, sel, n_bins, n_causes, n_time_bins, 3)
 
     rows = []
@@ -60,10 +62,13 @@ def main() -> None:
             ),
             reps=5,
         )
-        event_hist, at_risk = _node_histograms(bin_sub, t_idx, event, n_bins, n_causes, n_time_bins)
+        event_hist, at_risk, n_bin = _node_histograms(
+            bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
+        )
         med_split, min_split = _time_fn(
-            lambda event_hist=event_hist, at_risk=at_risk, n=n: [
-                _best_split_in_feature(event_hist[f], at_risk[f], n, 3, mask) for f in range(mtry)
+            lambda event_hist=event_hist, at_risk=at_risk, n_bin=n_bin: [
+                _best_split_in_feature(event_hist[f], at_risk[f], n_bin[f], 3, mask)
+                for f in range(mtry)
             ],
             reps=5,
         )

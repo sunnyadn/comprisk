@@ -20,7 +20,8 @@ import pytest
 
 from comprisk import ScoreResult, calibration_cr, score_cr
 from comprisk.cumulative_incidence import _cif_interval
-from comprisk.evaluation import _km_censoring_cr, _quantile_bins, _trap_mean
+from comprisk.evaluation import _quantile_bins, _trap_mean
+from comprisk.metrics import _km_censoring_cr
 
 _FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _PBC_TEST = _FIXTURE_DIR / "pbc_test_data.csv"
@@ -79,9 +80,10 @@ def test_score_cr_matches_riskregression_within_2dp(metric):
 
 
 def test_score_cr_ibs_matches_riskregression():
-    """IBS = trapezoidal time-average of Brier(t). riskRegression's IBS at
-    the *largest* time corresponds to the cumulative-time average from
-    ``eval_times[0]`` onward; we replicate that span."""
+    """IBS is the trapezoidal average of Brier(t) from ``eval_times[0]`` to
+    ``eval_times[-1]``. riskRegression's ``IBS`` integrates from time 0
+    instead, so the reference applies the same trapezoid to its per-time
+    Brier values rather than using its IBS column."""
     test, preds, ref, eval_times = _load_pbc_fixture()
     probs = {
         "RSF_full": _stack_cif(preds, "RSF_full", eval_times),
@@ -459,10 +461,12 @@ def test_calibration_cr_beyond_last_follow_up():
 def test_calibration_cr_all_censored_before_t():
     """No outcome observed: loglog is undefined (NaN), conservative is [0, 1]."""
     time, event = np.full(20, 0.5), np.zeros(20, dtype=int)
-    row = _one_bin(time, event)
+    with pytest.warns(RuntimeWarning, match="no events of cause 1"):
+        row = _one_bin(time, event)
     assert row["n_at_risk"] == 0
     assert np.isnan(row["lower_ci"]) and np.isnan(row["upper_ci"])
-    row = _one_bin(time, event, ci_method="conservative")
+    with pytest.warns(RuntimeWarning, match="no events of cause 1"):
+        row = _one_bin(time, event, ci_method="conservative")
     assert (row["lower_ci"], row["upper_ci"]) == (0.0, 1.0)
 
 
@@ -538,3 +542,87 @@ def test_score_cr_no_calibration_returns_empty_calibration_df():
     res = score_cr({"M": probs}, time, event, np.array([1.0, 2.0]))
     assert list(res.calibration.columns) == _CAL_COLS
     assert len(res.calibration) == 0
+
+
+def test_iauc_window_is_fixed_by_the_point_estimate_and_flagged():
+    """AUC is undefined before the first case; iAUC averages over the times
+    where it is defined, warns, and every bootstrap replicate uses that window."""
+    rng = np.random.default_rng(0)
+    n = 200
+    time = rng.uniform(0.5, 3.0, n)
+    event = rng.integers(0, 3, n)
+    eval_times = np.array([0.1, 0.2, 1.0, 1.5, 2.0])
+    pred = np.tile(rng.uniform(0, 1, (n, 1)), (1, eval_times.size))
+    with pytest.warns(RuntimeWarning, match="AUC is not estimable at eval_times"):
+        res = score_cr({"m": pred}, time, event, eval_times, n_bootstrap=20, random_state=0)
+    auc = res.auc.set_index("times")["AUC"]
+    defined = auc.dropna()
+    expected = np.trapezoid(defined.to_numpy(), defined.index.to_numpy()) / (
+        defined.index[-1] - defined.index[0]
+    )
+    assert res.iauc["iAUC"].iloc[0] == pytest.approx(expected)
+    assert np.isfinite(res.iauc["lower"].iloc[0])
+
+
+def _small_cr(n=120, seed=0):
+    rng = np.random.default_rng(seed)
+    time = rng.uniform(0.5, 3.0, n)
+    event = rng.integers(0, 3, n)
+    return time, event, rng.uniform(0, 1, (n, 2))
+
+
+@pytest.mark.parametrize("fn", [score_cr, calibration_cr])
+def test_eval_rejects_bad_codes_and_predictions(fn):
+    """cause 0, negative event codes, non-integer codes and non-finite
+    predictions raise instead of scoring silently."""
+    time, event, pred = _small_cr()
+    eval_times = np.array([1.0, 2.0])
+    with pytest.raises(ValueError, match="positive event code"):
+        fn({"m": pred}, time, event, eval_times, cause=0)
+    bad = event.copy()
+    bad[0] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        fn({"m": pred}, time, bad, eval_times)
+    with pytest.raises(ValueError, match="integer"):
+        fn({"m": pred}, time, event + 0.5, eval_times)
+    nan_pred = pred.copy()
+    nan_pred[3, 1] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        fn({"m": nan_pred}, time, event, eval_times)
+    with pytest.raises(ValueError, match="non-finite"):
+        fn({"m": pred}, np.r_[np.nan, time[1:]], event, eval_times)
+
+
+def test_score_cr_warns_when_cause_is_absent():
+    time, event, pred = _small_cr()
+    with pytest.warns(RuntimeWarning) as record:
+        res = score_cr({"m": pred}, time, event, np.array([1.0, 2.0]), cause=3)
+    assert any("no events of cause 3" in str(w.message) for w in record)
+    assert res.auc["AUC"].isna().all()
+
+
+def test_score_cr_beyond_follow_up_is_nan_with_no_interval():
+    """Past the last observed time nobody's status is known: AUC, Brier and
+    their intervals are NaN, and IBS averages over the remaining times."""
+    time, event, _ = _small_cr()
+    eval_times = np.array([1.0, 2.0, time.max() + 1.0])
+    pred = np.random.default_rng(1).uniform(0, 1, (time.size, 3))
+    with pytest.warns(RuntimeWarning, match="beyond the last observed time"):
+        res = score_cr({"m": pred}, time, event, eval_times, n_bootstrap=10, random_state=0)
+    last = res.brier.iloc[-1]
+    assert np.isnan(last["Brier"]) and np.isnan(last["lower"]) and np.isnan(last["upper"])
+    assert np.isnan(res.auc.iloc[-1]["AUC"]) and np.isnan(res.auc.iloc[-1]["lower"])
+    assert res.ibs["IBS"].iloc[0] == pytest.approx(
+        _trap_mean(eval_times[:2], res.brier["Brier"].to_numpy()[:2])
+    )
+
+
+def test_score_cr_brier_at_the_last_time_when_nobody_is_still_followed():
+    """At the largest observed time G(t) can be 0, but nobody is followed past
+    t, so the Brier score needs no 1/G(t) term and is still defined."""
+    time = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 5.0])
+    event = np.array([1, 2, 1, 0, 1, 0])
+    pred = np.linspace(0.1, 0.6, 6)[:, None]
+    res = score_cr({"m": pred}, time, event, np.array([5.0]))
+    assert np.isfinite(res.brier["Brier"].iloc[0])
+    assert np.isfinite(res.auc["AUC"].iloc[0])

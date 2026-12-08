@@ -66,6 +66,7 @@ def test_default_mode_pickle_roundtrip_bit_identical() -> None:
         assert t2.leaf_event_counts.dtype == np.uint32
         assert np.array_equal(t1.leaf_at_risk, t2.leaf_at_risk)
         assert t2.leaf_at_risk.dtype == np.uint32
+        assert np.array_equal(t1.leaf_n, t2.leaf_n)
         assert np.array_equal(t1.is_leaf_flags, t2.is_leaf_flags)
         for name in ("features", "left_children", "right_children", "leaf_idx_of_node"):
             assert np.array_equal(getattr(t1, name), getattr(t2, name))
@@ -149,6 +150,7 @@ def test_forest_save_load_bit_identical(tmp_path) -> None:
     assert np.array_equal(m.time_grid_, m2.time_grid_)
     assert all(np.array_equal(a, b) for a, b in zip(m.bin_edges_, m2.bin_edges_, strict=True))
     assert all(np.array_equal(a, b) for a, b in zip(m.oob_indices_, m2.oob_indices_, strict=True))
+    assert all(np.array_equal(a.leaf_n, b.leaf_n) for a, b in zip(m.trees_, m2.trees_, strict=True))
     assert np.array_equal(m.oob_score(cause=1), m2.oob_score(cause=1))
     assert m2.n_causes_ == m.n_causes_ and m2.get_params() == m.get_params()
 
@@ -273,3 +275,30 @@ def test_fg_state_fields_match_dataclass() -> None:
     from comprisk.fine_gray import _FGState
 
     assert tuple(f.name for f in dataclasses.fields(_FGState)) == _FG_STATE_ARRAY_FIELDS
+
+
+def test_tree_without_leaf_n_falls_back_to_first_at_risk(tmp_path) -> None:
+    """Trees pickled or saved before leaf_n was recorded load with leaf_n None,
+    and SHAP covers fall back to the at-risk count at the first grid time."""
+    import zipfile
+
+    import comprisk
+    from comprisk._shap import _get_flat_and_leaf_counts
+
+    m, X = _fit_default(n_estimators=2)
+    state = m.trees_[0].__getstate__()
+    del state["leaf_n"]
+    t2 = FlatTree.__new__(FlatTree)
+    t2.__setstate__(state)
+    assert t2.leaf_n is None
+    assert np.array_equal(_get_flat_and_leaf_counts(t2)[1], t2.leaf_at_risk[:, 0])
+
+    p, old = tmp_path / "forest.crm", tmp_path / "old.crm"
+    m.save(p)
+    with zipfile.ZipFile(p) as src, zipfile.ZipFile(old, "w") as dst:
+        for item in src.infolist():
+            if item.filename != "arrays/leaf_n.npy":
+                dst.writestr(item, src.read(item.filename))
+    m2 = comprisk.load(old)
+    assert all(t.leaf_n is None for t in m2.trees_)
+    _assert_identical_predictions(m, m2, X)

@@ -327,7 +327,12 @@ def compute_minimal_depth(
         thr = _forest_averaged_threshold(walk_results, p)
     else:
         thr = _tree_averaged_threshold(walk_results, p)
-    selected = mean_md <= thr
+    # A variable is used in a tree when its minimal depth is below that tree's
+    # never-used sentinel (the tree's depth). A variable no tree splits on is
+    # never selected, even when every tree is a stump and all depths are 0.
+    per_tree_sentinel_arr = np.array([wr.max_depth for wr in walk_results], dtype=np.int64)
+    used = md_matrix < per_tree_sentinel_arr[:, None]
+    selected = (mean_md <= thr) & used.any(axis=0)
 
     data: dict = {
         "feature": feature_names,
@@ -338,7 +343,6 @@ def compute_minimal_depth(
     if return_extra:
         data["min_depth_q25"] = np.quantile(md_matrix, 0.25, axis=0)
         data["min_depth_q75"] = np.quantile(md_matrix, 0.75, axis=0)
-        per_tree_sentinel_arr = np.array([wr.max_depth for wr in walk_results], dtype=np.int64)
-        data["frac_trees_used"] = (md_matrix < per_tree_sentinel_arr[:, None]).mean(axis=0)
+        data["frac_trees_used"] = used.mean(axis=0)
     out = pd.DataFrame(data).sort_values("mean_min_depth", kind="mergesort").reset_index(drop=True)
     return out

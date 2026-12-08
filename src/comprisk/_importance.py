@@ -36,7 +36,6 @@ from joblib import Parallel, delayed
 from sklearn.inspection import permutation_importance
 
 from comprisk.metrics import (
-    compute_uno_weights,
     concordance_index_cr,
     concordance_index_uno_cr,
 )
@@ -95,9 +94,10 @@ def _weighted_mean(
     per_cause
         Dict mapping cause code to a 1-D vector (one entry per feature).
     weights
-        Per-cause weights. If ``None``, uniform ``1/K`` weights are used.
-        Otherwise must have shape ``(K,)`` and ``sum > 0``; the weights are
-        normalised to sum to 1 before averaging.
+        The forest's per-cause weights, indexed by cause code (``weights[k - 1]``
+        for cause ``k``), so a subset of causes takes its own entries. If
+        ``None``, uniform ``1/K`` weights are used. The selected weights must
+        have ``sum > 0``; they are normalised to sum to 1 before averaging.
 
     Returns
     -------
@@ -110,9 +110,12 @@ def _weighted_mean(
     if weights is None:
         w = np.full(K, 1.0 / K, dtype=np.float64)
     else:
-        w = np.asarray(weights, dtype=np.float64)
-        if w.shape != (K,):
-            raise ValueError(f"cause_weights has shape {w.shape}; expected ({K},) for K={K} causes")
+        all_w = np.asarray(weights, dtype=np.float64)
+        if all_w.ndim != 1 or all_w.size < max(sorted_causes):
+            raise ValueError(
+                f"cause_weights has shape {all_w.shape}; expected one weight per cause"
+            )
+        w = all_w[[k - 1 for k in sorted_causes]]
         total = float(w.sum())
         if total <= 0:
             raise ValueError(f"cause_weights must sum to a positive value; got sum={total}")
@@ -193,6 +196,26 @@ def _derive_perm_seeds(random_state: int | None, n_trees: int, n_features: int) 
     return rng.randint(0, np.iinfo(np.int32).max, size=(n_trees, n_features), dtype=np.int64)
 
 
+def _left_riemann(arr: np.ndarray, time_grid: np.ndarray) -> np.ndarray:
+    """Left Riemann sum of ``arr`` over its last (time) axis::
+
+        sum_{q = 0..T-2} arr[..., q] * (time_grid[q+1] - time_grid[q])
+
+    With a single grid time it is the value at that time.
+    """
+    dt = np.diff(time_grid)
+    return arr[..., 0] if dt.size == 0 else arr[..., : dt.size] @ dt
+
+
+def _integrated_cif(cif: np.ndarray, cause: int, time_grid: np.ndarray) -> np.ndarray:
+    """Cause-``cause`` CIF integrated over ``time_grid`` (:func:`_left_riemann`).
+
+    ``cif`` is ``(n, n_causes, n_time)``. Ishwaran et al. (2014)'s "mortality",
+    randomForestSRC's ``predicted``.
+    """
+    return _left_riemann(cif[:, cause - 1, :], time_grid)
+
+
 def _predict_tree_mortality(
     tree,
     X,
@@ -202,12 +225,7 @@ def _predict_tree_mortality(
     bin_edges,
     time_grid: np.ndarray,
 ) -> np.ndarray:
-    """Single-tree integrated CIF "mortality" for one cause.
-
-    Implements the discrete left-Riemann integral of the cause-``cause`` CIF
-    over ``time_grid`` (Ishwaran et al., 2014)::
-
-        mortality(s) = sum_{q = 0..T-2} CIF[k, q] * (time_grid[q+1] - time_grid[q])
+    """Single-tree integrated CIF "mortality" for one cause (:func:`_integrated_cif`).
 
     For ``mode="default"`` the input is binned with ``bin_edges`` before
     being walked through the histogram tree; for ``mode="reference"`` the
@@ -228,10 +246,7 @@ def _predict_tree_mortality(
         cif = predict_tree(tree, X)
     else:
         raise ValueError(f"unknown mode {mode!r}")
-    dt = np.diff(time_grid)
-    if len(dt) == 0:
-        return cif[:, cause - 1, 0]
-    return (cif[:, cause - 1, : len(dt)] * dt).sum(axis=-1)
+    return _integrated_cif(cif, cause, time_grid)
 
 
 def _ensemble_oob_predictions(
@@ -348,8 +363,6 @@ def _compute_importance_oob_impl(
     else:
         time_grid = np.asarray(forest.unique_times_, dtype=np.float64)
 
-    w_ipcw = compute_uno_weights(time_train, event_train)
-
     # Reference (unpermuted) OOB pass: aggregate per-tree mortality across
     # the trees where each training sample is OOB, then normalise.
     pred_ref, n_ref = _ensemble_oob_predictions(forest, X_train, causes, bin_edges, time_grid)
@@ -357,7 +370,6 @@ def _compute_importance_oob_impl(
     if not has_ref.any():
         raise RuntimeError("no out-of-bag samples produced; cannot compute OOB VIMP")
     pred_ref[:, has_ref] /= n_ref[has_ref]
-    w_ref = w_ipcw[has_ref]
     c_baseline = np.empty(n_causes, dtype=np.float64)
     for ci, cause_k in enumerate(causes):
         c_baseline[ci] = concordance_index_uno_cr(
@@ -365,7 +377,6 @@ def _compute_importance_oob_impl(
             time_train[has_ref],
             pred_ref[ci, has_ref],
             cause=cause_k,
-            weights=w_ref,
         )
 
     # Per-feature permutation pass. Seeds are materialised once so the
@@ -388,14 +399,12 @@ def _compute_importance_oob_impl(
         if not has_perm.any():
             return out_f
         pred_perm[:, has_perm] /= n_perm[has_perm]
-        w_perm = w_ipcw[has_perm]
         for ci, cause_k in enumerate(causes):
             c_after = concordance_index_uno_cr(
                 event_train[has_perm],
                 time_train[has_perm],
                 pred_perm[ci, has_perm],
                 cause=cause_k,
-                weights=w_perm,
             )
             out_f[ci] = c_baseline[ci] - c_after
         return out_f

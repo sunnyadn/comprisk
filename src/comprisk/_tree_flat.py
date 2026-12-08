@@ -34,6 +34,10 @@ class FlatTree:
     # HistTreeNode (which retains its own counts and uses _flat_chf caching).
     leaf_event_counts: np.ndarray | None = None  # (n_leaves, n_causes, n_time_bins) uint32
     leaf_at_risk: np.ndarray | None = None  # (n_leaves, n_time_bins) uint32
+    # In-bag samples per leaf (the TreeSHAP cover). leaf_at_risk[:, 0] is not
+    # this: subjects censored before the first grid time are never at risk.
+    # None for trees built before it was recorded.
+    leaf_n: np.ndarray | None = None  # (n_leaves,) uint32
 
     # Serialized-state format version. v2 replaces the dense field dump with
     # sparse leaf counts and drops the (recomputable) leaf_table; a state dict
@@ -61,6 +65,8 @@ class FlatTree:
             # Legacy flatten paths (reference-mode / HistTreeNode caches) carry
             # no raw counts; the leaf table is the only source of truth.
             state["leaf_table"] = self.leaf_table
+        if self.leaf_n is not None:
+            state["leaf_n"] = self.leaf_n.astype(np.uint32, copy=False)
         return state
 
     def __setstate__(self, state):
@@ -92,6 +98,7 @@ class FlatTree:
             self.leaf_table = state["leaf_table"]
             self.leaf_event_counts = None
             self.leaf_at_risk = None
+        self.leaf_n = state.get("leaf_n")
 
     @classmethod
     def from_arrays(
@@ -106,6 +113,7 @@ class FlatTree:
         leaf_idx_of_node: np.ndarray,
         leaf_event_counts: np.ndarray | None = None,
         leaf_at_risk: np.ndarray | None = None,
+        leaf_n: np.ndarray | None = None,
     ) -> FlatTree:
         """Construct a FlatTree from already-flat arrays.
 
@@ -134,6 +142,7 @@ class FlatTree:
             leaf_idx_of_node=leaf_idx_of_node,
             leaf_event_counts=leaf_event_counts,
             leaf_at_risk=leaf_at_risk,
+            leaf_n=leaf_n,
         )
 
 

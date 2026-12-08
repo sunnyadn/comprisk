@@ -39,9 +39,16 @@ def _node_histograms(
     event_hist = np.zeros((k, n_bins, n_causes, n_time_bins), dtype=np.uint32)
     # n_at[f, b, t] = count of samples in feature f / bin b at exactly time t
     n_at = np.zeros((k, n_bins, n_time_bins), dtype=np.uint32)
+    # n_bin[f, b] = every sample in feature f / bin b, including those censored
+    # before the first grid time (at risk nowhere, but still in the node).
+    n_bin = np.zeros((k, n_bins), dtype=np.uint32)
 
     for i in range(n_node):
+        for f in range(k):
+            n_bin[f, bin_indices_node[i, f]] += 1
         t = time_indices_node[i]
+        if t < 0:  # censored before the first grid time: never at risk
+            continue
         e = event_node[i]
         for f in range(k):
             b = bin_indices_node[i, f]
@@ -57,14 +64,14 @@ def _node_histograms(
             for t in range(n_time_bins - 1, -1, -1):
                 running += n_at[f, b, t]
                 at_risk[f, b, t] = running
-    return event_hist, at_risk
+    return event_hist, at_risk, n_bin
 
 
 @njit(cache=True, nogil=True)
 def _best_split_in_feature(
     event_hist: np.ndarray,  # (n_bins, n_causes, n_time_bins)
     at_risk_hist: np.ndarray,  # (n_bins, n_time_bins)
-    n_node: int,
+    samples_per_bin: np.ndarray,  # (n_bins,) every sample, at risk or not
     min_samples_leaf: int,
     candidate_mask: np.ndarray,  # (n_bins - 1,) bool
 ):
@@ -102,7 +109,7 @@ def _best_split_in_feature(
     d_any_left = np.zeros(n_time_bins, dtype=np.float64)
     at_risk_left_inc = np.empty((n_causes, n_time_bins), dtype=np.float64)
 
-    samples_per_bin = at_risk_hist[:, 0]
+    n_node = int(samples_per_bin.sum())
 
     best_bin = -1
     best_stat = 0.0
@@ -178,7 +185,7 @@ def _best_split_in_feature(
 def _best_split_in_feature_lr(
     event_hist: np.ndarray,  # (n_bins, n_causes, n_time_bins)
     at_risk_hist: np.ndarray,  # (n_bins, n_time_bins)
-    n_node: int,
+    samples_per_bin: np.ndarray,  # (n_bins,) every sample, at risk or not
     min_samples_leaf: int,
     cause: int,
     candidate_mask: np.ndarray,  # (n_bins - 1,) bool
@@ -204,7 +211,7 @@ def _best_split_in_feature_lr(
     at_risk_left = np.zeros(n_time_bins, dtype=np.float64)
     d_k_left = np.zeros((n_causes, n_time_bins), dtype=np.float64)
 
-    samples_per_bin = at_risk_hist[:, 0]
+    n_node = int(samples_per_bin.sum())
 
     best_bin = -1
     best_stat = 0.0
@@ -249,6 +256,28 @@ def _best_split_in_feature_lr(
     return best_bin, best_stat
 
 
+@njit(cache=True, nogil=True)
+def _sum_sorted(parts: np.ndarray, n: int) -> float:
+    """Sum ``parts[:n]`` in ascending order, sorting in place.
+
+    Floating-point addition is not associative, so a sum over causes taken in
+    cause-number order changes in its last bits when the causes are
+    renumbered; with exactly tied candidate splits that flips the choice.
+    Summing in value order makes the result independent of the numbering.
+    """
+    for i in range(1, n):  # insertion sort: n_causes is small
+        v = parts[i]
+        j = i - 1
+        while j >= 0 and parts[j] > v:
+            parts[j + 1] = parts[j]
+            j -= 1
+        parts[j + 1] = v
+    total = 0.0
+    for i in range(n):
+        total += parts[i]
+    return total
+
+
 @njit(cache=True, nogil=True, fastmath=True)
 def find_best_split_hist_batched(
     X_binned: np.ndarray,  # (n_node, mtry) uint8
@@ -275,8 +304,13 @@ def find_best_split_hist_batched(
     # Histograms across all mtry features in a single sample pass.
     event_hist = np.zeros((mtry, n_bins, n_causes, n_time_bins), dtype=np.uint32)
     n_at = np.zeros((mtry, n_bins, n_time_bins), dtype=np.uint32)
+    n_bin = np.zeros((mtry, n_bins), dtype=np.uint32)  # see _node_histograms
     for i in range(n_node):
+        for f in range(mtry):
+            n_bin[f, X_binned[i, f]] += 1
         t = t_idx[i]
+        if t < 0:  # censored before the first grid time: never at risk
+            continue
         e = event[i]
         for f in range(mtry):
             b = X_binned[i, f]
@@ -298,6 +332,8 @@ def find_best_split_hist_batched(
     d_any_left = np.zeros(n_time_bins, dtype=np.float64)
     at_risk_left_inc = np.empty((n_causes, n_time_bins), dtype=np.float64)
     at_risk_total_inc = np.empty((n_causes, n_time_bins), dtype=np.float64)
+    num_parts = np.empty(n_causes, dtype=np.float64)
+    var_parts = np.empty(n_causes, dtype=np.float64)
 
     best_f = -1
     best_b = 0
@@ -320,7 +356,7 @@ def find_best_split_hist_batched(
         d_k_left.fill(0.0)
         # d_any_left is overwritten every inner-loop iteration (per-bin, per-t)
         # before use, so a per-feature fill would be dead.
-        samples_per_bin = at_risk[f, :, 0]
+        samples_per_bin = n_bin[f]
         n_left_running = 0
 
         for b in range(n_bins - 1):
@@ -346,9 +382,11 @@ def find_best_split_hist_batched(
                         at_risk_left_inc[q, t] = at_risk_left[t] + cumsum
                         cumsum += d_any_left[t] - d_k_left[q, t]
 
-                num_sum = 0.0
-                var_sum = 0.0
+                # Per-cause sums combined in value order, so the statistic
+                # does not depend on how the causes are numbered.
                 for k in range(n_causes):
+                    num_k = 0.0
+                    var_k = 0.0
                     for t in range(n_time_bins):
                         if at_risk_total[t] == 0.0:
                             continue
@@ -356,15 +394,19 @@ def find_best_split_hist_batched(
                         arlinc_t = at_risk_left_inc[k, t]
                         d_t = d_k_total[k, t]
                         dl_t = d_k_left[k, t]
-                        num_sum += dl_t - d_t * arlinc_t / arinc_t
+                        num_k += dl_t - d_t * arlinc_t / arinc_t
                         if at_risk_total[t] >= 2.0:
-                            var_sum += (
+                            var_k += (
                                 d_t
                                 * arlinc_t
                                 * (arinc_t - arlinc_t)
                                 * (arinc_t - d_t)
                                 / (arinc_t * arinc_t * (arinc_t - 1.0))
                             )
+                    num_parts[k] = num_k
+                    var_parts[k] = var_k
+                num_sum = _sum_sorted(num_parts, n_causes)
+                var_sum = _sum_sorted(var_parts, n_causes)
                 if var_sum < 1e-12:
                     continue
                 stat_total = num_sum * num_sum / var_sum
@@ -563,10 +605,9 @@ def find_best_split_hist(
         return int(selected_features[f_sel]), int(bin_idx), float(stat)
 
     # --- legacy path below (unchanged) ---
-    event_hist, at_risk_hist = _node_histograms(
+    event_hist, at_risk_hist, n_bin = _node_histograms(
         bin_sub, time_indices_node, event_node, n_bins, n_causes, n_time_bins
     )
-    n_node = X_binned_node.shape[0]
 
     # Shared all-True mask for the nsplit=0 path (allocated once, reused across
     # features). In the nsplit>0 path each feature builds its own sparse mask.
@@ -599,7 +640,7 @@ def find_best_split_hist(
             bin_idx, stat = _best_split_in_feature(
                 event_hist[f_sel],
                 at_risk_hist[f_sel],
-                n_node,
+                n_bin[f_sel],
                 min_samples_leaf,
                 mask,
             )
@@ -607,7 +648,7 @@ def find_best_split_hist(
             bin_idx, stat = _best_split_in_feature_lr(
                 event_hist[f_sel],
                 at_risk_hist[f_sel],
-                n_node,
+                n_bin[f_sel],
                 min_samples_leaf,
                 cause,
                 mask,

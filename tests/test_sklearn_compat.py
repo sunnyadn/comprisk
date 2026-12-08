@@ -456,3 +456,30 @@ def test_cross_val_score_without_scoring(est):
     y = Surv.from_arrays(event=event, time=time)
     scores = cross_val_score(est, X, y, cv=KFold(3, shuffle=True, random_state=0))
     assert scores.shape == (3,) and np.all((scores >= 0) & (scores <= 1))
+
+
+def test_every_score_path_uses_the_same_cindex():
+    """score() on the forest and on a regression model, and oob_score(), are
+    concordance_index_cr of the model's risk score: one estimator, one number."""
+    from comprisk.metrics import concordance_index_cr
+
+    X, time, event = _toy_cr()
+    forest = CompetingRiskForest(n_estimators=10, samptype="swr", random_state=0).fit(
+        X, time, event
+    )
+    assert forest.score(X, time, event) == concordance_index_cr(
+        event, time, forest.predict_risk(X, cause=1), cause=1
+    )
+    risk = forest.predict_oob_risk(cause=1)
+    ok = ~np.isnan(risk)
+    assert forest.oob_score() == concordance_index_cr(event[ok], time[ok], risk[ok], cause=1)
+    fg = FineGrayRegression().fit(X, time, event)
+    assert fg.score(X, time, event) == concordance_index_cr(event, time, fg.predict(X), cause=1)
+
+
+def test_regression_score_respects_cencode():
+    X, time, event = _toy_cr()
+    recoded = np.where(event == 0, 9, event)
+    a = FineGrayRegression().fit(X, time, event).score(X, time, event)
+    b = FineGrayRegression(cencode=9).fit(X, time, recoded).score(X, time, recoded)
+    assert a == pytest.approx(b, abs=1e-12)

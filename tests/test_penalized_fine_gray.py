@@ -206,7 +206,12 @@ def test_path_matches_crrp_to_1e_3(name, cov_cols, event_col):
     )
     order = np.argsort(m.lambdas_)[::-1]  # align to crrp's descending grid
     np.testing.assert_allclose(m.coef_path_[:, order], beta_ref, atol=1e-3)
-    np.testing.assert_allclose(m.se_path_[:, order], se_ref, atol=1e-3)
+    # crrp's SE uses the diagonal working curvature of its coordinate descent
+    # over all coefficients; comprisk uses the full information on the selected
+    # ones (Fan & Li 2001, Section 3.4), which differs by a few percent here.
+    sel = beta_ref != 0  # comprisk gives no SE for unselected coefficients
+    assert np.all(np.isnan(m.se_path_[:, order][~sel]))
+    np.testing.assert_allclose(m.se_path_[:, order][sel], se_ref[sel], rtol=0.05, atol=1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -489,3 +494,163 @@ def test_cencode_remap():
         x, time=time, event=event_remap
     )
     np.testing.assert_allclose(a.coef_path_, b.coef_path_, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# pyOpenSci review #340 (reviewer 2, round 2)
+# ---------------------------------------------------------------------------
+
+
+def _cr_data(n=300, seed=0):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 3))
+    t1 = rng.exponential(np.exp(-0.8 * X[:, 0]))
+    t2 = rng.exponential(2.0, n)
+    tc = rng.exponential(3.0, n)
+    time = np.minimum.reduce([t1, t2, tc])
+    event = np.where((t1 <= t2) & (t1 <= tc), 1, np.where(t2 <= tc, 2, 0))
+    return X, time, event
+
+
+def test_penalty_curvature_matches_each_family():
+    """p'(|b|)/|b| for the package's penalty lambda*(p_{alpha}(|t|) + (1-alpha) t^2/2)."""
+    from comprisk.penalized_fine_gray import _Penalty
+
+    b = np.array([0.0, 0.2, 1.5])
+    lam = 0.3
+    nan = float("nan")
+    np.testing.assert_allclose(
+        _Penalty("lasso", 1.0, nan).curvature(b, lam), [0, lam / 0.2, lam / 1.5]
+    )
+    np.testing.assert_allclose(_Penalty("lasso", 0.0, nan).curvature(b, lam), [lam, lam, lam])
+    a = 0.4
+    np.testing.assert_allclose(
+        _Penalty("lasso", a, nan).curvature(b, lam),
+        [lam * (1 - a), lam * a / 0.2 + lam * (1 - a), lam * a / 1.5 + lam * (1 - a)],
+    )
+    g = 3.0
+    l1 = lam * a
+    np.testing.assert_allclose(
+        _Penalty("mcp", a, g).curvature(b, lam),
+        [
+            lam * (1 - a),
+            max(l1 - 0.2 / g, 0) / 0.2 + lam * (1 - a),
+            max(l1 - 1.5 / g, 0) / 1.5 + lam * (1 - a),
+        ],
+    )
+
+
+def test_elastic_net_standard_errors_are_continuous_in_the_mixing_parameter():
+    """Ridge is elastic-net with alpha = 0, so its SEs are the alpha -> 0 limit.
+
+    Before the fix, ridge and elastic-net used the lasso correction lambda/|b|,
+    so ridge SEs were far too small for small coefficients."""
+    X, time, event = _cr_data()
+    ridge = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.05]).fit(X, time, event)
+    near = PenalizedFineGrayRegression(penalty="elasticnet", l1_ratio=1e-6, lambdas=[0.05]).fit(
+        X, time, event
+    )
+    np.testing.assert_allclose(near.coef_, ridge.coef_, rtol=1e-4)
+    np.testing.assert_allclose(near.se_, ridge.se_, rtol=1e-4)
+
+
+def test_cv_with_no_valid_fold_raises():
+    """One cause-1 event: no fold has events on both sides, so no lambda can be selected."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(10, 2))
+    time = np.arange(1.0, 11.0)
+    event = np.zeros(10, dtype=int)
+    event[3], event[6] = 1, 2
+    est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1, 0.02], cv=2, cv_random_state=0)
+    with pytest.raises(ValueError, match="could not score any lambda"):
+        est.fit(X, time, event)
+
+
+def test_cv_skips_invalid_folds_and_reports_them():
+    """Two cause-1 events over three folds: at most two folds are valid, the
+    deviance sums over the valid ones only, and the count is reported."""
+    X, time, event = _cr_data(n=60, seed=1)
+    keep = np.flatnonzero(event == 1)[:2]
+    event = np.where(event == 1, 0, event)
+    event[keep] = 1
+    with pytest.warns(UserWarning, match="1 of 3 cross-validation folds"):
+        est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=3, cv_random_state=0).fit(
+            X, time, event
+        )
+    assert est.cv_n_valid_folds_ == 2  # the fold holding neither event is skipped
+    assert np.all(np.isfinite(est.cv_deviance_)) and np.all(np.isfinite(est.cv_deviance_se_))
+
+
+@pytest.mark.parametrize("standardize", [True, False])
+def test_se_reduces_to_fine_gray_as_lambda_vanishes(standardize):
+    """With a vanishing ridge penalty the sandwich is the inverse information,
+    so the SEs equal FineGrayRegression's model-based SEs, wherever the
+    covariates are centred (pyOpenSci review #340)."""
+    X, time, event = _cr_data()
+    fg = FineGrayRegression().fit(X, time, event)
+    for shift in (0.0, 3.0):
+        Xs = X + np.array([shift, 0.0, 0.0])
+        m = PenalizedFineGrayRegression(
+            penalty="ridge", lambdas=[1e-9], standardize=standardize, max_iter=5000, tol=1e-10
+        ).fit(Xs, time, event)
+        np.testing.assert_allclose(m.coef_, fg.coef_, rtol=1e-4)
+        np.testing.assert_allclose(m.se_, fg.se_, rtol=1e-4)
+
+
+def test_unstandardized_fit_does_not_depend_on_covariate_location():
+    """standardize=False: shifting a covariate leaves the partial likelihood,
+    hence the fit, unchanged; the coordinate descent must converge either way."""
+    X, time, event = _cr_data()
+    base = PenalizedFineGrayRegression(lambdas=[0.02], standardize=False).fit(X, time, event)
+    shifted = PenalizedFineGrayRegression(lambdas=[0.02], standardize=False).fit(
+        X + np.array([50.0, 0.0, 0.0]), time, event
+    )
+    assert shifted.converged_path_.all()
+    np.testing.assert_allclose(shifted.coef_, base.coef_, atol=1e-6)
+    np.testing.assert_allclose(shifted.se_, base.se_, rtol=1e-5)
+
+
+def test_se_is_the_sandwich_on_the_selected_coefficients():
+    """Fan & Li (2001, Section 3.4): the sandwich covers the nonzero
+    coefficients only. Here elastic net keeps the first covariate, and its SE
+    equals that of the same penalized fit on that covariate alone; the
+    unselected one has no SE (pyOpenSci review #340)."""
+    X = np.array([[4, 3], [3, 2], [0, 1], [1, 2], [2, 1], [-1, 0], [-2, -1], [-3, -2]], float)
+    time = np.arange(1.0, 9.0)
+    event = np.array([1, 1, 2, 0, 1, 2, 1, 0])
+    kw = dict(penalty="elasticnet", lambdas=[0.1], l1_ratio=0.8, standardize=False, tol=1e-10)
+    both = PenalizedFineGrayRegression(**kw).fit(X, time, event)
+    one = PenalizedFineGrayRegression(**kw).fit(X[:, :1], time, event)
+    assert both.coef_[1] == 0.0 and np.isnan(both.se_[1])
+    np.testing.assert_allclose(both.coef_[0], one.coef_[0], rtol=1e-6)
+    np.testing.assert_allclose(both.se_[0], one.se_[0], rtol=1e-6)
+    assert both.se_[0] == pytest.approx(0.387096, abs=1e-6)
+
+
+def test_ridge_keeps_the_standard_error_of_a_zero_estimate():
+    """Ridge does not select, so a coefficient that lands exactly at zero is
+    still estimated and keeps its SE (pyOpenSci review #340)."""
+    X = np.array([[1.0], [-1.0], [1.0], [-1.0], [1.0], [-1.0]])
+    time = np.array([1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
+    event = np.array([1, 1, 1, 1, 0, 0])
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.3], standardize=False).fit(
+        X, time, event
+    )
+    assert m.coef_[0] == 0.0
+    assert np.isfinite(m.se_[0]) and m.se_[0] > 0
+
+
+@pytest.mark.parametrize("penalty", ["lasso", "elasticnet"])
+def test_unpenalized_fit_keeps_every_coefficient_in_the_sandwich(penalty):
+    """At lambda = 0 nothing is selected, so a coefficient that lands at zero
+    keeps its SE and the others match FineGrayRegression (pyOpenSci review #340)."""
+    u = np.repeat([2, -1, -2, 1, 1, 0, -1, 0], 2).astype(float)
+    time = np.repeat(np.arange(1.0, 9.0), 2)
+    event = np.repeat([1, 2, 1, 0, 1, 2, 1, 0], 2)
+    X = np.column_stack([u, u + np.tile([-0.4, 0.4], 8)])
+    kw = {"l1_ratio": 0.5} if penalty == "elasticnet" else {}
+    m = PenalizedFineGrayRegression(
+        penalty=penalty, lambdas=[0.0], tol=1e-12, max_iter=10_000, **kw
+    ).fit(X, time, event)
+    fg = FineGrayRegression().fit(X, time, event)
+    np.testing.assert_allclose(m.se_, fg.se_, rtol=1e-5)

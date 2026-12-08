@@ -22,14 +22,15 @@ Cox — so applied researchers can drop the Python → R round-trip.
   cause-specific Cox, Aalen-Johansen CIF, Gray's test — each validated to
   floating-point tolerance against `cmprsk` / `crrp` / `survival`.
 - **The only native-Python CR forest** — composite & cause-specific CR log-rank
-  splitting, AJ CIF, Nelson-Aalen CHF, Wolbers + Uno IPCW concordance, OOB
+  splitting, AJ CIF, Nelson-Aalen CHF, Wolbers concordance (matches `pec`), OOB
   Breiman VIMP, Ishwaran minimal depth, exact TreeSHAP.
 - **CR-aware evaluation** — `score_cr` (IPCW time-dependent AUC/Brier + bootstrap
   CIs) and `calibration_cr`, replacing the CR-mode `riskRegression::Score()` block;
-  `concordance_index_ci` gives a closed-form (no-bootstrap) CI for the Uno C-index
+  `concordance_index_ci` gives a closed-form (no-bootstrap) CI for the Wolbers C-index
   and a paired model-comparison `concordance_index_delta_ci`.
 - **Fast** — 10–22× vs randomForestSRC on real EHR, 16.6–544× vs scikit-survival
-  (n = 5k → 50k), n = 10⁶ in 63 s — at matched C ≈ 0.85. [Benchmarks →](docs/benchmarks.md)
+  (n = 5k → 50k), n = 10⁶ in 63 s — with held-out C-index comparable to
+  randomForestSRC. [Benchmarks →](docs/benchmarks.md)
 - **Reproducible** — `equivalence="rfsrc"` reproduces rfSRC's per-tree mtry/nsplit
   RNG stream bit-for-bit. [Methodology →](docs/equivalence-vs-rfsrc.md)
 
@@ -96,7 +97,7 @@ on the regression models and a cause-1 score on the forest. For absolute risk us
 | Estimator | Estimates | R parity |
 |---|---|---|
 | `FineGrayRegression` | subdistribution-hazard ratios | `cmprsk::crr()` (β̂ to fp noise) |
-| `PenalizedFineGrayRegression` | LASSO / ridge / EN / MCP / SCAD path | `crrp::crrp()` to ~1e-6 |
+| `PenalizedFineGrayRegression` | LASSO / ridge / EN / MCP / SCAD path | `crrp::crrp()` LASSO path to ~1e-6 |
 | `CauseSpecificCox` | cause-specific hazard ratios | `survival::coxph()` to 1e-9 |
 | `CumulativeIncidence` | non-parametric Aalen-Johansen CIF | `cmprsk::cuminc()` |
 | `gray_test` | K-sample test for equal CIFs | `cmprsk::cuminc()$Tests` to 1e-12 |
@@ -127,9 +128,11 @@ Matched-pair, real EHR data (full tables + methodology in [docs/benchmarks.md](d
 | Cohort | n × p | comprisk | rfSRC (OMP-on) | Speedup |
 |---|---|---|---|---|
 | CHF (cardio) | 75k × 58 | 5.6–9.4 s | 84.8–207.3 s | **14–22×** |
-| SEER breast | 238k × 17 | 7.0 s | 81.6 s | **11.6×** |
+| SEER breast | 190k × 17 | 7.0 s | 81.6 s | **11.6×** |
 
-Both fit similarly well (C ≈ 0.85); the band tracks feature count. Also 16.6–544×
+n is the training set. On the held-out patients, scored with the same C-index,
+comprisk and rfSRC reach 0.841 and 0.842 (CHF) and 0.838 and 0.827 (SEER). The
+speed-up band tracks feature count. Also 16.6–544×
 vs scikit-survival (n = 5k → 50k) and n = 10⁶ in 63 s on a consumer i7.
 
 ## Roadmap

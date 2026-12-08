@@ -5,6 +5,13 @@ This document characterizes how closely comprisk matches randomForestSRC
 commands reproduce the evidence. It is the single source of truth for
 the academic-defensibility narrative of the library.
 
+> **C-index numbers on this page predate 0.11.** The paired-seed C-index
+> table, correctness-evidence rows 4 and 12, and the Uno IPCW sections were
+> computed with comprisk 0.10's concordance, which followed randomForestSRC.
+> From 0.11 comprisk scores with the cause-specific concordance of Wolbers et
+> al. (2014), matching `pec::cindex`, so its C-index no longer equals
+> randomForestSRC's. See [Concordance under competing risks](cindex.md).
+
 ## TL;DR
 
 - **Algorithmic equivalence (Tier 1)**: with every source of randomness
@@ -488,7 +495,7 @@ evidence — each one independent, none relying on elimination:
 | 1 | Algorithm vs rfSRC source (line-by-line) | match | `importance.c`, `importancePerm.c`, `survival.c:413-417`, `survivalE.c:200-1066`, `rfsrcUtil.c:376-411` |
 | 2 | Naive Python reference equivalence | atol=1e-12 | `test_oob_vimp_matches_naive_reference_implementation` |
 | 3 | **Synthetic data with planted signal** | AUC=1.0 at β≥0.5; graceful degradation; signal/noise VIMP ratio 50× | [`vimp_sanity.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_sanity.py) |
-| 4 | C-index function vs rfSRC `getConcordanceIndexOriginal` | \|Δ\| < 0.0005 | [`_refc_compare.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/_refc_compare.py) |
+| 4 | C-index function vs rfSRC `getConcordanceIndexOriginal` | \|Δ\| < 0.0005 in 0.10. **No longer applies from 0.11:** comprisk's C-index follows Wolbers et al. (2014) and `pec::cindex` and differs from rfSRC by design ([why](cindex.md)) | [`_refc_compare.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/_refc_compare.py) |
 | 5 | Ensemble OOB mortality cell-by-cell vs rfSRC `predicted.oob` | Spearman 0.97-1.000 | [`mortality_cellwise.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/mortality_cellwise.py) |
 | 6 | **Per-tree unpermuted mortality vs rfSRC `predict(get.tree=t)`** | median Spearman = 1.000 | [`per_tree_mortality.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/per_tree_mortality.py) |
 | 7 | **Per-tree permuted mortality (same canonical π through both libs)** | median Spearman = 1.000 | [`per_tree_permuted_mortality.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/per_tree_permuted_mortality.py) |
@@ -496,7 +503,7 @@ evidence — each one independent, none relying on elimination:
 | 9 | Within-lib seed-to-seed pairwise Spearman | pbc/follic/hd/synthetic all ≥0.58 (median) | [`vimp_within_stability.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_within_stability.py) |
 | 10 | ntime grid match (rfSRC `time.interest` vs comprisk `unique_times_`) | bit-identical 133-point grid on hd | [`_ntime_grid_check.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/_ntime_grid_check.py) |
 | 11 | Permutation-only noise floor at fixed forest | median Spearman +0.83 (45 pairs from 10 perm seeds) | [`permutation_only_noise.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/permutation_only_noise.py) |
-| 12 | **Replay rfSRC's actual per-tree permutations through comprisk's trees** | **Pearson = 1.0000, mean\|Δ\| < 0.001 C-index units; Spearman ≥ 0.94 (run-to-run float noise from rfSRC OpenMP atomic accumulations flips ties at sub-1e-3 vimp magnitudes)** | [`vimp_perm_replay.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_perm_replay.py) + `_rfsrc_patches/importancePerm.c.patch` |
+| 12 | **Replay rfSRC's actual per-tree permutations through comprisk's trees** (0.10 scorer) | **Pearson = 1.0000, mean\|Δ\| < 0.001 C-index units; Spearman ≥ 0.94 (run-to-run float noise from rfSRC OpenMP atomic accumulations flips ties at sub-1e-3 vimp magnitudes)** | [`vimp_perm_replay.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_perm_replay.py) + `_rfsrc_patches/importancePerm.c.patch` |
 
   Axis 12 is decisive. We instrumented `rfSRC::importancePerm.c` to emit
   the per-(tree, feature, OOB sample) permutation each tree actually
@@ -550,7 +557,8 @@ evidence — each one independent, none relying on elimination:
 
   - "**If a reviewer requires `use.uno=TRUE` semantics**" — implemented
     in `comprisk.metrics.compute_uno_weights` + `concordance_index_uno_cr`
-    (default scoring for `forest.compute_importance()` since 2026-04-25).
+    (default scoring for `forest.compute_importance()` from 2026-04-25 to
+    0.10; superseded in 0.11, see the note below).
     Numerical match against rfSRC's `use.uno=TRUE` is **partially**
     achieved: the C-index path matches bit-equivalently when given
     matched weight inputs (`uno_cindex_check.py` PASS, max |Δc| ≤
@@ -560,6 +568,12 @@ evidence — each one independent, none relying on elimination:
     closure" below for status.
 
 ##### Uno IPCW closure (2026-04-25)
+
+  > **Superseded in 0.11.** comprisk's C-index no longer follows randomForestSRC's
+  > weighting, which counts every event code other than 1 as censoring. It now
+  > follows Wolbers et al. (2014) and matches `pec::cindex`; OOB importance uses the
+  > same estimator. The comparisons below describe comprisk 0.10 and earlier. See
+  > [Concordance under competing risks](cindex.md).
 
   comprisk now ships `metrics.compute_uno_weights` +
   `metrics.concordance_index_uno_cr` (verified per-cell against rfSRC's

@@ -1,180 +1,47 @@
-"""Closed-form influence-function variance for the Uno/Wolbers cause-specific
-IPCW concordance index, and confidence intervals derived from it.
+"""Closed-form influence-function confidence intervals for the cause-specific
+IPCW concordance of Wolbers et al. (2014), *Biostatistics* 15(3):526-539.
 
-The estimator is the one in :func:`comprisk.metrics.concordance_index_uno_cr`
-(Wolbers et al., 2014, *Biostatistics* 15(3):526-539, eq. 3.4; Uno et al., 2011,
-*Statistics in Medicine* 30:1105-1116). Its influence function is asymptotically
-linear (Wolbers Lemma 3.1, Web Appendix D); the operationalisation matches the
-perturbation scheme of Uno's ``survC1`` package (``unoCW``: a pair term ``phi^U``
-plus a censoring-survivor term ``phi^G``).
+The point estimate is :func:`comprisk.metrics.concordance_index_uno_cr` (eq. 3.4;
+matches ``pec::cindex``). Its influence function has a pair term (the
+U-statistic part with the censoring weights held fixed) and a censoring term
+that propagates the Kaplan-Meier estimate of the censoring distribution
+through every weight. Only ``event == 0`` is censoring; competing events are
+observed events. For a held-out evaluation the predicted risks are held fixed,
+so ``Var(C-hat) = sum_k phi_k^2 / n^2``. For two models on the same subjects
+the paired covariance is analytic via ``phi^A_k - phi^B_k``.
 
-For a held-out evaluation the predicted risks are conditioned on (treated as
-fixed), so the per-subject influence is ``phi_k = phi^U_k + phi^G_k`` and
-``Var(C-hat) = sum_k phi_k^2 / n^2``. For two models on the same subjects the
-paired covariance is analytic via ``phi^A_k - phi^B_k``.
-
-The first-order variance is valid only where the censoring survivor is bounded
-away from zero: otherwise the ``1/G^2`` weights blow up in the right tail and the
-linearisation underestimates the variance. Tail stabilisation -- the default
-``gmin="auto"`` ESS clip of :func:`compute_uno_weights`, or an explicit ``tau`` --
-is therefore required (mirroring the truncation Uno/survC1 mandate).
+Checked against the numerical derivative of a pair-by-pair evaluation of the
+estimator, the nonparametric bootstrap, and simulated coverage
+(``tests/test_concordance_ci.py``).
+In the right tail, where few subjects remain uncensored, the weights grow
+large; truncating the cases at ``tau`` keeps the variance stable.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.stats import norm
 
-from comprisk.metrics import _EPS_T, compute_uno_weights
+from comprisk.metrics import _wolbers_influence
+
+_LEGACY_WEIGHT_KWARGS = frozenset({"ess_frac", "ess_min", "eps", "eps_keep"})
 
 
-def concordance_influence(event, time, estimate, weights, *, cause):
-    """Point estimate and per-subject influence function of the Uno/Wolbers
-    cause-specific IPCW concordance.
-
-    Returns ``(C, phi)`` where ``phi`` has length ``n`` and is scaled so that
-    ``Var(C) = sum(phi**2) / n**2``. ``C`` is ``NaN`` when undefined.
-    """
-    time = np.asarray(time, dtype=float)
-    event = np.asarray(event)
-    p = np.asarray(estimate, dtype=float)
-    w = np.asarray(weights, dtype=float)
-    n = time.size
-    if n == 0:
-        return float("nan"), np.zeros(0)
-
-    w1 = np.sqrt(np.maximum(w, 0.0))
-    keep = w > 0
-    is_cause = event == cause
-    is_cens = event == 0
-    case = np.flatnonzero(is_cause & keep)
-    comp = np.flatnonzero((event > 0) & (event != cause) & keep)
-
-    Ndot = np.zeros(n)
-    Ddot = np.zeros(n)
-    # uncentred per-subject endpoint masses feeding phi^G; centre as gh - C*gd
-    gh = np.zeros(n)
-    gd = np.zeros(n)
-    N = 0.0
-    D = 0.0
-
-    # ---- Branch A: case i vs comparator j (t_j>t_i, or t_j==t_i & censored) ----
-    for i in case:
-        jA = np.flatnonzero(((time > time[i]) | ((time == time[i]) & is_cens)) & keep)
-        if not jA.size:
-            continue
-        hh = (p[jA] < p[i]).astype(float) + 0.5 * (p[jA] == p[i])
-        sh = hh.sum()
-        npair = jA.size
-        N += 2.0 * w[i] * sh
-        D += 2.0 * w[i] * npair
-        Ndot[i] += 2.0 * w[i] * sh
-        Ddot[i] += 2.0 * w[i] * npair
-        Ndot[jA] += 2.0 * w[i] * hh  # jA is a unique index set (flatnonzero)
-        Ddot[jA] += 2.0 * w[i]
-        gh[i] += 4.0 * w[i] * sh
-        gd[i] += 4.0 * w[i] * npair
-
-    # ---- Branch C: case i vs competing j (t_j <= t_i), symmetric sqrt weights ----
-    if comp.size:
-        t_comp = time[comp]
-        p_comp = p[comp]
-        w1_comp = w1[comp]
-        for i in case:
-            mask = t_comp <= time[i]
-            if not mask.any():
-                continue
-            jC = comp[mask]
-            hh = (p_comp[mask] < p[i]).astype(float) + 0.5 * (p_comp[mask] == p[i])
-            wj1 = w1_comp[mask]
-            ww = 2.0 * w1[i] * wj1
-            nc = ww * hh
-            N += nc.sum()
-            D += ww.sum()
-            Ndot[i] += nc.sum()
-            Ddot[i] += ww.sum()
-            Ndot[jC] += nc  # jC is a unique index set
-            Ddot[jC] += ww
-            gh[i] += 2.0 * w1[i] * (wj1 * hh).sum()
-            gd[i] += 2.0 * w1[i] * wj1.sum()
-            gh[jC] += ww * hh
-            gd[jC] += ww
-
-    # ---- Branch B: tied case-times (ordered pairs within an equal-time group) ----
-    if case.size >= 2:
-        ct = time[case]
-        order = np.argsort(ct, kind="stable")
-        sc = case[order]
-        sct = ct[order]
-        g0 = 0
-        d_total = sc.size
-        while g0 < d_total:
-            g1 = g0
-            while g1 + 1 < d_total and abs(sct[g1 + 1] - sct[g0]) <= _EPS_T:
-                g1 += 1
-            grp = sc[g0 : g1 + 1]
-            d = grp.size
-            if d >= 2:
-                pg = p[grp]
-                for a in range(d):
-                    i = grp[a]
-                    # ordered pairs (i, i') with i' != i: nc=w_i*hB, dc=w_i,
-                    # hB = 0.5 + 0.5*1{prediction tie}
-                    other = np.ones(d, dtype=bool)
-                    other[a] = False
-                    hb = 0.5 + 0.5 * (np.abs(pg[other] - pg[a]) <= _EPS_T)
-                    sum_hb = hb.sum()
-                    cnt_other = d - 1
-                    N += w[i] * sum_hb
-                    D += w[i] * cnt_other
-                    Ndot[i] += w[i] * sum_hb
-                    Ddot[i] += w[i] * cnt_other
-                    Ndot[grp[other]] += w[i] * hb  # partner side
-                    Ddot[grp[other]] += w[i]
-                    gh[i] += 2.0 * w[i] * sum_hb
-                    gd[i] += 2.0 * w[i] * cnt_other
-            g0 = g1 + 1
-
-    if D <= 0:
-        return float("nan"), np.zeros(n)
-    C = N / D
-    phiU = n * (Ndot - C * Ddot) / D
-
-    # ---- phi^G: propagate G-hat estimation error via the censoring time grid ----
-    gcoef = gh - C * gd
-    knots, counts = np.unique(time, return_counts=True)
-    K = knots.size
-    mk = np.searchsorted(knots, time)  # exact knot index per subject
-    # per-knot risk-set and event counts in O(n + K) (no per-knot scan of `time`)
-    nrisk = (n - np.cumsum(counts) + counts).astype(float)  # #{time >= knots[k]}
-    d_one = np.bincount(mk[is_cause], minlength=K).astype(float)
-    d_oth = np.bincount(mk[~is_cause], minlength=K).astype(float)
-    r = nrisk - d_one
-    pi_r = r / n
-    dLam = np.zeros(K)
-    ok = (d_oth > 0) & (r > 0)
-    dLam[ok] = d_oth[ok] / r[ok]
-    Mbar = np.bincount(mk, weights=gcoef, minlength=K)
-    Mcum = np.cumsum(Mbar[::-1])[::-1]  # Mcum[l] = sum_{m>=l} Mbar[m]
-    Gl = np.zeros(K)
-    Gl[ok] = dLam[ok] * Mcum[ok] / pi_r[ok]
-    Gcum = np.cumsum(Gl)
-    Gcum_prev = np.concatenate(([0.0], Gcum))  # Gcum_prev[m] = Gcum[m-1]
-
-    phiG = np.empty(n)
-    # split by ACTUAL event type (not keep): a truncated cause event still informs G
-    cm = is_cause
-    phiG[cm] = -Gcum_prev[mk[cm]] / D
-    om = ~cm
-    mko = mk[om]
-    pir_o = pi_r[mko]
-    # truncated-tail knots can have pi_r==0; their Mcum/pi_r term drops out
-    mass = np.where(pir_o > 0, Mcum[mko] / np.where(pir_o > 0, pir_o, 1.0), 0.0)
-    phiG[om] = (mass - Gcum[mko]) / D
-
-    return C, phiU + phiG
+def _legacy_args(gmin, weight_kwargs):
+    unknown = set(weight_kwargs) - _LEGACY_WEIGHT_KWARGS
+    if unknown:
+        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(unknown))}")
+    if gmin != "auto" or weight_kwargs:
+        warnings.warn(
+            "gmin and weight keyword arguments no longer apply: the estimator is "
+            "Wolbers et al. (2014) with Kaplan-Meier censoring weights. Use tau to "
+            "truncate the right tail. These arguments will be removed in 0.12.0.",
+            FutureWarning,
+            stacklevel=3,
+        )
 
 
 @dataclass(frozen=True)
@@ -202,14 +69,6 @@ class DeltaConcordanceCI:
     n: int
 
 
-def _ipcw_weights(time, event, *, cause, gmin, tau, weight_kwargs):
-    w = compute_uno_weights(time, event, gmin=gmin, **weight_kwargs)
-    if tau is not None:
-        w = w.copy()
-        w[np.asarray(time, dtype=float) >= float(tau)] = 0.0
-    return w
-
-
 def concordance_index_ci(
     event,
     time,
@@ -222,12 +81,13 @@ def concordance_index_ci(
     transform: str = "logit",
     **weight_kwargs,
 ) -> ConcordanceCI:
-    """Uno/Wolbers cause-specific IPCW concordance with a closed-form
+    """Cause-specific IPCW concordance (Wolbers et al. 2014) with a closed-form
     influence-function confidence interval (no bootstrap).
 
-    The variance is the deterministic IF estimator (Wolbers 2014 / Uno 2011);
-    it agrees with the nonparametric bootstrap to Monte-Carlo error and with
-    Uno's ``survC1`` perturbation inference, at ``O(n log n)`` cost.
+    The estimate equals :func:`concordance_index_uno_cr`. The standard error
+    comes from the influence function, including the uncertainty from
+    estimating the censoring distribution, at ``O(n log n)`` cost. Rows with a
+    NaN estimate are dropped.
 
     Parameters
     ----------
@@ -238,13 +98,16 @@ def concordance_index_ci(
         Cause of interest.
     confidence_level : float, default 0.95
         Two-sided confidence level.
-    gmin : float | {"auto", "none"}, default "auto"
-        Tail stabilisation passed to :func:`compute_uno_weights`. ``"auto"``
-        (ESS clip) keeps the IF valid; ``"none"`` disables stabilisation and is
-        only safe together with ``tau``.
+    gmin : deprecated
+        No longer used; passing anything other than ``"auto"`` warns.
     tau : float, optional
-        Truncation time; observations with ``time >= tau`` are dropped from the
-        IPCW weighting (Uno's truncation). Stabilises the ``1/G^2`` tail.
+        Truncation time for the cases (``time <= tau``); comparators are not
+        restricted. Recommended under heavy censoring: in the sparse right
+        tail the censoring weights grow and the standard error comes out too
+        small. In a simulation with 70% censoring and 400 subjects, the
+        standard error without ``tau`` was about 20% low and 95% intervals
+        covered about 87-90%; with ``tau`` set where many subjects were still
+        uncensored, coverage was 94-95%.
     transform : {"logit", "none"}, default "logit"
         ``"logit"`` builds the interval on the log-odds scale (better small-sample
         coverage for a bounded statistic) and back-transforms; ``"none"`` is a
@@ -268,9 +131,8 @@ def concordance_index_ci(
     """
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
-    time = np.asarray(time, dtype=float)
-    w = _ipcw_weights(time, event, cause=cause, gmin=gmin, tau=tau, weight_kwargs=weight_kwargs)
-    C, phi = concordance_influence(event, time, estimate, w, cause=cause)
+    _legacy_args(gmin, weight_kwargs)
+    C, phi = _wolbers_influence(time, event, estimate, cause, tau=tau)
     n = phi.size
     if not np.isfinite(C):
         return ConcordanceCI(C, float("nan"), float("nan"), float("nan"), confidence_level, n)
@@ -303,9 +165,9 @@ def concordance_index_delta_ci(
     """Paired difference in IPCW concordance, ``C(A) - C(B)``, with a closed-form
     influence-function CI and a two-sided Wald p-value.
 
-    Both models are scored on the same subjects and the same IPCW weights, so the
-    paired covariance is captured analytically by ``phi_A - phi_B`` -- no shared
-    bootstrap resampling needed. This is the inference ``model_compare`` needs.
+    Both models are scored on the same subjects (rows where both estimates are
+    finite) and the same censoring weights, so the paired covariance is captured
+    analytically by ``phi_A - phi_B`` -- no shared bootstrap resampling needed.
 
     Parameters
     ----------
@@ -332,10 +194,14 @@ def concordance_index_delta_ci(
     >>> bool(0.0 <= res.pvalue <= 1.0)
     True
     """
-    time = np.asarray(time, dtype=float)
-    w = _ipcw_weights(time, event, cause=cause, gmin=gmin, tau=tau, weight_kwargs=weight_kwargs)
-    Ca, phi_a = concordance_influence(event, time, estimate_a, w, cause=cause)
-    Cb, phi_b = concordance_influence(event, time, estimate_b, w, cause=cause)
+    _legacy_args(gmin, weight_kwargs)
+    a = np.asarray(estimate_a, dtype=float)
+    b = np.asarray(estimate_b, dtype=float)
+    both = ~np.isnan(a) & ~np.isnan(b)  # the same subjects for both models
+    t = np.asarray(time, dtype=float)[both]
+    ev = np.asarray(event)[both]
+    Ca, phi_a = _wolbers_influence(t, ev, a[both], cause, tau=tau)
+    Cb, phi_b = _wolbers_influence(t, ev, b[both], cause, tau=tau)
     n = phi_a.size
     delta = float(Ca - Cb)
     if not np.isfinite(delta):

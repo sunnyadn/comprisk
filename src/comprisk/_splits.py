@@ -151,6 +151,15 @@ def _logrank_components_std(
     return numerator, variance_sum
 
 
+def _sum_sorted(parts: list[float]) -> float:
+    """Sum in ascending order, so a sum over causes does not depend on how the
+    causes are numbered (floating-point addition is not associative)."""
+    total = 0.0
+    for v in sorted(parts):
+        total += v
+    return total
+
+
 def cause_specific_log_rank_statistic(
     tb: _TimeBinning,
     left_mask: np.ndarray,
@@ -189,13 +198,13 @@ def cause_specific_log_rank_statistic(
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
-    num_sum = 0.0
-    var_sum = 0.0
+    nums, vars_ = [], []
     for k in range(1, n_causes + 1):
         num_k, var_k = _logrank_components_std(tb, left_mask, cause=k)
         w_k = float(weights[k - 1])
-        num_sum += w_k * num_k
-        var_sum += w_k * w_k * var_k
+        nums.append(w_k * num_k)
+        vars_.append(w_k * w_k * var_k)
+    num_sum, var_sum = _sum_sorted(nums), _sum_sorted(vars_)
     if var_sum < 1e-12:
         return 0.0
     return float(num_sum * num_sum / var_sum)
@@ -212,12 +221,9 @@ def composite_log_rank_statistic(tb: _TimeBinning, left_mask: np.ndarray, n_caus
     """
     if left_mask.all() or (~left_mask).all():
         return 0.0
-    num_sum = 0.0
-    var_sum = 0.0
-    for k in range(1, n_causes + 1):
-        num, var = _logrank_components(tb, left_mask, cause=k)
-        num_sum += num
-        var_sum += var
+    parts = [_logrank_components(tb, left_mask, cause=k) for k in range(1, n_causes + 1)]
+    num_sum = _sum_sorted([num for num, _ in parts])
+    var_sum = _sum_sorted([var for _, var in parts])
     if var_sum < 1e-12:
         return 0.0
     return float(num_sum * num_sum / var_sum)

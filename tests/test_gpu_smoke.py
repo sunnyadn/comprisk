@@ -17,16 +17,22 @@ def test_histogram_kernel_matches_numpy_reference():
     n_time_bins = 16
     N_nodes = 1
     X_binned = rng.integers(0, n_bins, size=(n_samples, mtry), dtype=np.uint8)
-    t_idx = rng.integers(0, n_time_bins, size=n_samples, dtype=np.int32)
+    # -1: censored before the first grid time (at risk nowhere, still in the node)
+    t_idx = rng.integers(-1, n_time_bins, size=n_samples, dtype=np.int32)
     event = rng.integers(0, n_causes + 1, size=n_samples, dtype=np.int32)
+    event[t_idx < 0] = 0
 
     # Reference via numpy.
     expected_event = np.zeros((N_nodes, mtry, n_bins, n_causes, n_time_bins), dtype=np.uint32)
     expected_atrisk = np.zeros((N_nodes, mtry, n_bins, n_time_bins), dtype=np.uint32)
+    expected_nbin = np.zeros((N_nodes, mtry, n_bins), dtype=np.uint32)
     for i in range(n_samples):
         for f in range(mtry):
             b = X_binned[i, f]
             t = t_idx[i]
+            expected_nbin[0, f, b] += 1
+            if t < 0:
+                continue
             ev = event[i]
             if 1 <= ev <= n_causes:
                 expected_event[0, f, b, ev - 1, t] += 1
@@ -44,6 +50,7 @@ def test_histogram_kernel_matches_numpy_reference():
 
     event_hist = cp.zeros_like(cp.asarray(expected_event))
     n_at = cp.zeros_like(cp.asarray(expected_atrisk))
+    n_bin = cp.zeros_like(cp.asarray(expected_nbin))
     histogram_kernel_per_level(
         Xb_d,
         t_d,
@@ -53,6 +60,7 @@ def test_histogram_kernel_matches_numpy_reference():
         node_ends,
         event_hist,
         n_at,
+        n_bin,
         n_bins=n_bins,
         n_causes=n_causes,
         n_time_bins=n_time_bins,
@@ -61,6 +69,7 @@ def test_histogram_kernel_matches_numpy_reference():
 
     np.testing.assert_array_equal(cp.asnumpy(event_hist), expected_event)
     np.testing.assert_array_equal(cp.asnumpy(n_at), expected_atrisk)
+    np.testing.assert_array_equal(cp.asnumpy(n_bin), expected_nbin)
 
 
 @pytest.mark.parametrize("splitrule_code", [0, 1])
@@ -82,8 +91,9 @@ def test_best_split_kernel_matches_cpu_reference(splitrule_code):
     n_causes = 2
     n_time_bins = 32
     X = rng.integers(0, n_bins, size=(n, mtry), dtype=np.uint8)
-    t_idx = rng.integers(0, n_time_bins, size=n, dtype=np.int32)
+    t_idx = rng.integers(-1, n_time_bins, size=n, dtype=np.int32)
     event = rng.integers(0, n_causes + 1, size=n, dtype=np.int64)
+    event[t_idx < 0] = 0
     cand_mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
 
     cpu_feat, cpu_bin, _stat = find_best_split_hist_batched(
@@ -107,6 +117,7 @@ def test_best_split_kernel_matches_cpu_reference(splitrule_code):
     node_ends = cp.asarray([n], dtype=np.int32)
     ehist = cp.zeros((1, mtry, n_bins, n_causes, n_time_bins), dtype=cp.uint32)
     nat = cp.zeros((1, mtry, n_bins, n_time_bins), dtype=cp.uint32)
+    nbin = cp.zeros((1, mtry, n_bins), dtype=cp.uint32)
     histogram_kernel_per_level(
         Xb,
         td,
@@ -116,6 +127,7 @@ def test_best_split_kernel_matches_cpu_reference(splitrule_code):
         node_ends,
         ehist,
         nat,
+        nbin,
         n_bins=n_bins,
         n_causes=n_causes,
         n_time_bins=n_time_bins,
@@ -129,6 +141,7 @@ def test_best_split_kernel_matches_cpu_reference(splitrule_code):
     best_split_kernel_per_node(
         ehist,
         nat,
+        nbin,
         cm,
         out_feat,
         out_bin,
@@ -351,6 +364,7 @@ def test_best_split_kernel_rejects_oversized_inputs():
     # We don't actually need real histograms — the guard runs before launch.
     ehist = cp.zeros((N_nodes, mtry, n_bins, MAX_GPU_CAUSES + 1, 8), dtype=cp.uint32)
     nat = cp.zeros((N_nodes, mtry, n_bins, 8), dtype=cp.uint32)
+    nbin = cp.zeros((N_nodes, mtry, n_bins), dtype=cp.uint32)
     cm = cp.zeros((N_nodes, mtry, n_bins - 1), dtype=cp.bool_)
     out_feat = cp.full((N_nodes,), -1, dtype=cp.int32)
     out_bin = cp.full((N_nodes,), -1, dtype=cp.int32)
@@ -359,6 +373,7 @@ def test_best_split_kernel_rejects_oversized_inputs():
         best_split_kernel_per_node(
             ehist,
             nat,
+            nbin,
             cm,
             out_feat,
             out_bin,
@@ -378,6 +393,7 @@ def test_best_split_kernel_rejects_oversized_inputs():
         best_split_kernel_per_node(
             ehist,
             nat,
+            nbin,
             cm,
             out_feat,
             out_bin,

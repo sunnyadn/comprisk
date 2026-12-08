@@ -76,6 +76,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - API reference: reference.md
+  - Concordance under competing risks: cindex.md
   - Saving & loading: persistence.md
   - Benchmarks: benchmarks.md
   - Equivalence vs rfSRC: equivalence-vs-rfsrc.md

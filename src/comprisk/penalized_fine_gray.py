@@ -53,7 +53,9 @@ selection." *Annals of Applied Statistics* 5(1):232-253.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 from joblib import Parallel, delayed
@@ -62,6 +64,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
 from comprisk._validation import (
+    recode_censoring,
     record_feature_names,
     validate_predict_X,
     warn_if_not_converged,
@@ -70,6 +73,7 @@ from comprisk.fine_gray import (
     _baseline_subdist_hazard,
     _build_event_time_grid,
     _km_censoring_left_limit,
+    _negative_log_pl,
 )
 
 __all__ = ["PenalizedFineGrayRegression"]
@@ -141,22 +145,49 @@ def _prox_scad(z: float, l1: float, l2: float, gamma: float, v: float) -> float:
     return z / v_eff
 
 
-def _penalty_derivative(abs_beta: np.ndarray, lam: float, penalty: str, gamma: float) -> np.ndarray:
-    """``p'_lambda(|beta_j|)`` evaluated elementwise (0 where ``beta_j == 0``).
+class _Penalty(NamedTuple):
+    """One penalty specification shared by the solver and the standard errors.
 
-    Used to build the ridge-style curvature correction in the sandwich
-    standard error (Fan & Li 2001 eq. 3.3; Fu et al. 2017).
+    The penalty at ``lambda`` is ``p_{lambda*alpha}(|t|) + lambda * (1 - alpha) * t^2 / 2``
+    with ``p`` the L1 (``kind="lasso"``), MCP or SCAD penalty. Ridge is
+    ``kind="lasso", alpha=0``; elastic-net is ``kind="lasso", 0 < alpha < 1``.
     """
-    out = np.zeros_like(abs_beta)
-    nz = abs_beta > 0.0
-    b = abs_beta[nz]
-    if penalty in ("lasso", "ridge", "elasticnet"):
-        out[nz] = lam
-    elif penalty == "mcp":
-        out[nz] = np.maximum(lam - b / gamma, 0.0)
-    elif penalty == "scad":
-        out[nz] = np.where(b <= lam, lam, np.maximum(gamma * lam - b, 0.0) / (gamma - 1.0))
-    return out
+
+    kind: str
+    alpha: float
+    gamma: float
+
+    def selected(self, beta: np.ndarray, lam: float) -> np.ndarray:
+        """Coefficients the penalty treats as estimated, for the sandwich.
+
+        Only an active L1-type part (``lam * alpha > 0``) sets coefficients to
+        exactly zero by selection. With none (ridge, or ``lam = 0``) a zero
+        estimate is still an estimate.
+        """
+        return (beta != 0.0) | (lam * self.alpha == 0.0)
+
+    def curvature(self, abs_beta: np.ndarray, lam: float) -> np.ndarray:
+        """``p'_lambda(|beta_j|) / |beta_j|``, the diagonal of the sandwich correction.
+
+        Fan & Li (2001), the approximation in eq. 3.7 and Sigma_lambda after
+        eq. 3.9; Fu et al. (2017). The sparse part, with
+        weight ``l1 = lam * alpha``, contributes only for nonzero
+        coefficients. The ridge part ``l2 = lam * (1 - alpha)`` has derivative
+        ``l2 * |beta_j|`` and contributes ``l2`` to every coefficient.
+        """
+        l1 = lam * self.alpha
+        l2 = lam * (1.0 - self.alpha)
+        out = np.full(abs_beta.shape, l2, dtype=np.float64)
+        nz = abs_beta > 0.0
+        b = abs_beta[nz]
+        if self.kind == "lasso":
+            d = np.full(b.shape, l1)
+        elif self.kind == "mcp":
+            d = np.maximum(l1 - b / self.gamma, 0.0)
+        else:  # scad
+            d = np.where(b <= l1, l1, np.maximum(self.gamma * l1 - b, 0.0) / (self.gamma - 1.0))
+        out[nz] += d / b
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -299,9 +330,7 @@ def _fit_path(
     g_at_event_times: np.ndarray,
     g_at_subject_times: np.ndarray,
     lambdas: np.ndarray,
-    prox_kind: str,
-    alpha: float,
-    gamma: float,
+    penalty: _Penalty,
     max_iter: int,
     tol: float,
 ):
@@ -316,7 +345,6 @@ def _fit_path(
     n_iter = np.zeros(n_lambda, dtype=int)
     deviance = np.full(n_lambda, np.nan)
     converged_flags = np.zeros(n_lambda, dtype=bool)
-    last_w = np.zeros((n, n_lambda))
 
     def work(eta_):
         return _psh_working(
@@ -340,9 +368,10 @@ def _fit_path(
         raise RuntimeError("weighted Fine-Gray risk set is degenerate at beta = 0")
     null_dev = -2.0 * res[2]
 
-    if prox_kind == "mcp":
+    alpha, gamma = penalty.alpha, penalty.gamma
+    if penalty.kind == "mcp":
         prox = lambda z, l1, l2, v: _prox_mcp(z, l1, l2, gamma, v)  # noqa: E731
-    elif prox_kind == "scad":
+    elif penalty.kind == "scad":
         prox = lambda z, l1, l2, v: _prox_scad(z, l1, l2, gamma, v)  # noqa: E731
     else:
         prox = _prox_lasso
@@ -354,7 +383,6 @@ def _fit_path(
         l1 = lam * alpha
         l2 = lam * (1.0 - alpha)
         cur_dev = -2.0 * res[2]
-        w_at_sol = res[1]
         for _ in range(max_iter):
             if cur_dev - null_dev > 0.99 * null_dev:
                 break
@@ -387,27 +415,36 @@ def _fit_path(
             res = work(eta)
             if res is None:
                 break
-            w_at_sol = res[1]
             cur_dev = -2.0 * res[2]
             if _converged(beta, beta_old, tol):
                 converged_flags[li] = True
                 break
         coef_path[:, li] = beta
         deviance[li] = cur_dev
-        last_w[:, li] = w_at_sol
         if res is None:
             break
-    return coef_path, n_iter, deviance, null_dev, converged_flags, last_w
+    return coef_path, n_iter, deviance, null_dev, converged_flags
 
 
-def _standardize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Center and scale columns to unit (population) variance.
+def _standardize(
+    x: np.ndarray, scale_columns: bool = True
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Center columns and, with ``scale_columns``, scale them to unit
+    (population) variance.
+
+    Centring never changes the partial likelihood, but the diagonal curvature
+    of the coordinate descent is accurate only for centred columns (uncentred
+    ones converge slowly or not at all), so it is always done.
 
     Returns ``(x_std, center, scale, keep)`` where ``keep`` masks columns
     with non-negligible variance; near-constant columns are dropped from
-    ``x_std`` (their fitted coefficient is forced to zero).
+    ``x_std`` (their fitted coefficient is forced to zero). Without scaling,
+    ``scale`` is 1 and every column is kept.
     """
     center = x.mean(axis=0)
+    if not scale_columns:
+        p = x.shape[1]
+        return x - center, center, np.ones(p), np.ones(p, dtype=bool)
     scale = x.std(axis=0, ddof=0)
     keep = scale > _SCALE_FLOOR
     safe_scale = np.where(keep, scale, 1.0)
@@ -457,38 +494,46 @@ def _lambda_grid(
 
 
 def _sandwich_se_path(
-    x_std: np.ndarray,
+    n: int,
     coef_path_std: np.ndarray,
-    last_w: np.ndarray,
     lambdas: np.ndarray,
     scale_keep: np.ndarray,
-    penalty: str,
-    gamma: float,
+    penalty: _Penalty,
+    information,
 ) -> np.ndarray:
     """Per-lambda sandwich SE on the standardized scale, then unscaled.
 
-    ``se_j(lambda) = sqrt(diag( M Z'WZ M )) / scale_j`` with
-    ``M = pinv(Z'WZ + n P)``, ``Z'WZ = x_std' diag(w) x_std`` evaluated at
-    the fitted curvatures, and ``P`` the diagonal ridge-style penalty
-    correction ``p'_lambda(|beta_j|) / |beta_j|`` (Fan & Li 2001; Fu et al.
-    2017). Coefficients that are exactly zero contribute ``P_jj = 0``.
+    ``se_j(lambda) = sqrt(diag( M I M )) / scale_j`` with
+    ``M = pinv(I + n P)``, ``I`` the observed information of the weighted
+    Fine-Gray partial likelihood at the fitted coefficients (the full matrix,
+    as ``FineGrayRegression`` uses; ``information(b, cols)`` returns it for
+    the columns ``cols``), and ``P``
+    the diagonal penalty correction ``p'_lambda(|beta_j|) / |beta_j|`` from
+    :meth:`_Penalty.curvature`. This is the sandwich of Fan & Li (2001, eq. 3.10)
+    in its model-based form: the observed information stands in for the
+    covariance of the score. Both are restricted to the selected (nonzero)
+    coefficients when the penalty has an active L1-type part.
+    Coefficients it sets to zero get NaN. Ridge selects nothing, so every
+    coefficient keeps its standard error. As ``lambda -> 0`` this is the
+    unpenalized model-based SE (``FineGrayRegression`` with its default
+    ``robust_se=False``), and it does not depend on where the covariates
+    are centred. crrp uses the diagonal working curvature of the coordinate
+    descent in place of ``I``, which is neither.
     """
-    n, p_kept = x_std.shape
-    n_lambda = lambdas.shape[0]
-    se_kept = np.zeros((p_kept, n_lambda))
-    for li in range(n_lambda):
+    se_kept = np.full(coef_path_std.shape, np.nan)  # not selected: no standard error
+    for li in range(lambdas.shape[0]):
         b = coef_path_std[:, li]
-        w = last_w[:, li]
-        zwz = x_std.T @ (w[:, None] * x_std)
-        pdiag = np.zeros(p_kept)
-        nz = np.abs(b) > 0.0
-        if np.any(nz):
-            pdiag[nz] = _penalty_derivative(
-                np.abs(b[nz]), float(lambdas[li]), penalty, gamma
-            ) / np.abs(b[nz])
-        m = np.linalg.pinv(zwz + n * np.diag(pdiag))
-        var = m @ zwz @ m
-        se_kept[:, li] = np.sqrt(np.maximum(np.diag(var), 0.0))
+        lam = float(lambdas[li])
+        active = penalty.selected(b, lam)
+        if not active.any():
+            continue
+        # A zero coefficient leaves the linear predictor unchanged, so the
+        # information on the active columns alone is the active block exactly.
+        info = information(b[active], active)
+        pdiag = penalty.curvature(np.abs(b[active]), lam)
+        m = np.linalg.pinv(info + n * np.diag(pdiag))
+        var = m @ info @ m
+        se_kept[active, li] = np.sqrt(np.maximum(np.diag(var), 0.0))
     se_kept = se_kept / scale_keep[:, None]
     return se_kept
 
@@ -536,9 +581,10 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Explicit ``lambda`` grid; overrides ``n_lambda`` /
         ``lambda_min_ratio``. Sorted to descending order internally.
     standardize : bool, default True
-        Center and scale covariates to unit variance before fitting; the
-        penalty then acts on the standardized coefficients (coefficients
-        are reported on the original scale).
+        Scale covariates to unit variance before fitting; the penalty then
+        acts on the standardized coefficients (coefficients are reported on
+        the original scale). Covariates are always centred, which does not
+        change the model.
     cause : int, default 1
         Cause-of-interest event code.
     cencode : int, default 0
@@ -563,7 +609,13 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     coef_ : ndarray, shape (n_features,)
         Coefficients at the selected ``lambda``.
     se_ : ndarray, shape (n_features,)
-        Sandwich standard errors at the selected ``lambda``.
+        Model-based sandwich standard errors at the selected ``lambda`` (Fan &
+        Li 2001, eq. 3.10, with the observed partial-likelihood information
+        in place of the score covariance), for the selected
+        (nonzero) coefficients; NaN for coefficients an L1-type penalty sets
+        to zero (ridge keeps every coefficient). As
+        ``lambda -> 0`` they equal ``FineGrayRegression``'s model-based
+        standard errors (``robust_se=False``, its default).
     lambda_ : float
         Selected penalty value.
     lambda_index_ : int
@@ -585,11 +637,17 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     lambda_min_ : float or None
         CV-deviance-minimizing ``lambda`` (only when ``cv`` is set).
     lambda_1se_ : float or None
-        Largest ``lambda`` within one SE of the CV minimum.
+        Largest ``lambda`` within one SE of the CV minimum. ``None`` when only
+        one fold is valid, so no standard error exists.
     cv_deviance_ : ndarray or None
-        Mean CV deviance per ``lambda``.
+        CV deviance per ``lambda``, summed over the valid folds. NaN for a
+        ``lambda`` that a valid fold could not score.
     cv_deviance_se_ : ndarray or None
-        Standard error of the CV deviance per ``lambda``.
+        Standard error of the CV deviance per ``lambda`` (NaN with one valid fold).
+    cv_n_valid_folds_ : int or None
+        Number of folds with cause-of-interest events in both their training
+        and validation parts. Folds without them are skipped. ``fit`` raises
+        ``ValueError`` when no fold is valid.
 
     Examples
     --------
@@ -643,8 +701,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
 
     # -- penalty resolution -------------------------------------------------
 
-    def _resolve_penalty(self) -> tuple[str, float, float]:
-        """Return ``(prox_kind, alpha, gamma)`` after validation."""
+    def _resolve_penalty(self) -> _Penalty:
+        """Validate the penalty parameters and return them as one :class:`_Penalty`."""
         if self.penalty not in _VALID_PENALTIES:
             raise ValueError(f"penalty must be one of {_VALID_PENALTIES}; got {self.penalty!r}")
         if self.penalty == "ridge":
@@ -668,7 +726,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         else:
             prox_kind = "lasso"
             gamma = float("nan")
-        return prox_kind, alpha, gamma
+        return _Penalty(prox_kind, alpha, gamma)
 
     # -- input handling -----------------------------------------------------
 
@@ -676,7 +734,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         """Validate / normalize inputs; build the IPCW machinery once.
 
         Returns ``(x, time, event_internal, cg_index, cengroups,
-        event_times, g_at_event_times, g_at_subject_times)``.
+        event_times, g_at_event_times, g_at_subject_times, cause_internal)``.
         """
         x = np.asarray(x, dtype=np.float64)
         if x.ndim != 2:
@@ -689,25 +747,21 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if cengroup is None:
             cengroup_arr = np.zeros(n, dtype=np.int64)
         else:
-            cengroup_arr = np.asarray(cengroup, dtype=np.int64)
+            cengroup_arr = np.asarray(cengroup)  # any labels; strata by np.unique
             if cengroup_arr.shape[0] != n:
                 raise ValueError("cengroup length must match X")
 
-        event_internal = event_arr.copy()
-        if self.cencode != 0:
-            cens_mask = event_arr == self.cencode
-            event_internal[event_arr == 0] = -999
-            event_internal[cens_mask] = 0
+        event_internal, cause = recode_censoring(event_arr, self.cause, self.cencode)
 
         cengroups = np.unique(cengroup_arr)
         cg_index = np.searchsorted(cengroups, cengroup_arr)
 
-        if not np.any(event_internal == self.cause):
+        if not np.any(event_internal == cause):
             raise ValueError(
                 f"no subjects have event == cause ({self.cause}); "
                 f"unique events seen: {sorted(np.unique(event_arr).tolist())}"
             )
-        event_times = _build_event_time_grid(time_arr, event_internal, self.cause)
+        event_times = _build_event_time_grid(time_arr, event_internal, cause)
         if event_times.size == 0:
             raise ValueError("no positive-time cause-of-interest events; cannot fit")
 
@@ -731,6 +785,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             event_times,
             g_at_event_times,
             g_at_subject_times,
+            cause,
         )
 
     # -- fit ----------------------------------------------------------------
@@ -742,7 +797,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         ``coef_path``. Returns the intermediate arrays :meth:`fit` uses for
         standard errors, BIC and the baseline hazard.
         """
-        prox_kind, alpha, gamma = self._resolve_penalty()
+        penalty = self._resolve_penalty()
         (
             x,
             time_arr,
@@ -752,16 +807,12 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             event_times,
             g_at_event_times,
             g_at_subject_times,
+            cause,
         ) = self._prepare(X, time_arr, event_arr, cengroup)
         p = x.shape[1]
         ncg = cengroups.shape[0]
 
-        if self.standardize:
-            x_kept, _center, scale, keep = _standardize(x)
-        else:
-            keep = np.ones(p, dtype=bool)
-            scale = np.ones(p)
-            x_kept = x
+        x_kept, _center, scale, keep = _standardize(x, scale_columns=self.standardize)
         scale_keep = scale[keep]
         # Fortran order makes the per-coordinate column slices in the
         # coordinate-descent sweep contiguous (cache-friendly).
@@ -780,29 +831,27 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                 event_internal,
                 cg_index,
                 ncg,
-                self.cause,
+                cause,
                 event_times,
                 g_at_event_times,
                 g_at_subject_times,
-                alpha,
+                penalty.alpha,
                 self.n_lambda,
                 self.lambda_min_ratio,
             )
 
-        coef_path_std, n_iter_path, deviance_path, null_dev, conv_flags, last_w = _fit_path(
+        coef_path_std, n_iter_path, deviance_path, null_dev, conv_flags = _fit_path(
             x_kept,
             time_arr,
             event_internal,
             cg_index,
             ncg,
-            self.cause,
+            cause,
             event_times,
             g_at_event_times,
             g_at_subject_times,
             lambdas,
-            prox_kind,
-            alpha,
-            gamma,
+            penalty,
             self.max_iter,
             self.tol,
         )
@@ -822,8 +871,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             event_times=event_times,
             g_at_event_times=g_at_event_times,
             g_at_subject_times=g_at_subject_times,
-            prox_kind=prox_kind,
-            gamma=gamma,
+            cause=cause,
+            penalty=penalty,
             lambdas=lambdas,
             coef_path_std=coef_path_std,
             coef_path=coef_path,
@@ -831,7 +880,6 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             deviance_path=deviance_path,
             null_dev=null_dev,
             conv_flags=conv_flags,
-            last_w=last_w,
         )
 
     def fit(
@@ -865,16 +913,31 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         x, x_kept, keep, scale_keep = path["x"], path["x_kept"], path["keep"], path["scale_keep"]
         time_arr, event_internal = path["time_arr"], path["event_internal"]
         cg_index, event_times = path["cg_index"], path["event_times"]
+        cause = path["cause"]  # internal coding (censoring = 0)
         g_at_event_times = path["g_at_event_times"]
         g_at_subject_times = path["g_at_subject_times"]
-        prox_kind, gamma, lambdas = path["prox_kind"], path["gamma"], path["lambdas"]
+        penalty, lambdas = path["penalty"], path["lambdas"]
         coef_path_std, coef_path = path["coef_path_std"], path["coef_path"]
         n_iter_path, deviance_path = path["n_iter_path"], path["deviance_path"]
-        null_dev, conv_flags, last_w = path["null_dev"], path["conv_flags"], path["last_w"]
+        null_dev, conv_flags = path["null_dev"], path["conv_flags"]
         n, p = x.shape
-        se_path = np.zeros((p, lambdas.shape[0]))
+        se_path = np.full((p, lambdas.shape[0]), np.nan)
+
+        def information(b, cols):
+            return _negative_log_pl(
+                b,
+                np.ascontiguousarray(x_kept[:, cols]),
+                time_arr,
+                event_internal,
+                cg_index,
+                cause,
+                event_times,
+                g_at_event_times,
+                g_at_subject_times,
+            )[2]
+
         se_path[keep] = _sandwich_se_path(
-            x_kept, coef_path_std, last_w, lambdas, scale_keep, prox_kind, gamma
+            n, coef_path_std, lambdas, scale_keep, penalty, information
         )
 
         df = (np.abs(coef_path) > 0.0).sum(axis=0)
@@ -895,16 +958,34 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         self.lambda_1se_ = None
         self.cv_deviance_ = None
         self.cv_deviance_se_ = None
+        self.cv_n_valid_folds_ = None
         if self.cv is not None:
-            cvm, cvse = self._cross_validate(X, time_arr, event_arr, cengroup, lambdas)
+            cvm, cvse, n_valid = self._cross_validate(X, time_arr, event_arr, cengroup, lambdas)
             self.cv_deviance_ = cvm
             self.cv_deviance_se_ = cvse
+            self.cv_n_valid_folds_ = n_valid
+            if np.all(np.isnan(cvm)):
+                raise ValueError(
+                    f"cross-validation could not score any lambda: none of the {self.cv} folds "
+                    f"has cause-{self.cause} events in both its training and validation parts. "
+                    "Use cv=None to select lambda by BIC."
+                )
+            if n_valid < self.cv:
+                warnings.warn(
+                    f"{self.cv - n_valid} of {self.cv} cross-validation folds have no "
+                    f"cause-{self.cause} events in their training or validation part and "
+                    f"were skipped; lambda was selected on {n_valid} folds.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             i_min = int(np.nanargmin(cvm))
             self.lambda_min_ = float(lambdas[i_min])
-            thresh = cvm[i_min] + cvse[i_min]
-            within = np.where(cvm <= thresh)[0]
-            i_1se = int(within.min()) if within.size else i_min
-            self.lambda_1se_ = float(lambdas[i_1se])
+            if n_valid > 1:
+                within = np.where(cvm <= cvm[i_min] + cvse[i_min])[0]
+                self.lambda_1se_ = float(lambdas[int(within.min())])
+            else:
+                # One valid fold gives no standard error, so no 1-SE rule.
+                self.lambda_1se_ = None
             self.lambda_index_ = i_min
         else:
             self.lambda_index_ = int(np.nanargmin(bic_path))
@@ -924,7 +1005,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             time_arr,
             event_internal,
             cg_index,
-            self.cause,
+            cause,
             event_times,
             g_at_event_times,
             g_at_subject_times,
@@ -943,14 +1024,13 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         likelihood is evaluated at the coefficients fitted on the other
         folds. Folds run in parallel (``n_jobs``); the result is
         independent of how the folds are scheduled. Returns
-        ``(mean_deviance, deviance_se)`` per ``lambda``.
+        ``(deviance, deviance_se)`` per ``lambda`` and the number of valid folds.
         """
         x = np.asarray(X, dtype=np.float64)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
         n = x.shape[0]
         k = int(self.cv)
-        cause = self.cause
         rng = np.random.default_rng(self.cv_random_state)
         fold_of = np.tile(np.arange(k), n // k + 1)[:n]
         rng.shuffle(fold_of)
@@ -965,24 +1045,23 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             event_times_full,
             g_e_full,
             g_s_full,
+            cause,  # internal coding (censoring = 0), for the full-data quantities
         ) = self._prepare(x, time_arr, event_arr, cengroup)
         ncg_full = cengroups_full.shape[0]
         n_lambda = lambdas.shape[0]
         cengroup_arr = None if cengroup is None else np.asarray(cengroup)
         template = clone(self).set_params(lambdas=lambdas, cv=None)
+        cause_rows = event_full == cause
 
         def _fold(fi):
             train = fold_of != fi
-            test = ~train
-            if not np.any(event_arr[train] == cause) or not np.any(event_arr[test] == cause):
+            test_cause = ~train & cause_rows
+            if not np.any(cause_rows[train]) or not np.any(test_cause):
                 return np.full(n_lambda, np.nan)
             cg_train = None if cengroup_arr is None else cengroup_arr[train]
             coef_path = template._path(x[train], time_arr[train], event_arr[train], cg_train)[
                 "coef_path"
             ]
-            test_cause = test & (event_full == cause)
-            if not np.any(test_cause):
-                return np.full(n_lambda, np.nan)
             eidx_test = np.searchsorted(event_times_full, time_full[test_cause])
             dev = np.full(n_lambda, np.nan)
             for li in range(n_lambda):
@@ -1006,12 +1085,21 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         n_jobs = 1 if self.n_jobs is None else self.n_jobs
         dev_per_fold = np.vstack(Parallel(n_jobs=n_jobs)(delayed(_fold)(fi) for fi in range(k)))
 
-        cvm = np.nansum(dev_per_fold, axis=0)
-        n_valid = np.sum(~np.isnan(dev_per_fold), axis=0)
-        with np.errstate(invalid="ignore"):
-            spread = np.nanstd(dev_per_fold, axis=0, ddof=1)
-        cvse = np.where(n_valid > 1, np.sqrt(np.maximum(n_valid, 1.0)) * spread, np.inf)
-        return cvm, cvse
+        # A fold is valid when it could be scored at all (cause-of-interest
+        # events on both sides of the split). Every lambda is summed over the
+        # same valid folds, so the sums are comparable; a lambda that cannot
+        # be scored on one of them has no CV deviance (NaN), not a smaller sum.
+        valid = ~np.all(np.isnan(dev_per_fold), axis=1)
+        n_valid = int(valid.sum())
+        if n_valid == 0:
+            return np.full(n_lambda, np.nan), np.full(n_lambda, np.nan), 0
+        dev = dev_per_fold[valid]
+        cvm = dev.sum(axis=0)  # NaN where any valid fold could not score the lambda
+        if n_valid > 1:
+            cvse = np.sqrt(n_valid) * dev.std(axis=0, ddof=1)
+        else:
+            cvse = np.full(n_lambda, np.nan)
+        return cvm, cvse, n_valid
 
     # -- predict ------------------------------------------------------------
 

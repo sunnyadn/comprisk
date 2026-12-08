@@ -66,3 +66,28 @@ def test_oob_score_matches_external_concordance():
         expected = concordance_index_cr(event, time, risk, cause=cause)
         actual = forest.oob_score(cause=cause)
         assert actual == pytest.approx(expected, rel=0, abs=1e-12)
+
+
+def test_oob_score_uses_only_rows_with_an_oob_prediction():
+    """With few trees some rows are in-bag in every tree. They have no OOB
+    prediction (NaN), and oob_score must not count them as risk 0."""
+    from comprisk.metrics import concordance_index_cr
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(200, 3))
+    time = rng.exponential(1.0, 200) + 0.1
+    event = rng.integers(0, 3, 200)
+    forest = CompetingRiskForest(n_estimators=3, samptype="swr", random_state=0).fit(X, time, event)
+    risk = forest.predict_oob_risk(cause=1)
+    never_oob = np.isnan(risk)
+    assert never_oob.any()
+    ok = ~never_oob
+    expected = concordance_index_cr(event[ok], time[ok], risk[ok], cause=1)
+    assert forest.oob_score(cause=1) == pytest.approx(expected, abs=1e-12)
+
+
+def test_oob_score_defaults_to_the_forests_cause():
+    forest, *_ = _fit()
+    forest.set_params(cause=2)  # scoring only reads it
+    assert forest.oob_score() == forest.oob_score(cause=2)
+    assert forest.oob_score() != forest.oob_score(cause=1)

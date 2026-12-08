@@ -15,8 +15,9 @@ from numba import njit
 # Device-helper buffer caps mirrored as module-level Python constants.
 # Bounds checked at launch time inside ``best_split_kernel_per_node``;
 # the v2 scan kernel allocates shared memory dynamically per launch,
-# but the time-bin axis still has to fit within the per-block budget
-# (~17 KB at K=8, T=256) which is well under the 48 KB default cap.
+# up to the device's opt-in per-block limit (see ``smem_bytes`` and
+# ``_allow_dynamic_shared_memory`` below; about 26 KB at K=2, T=256 and 82 KB
+# at K=8, T=256). The default ``split_ntime=10`` keeps T small.
 MAX_GPU_CAUSES = 8
 MAX_GPU_TIME_BINS = 256
 
@@ -39,6 +40,7 @@ extern "C" __global__ void histogram_kernel_per_level(
     const int* __restrict__ node_ends,            // (N_nodes,)
     unsigned int* __restrict__ event_hist_out,    // (N_nodes, mtry, n_bins, n_causes, n_time_bins)
     unsigned int* __restrict__ n_at_out,          // (N_nodes, mtry, n_bins, n_time_bins)
+    unsigned int* __restrict__ n_bin_out,         // (N_nodes, mtry, n_bins) every sample
     int n_bins, int n_causes, int n_time_bins, int mtry, int N_total)
 {
     // grid: (N_nodes, mtry, 1); block: (THREADS, 1, 1)
@@ -58,7 +60,9 @@ extern "C" __global__ void histogram_kernel_per_level(
     for (int i = start + tid; i < end; i += blockDimX) {
         int s = sample_perm[i];
         unsigned char b = X_binned[(long long)s * mtry + feat];
+        atomicAdd(&n_bin_out[((long long)node * mtry + feat) * n_bins + b], 1u);
         int t = t_idx[s];
+        if (t < 0) continue;  // censored before the first grid time: never at risk
         int ev = event[s];
         if (ev >= 1 && ev <= n_causes) {
             atomicAdd(&event_hist_out[ehb + ((long long)b * n_causes + (ev - 1)) * n_time_bins + t], 1u);
@@ -78,6 +82,7 @@ def histogram_kernel_per_level(
     node_ends,  # cupy (N_nodes,) int32
     event_hist_out,  # cupy (N_nodes, mtry, n_bins, n_causes, n_time_bins) uint32 (zeroed)
     n_at_out,  # cupy (N_nodes, mtry, n_bins, n_time_bins) uint32 (zeroed)
+    n_bin_out,  # cupy (N_nodes, mtry, n_bins) uint32 (zeroed): every sample per bin
     *,
     n_bins: int,
     n_causes: int,
@@ -88,7 +93,7 @@ def histogram_kernel_per_level(
 
     Kernel writes via uint32 atomicAdd; result is order-independent (commutative
     integer add), so equal-seed runs produce bit-identical histograms. Caller
-    must pre-zero event_hist_out and n_at_out.
+    must pre-zero event_hist_out, n_at_out and n_bin_out.
     """
     N_nodes = node_starts.shape[0]
     N_total = X_binned.shape[0]
@@ -108,6 +113,7 @@ def histogram_kernel_per_level(
             node_ends,
             event_hist_out,
             n_at_out,
+            n_bin_out,
             np.int32(n_bins),
             np.int32(n_causes),
             np.int32(n_time_bins),
@@ -142,9 +148,26 @@ _BEST_SPLIT_V2_SRC = r"""
 #define MAX_CAUSES 8
 #define MAX_TIME_BINS 256
 
+// Sum parts[0], parts[stride], ... (n of them) in ascending order, as the CPU
+// _sum_sorted does: a sum over causes taken in cause-number order changes in
+// its last bits when the causes are renumbered, which flips exact ties.
+__device__ double sum_sorted_strided(const double* parts, int n, int stride) {
+    double v[MAX_CAUSES];
+    for (int i = 0; i < n; i++) {
+        double x = parts[i * stride];
+        int j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+        v[j + 1] = x;
+    }
+    double total = 0.0;
+    for (int i = 0; i < n; i++) total += v[i];
+    return total;
+}
+
 extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     const unsigned int* __restrict__ event_hist,  // (N_nodes, mtry, n_bins, n_causes, n_time_bins)
     const unsigned int* __restrict__ n_at,        // (N_nodes, mtry, n_bins, n_time_bins)
+    const unsigned int* __restrict__ n_bin,       // (N_nodes, mtry, n_bins) every sample
     const bool* __restrict__ cand_mask,           // (N_nodes, mtry, n_bins-1)
     int* __restrict__ pf_bin,                     // (N_nodes, mtry) per-(node,feat) best bin
     double* __restrict__ pf_stat,                 // (N_nodes, mtry) per-(node,feat) best stat
@@ -165,8 +188,8 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     //   d_any_total   [n_time_bins]
     //   ar_total_inc  [n_causes * n_time_bins] (Lau cumsum, splitrule 0 only)
     //   ar_left_inc   [n_causes * n_time_bins] (Lau cumsum, splitrule 0 only)
-    //   red_num       [THREADS]
-    //   red_var       [THREADS]
+    //   red_num       [n_causes * THREADS] (one block reduction per cause)
+    //   red_var       [n_causes * THREADS]
     //   s_scalars     [4 ints] (n_left, best_b, n_total, _)
     //   s_best_stat   [1 double]
     extern __shared__ char smem[];
@@ -179,8 +202,8 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     double* s_ar_total_inc  = s_d_any_total   + n_time_bins;
     double* s_ar_left_inc   = s_ar_total_inc  + n_causes * n_time_bins;
     double* s_red_num       = s_ar_left_inc   + n_causes * n_time_bins;
-    double* s_red_var       = s_red_num       + blockDimX;
-    int*    s_scalars       = (int*)(s_red_var + blockDimX);
+    double* s_red_var       = s_red_num       + n_causes * blockDimX;
+    int*    s_scalars       = (int*)(s_red_var + n_causes * blockDimX);
     double* s_best_stat     = (double*)(s_scalars + 4);  // 8-byte aligned
 
     // Initialize accumulators (each thread inits its t-stripe).
@@ -207,8 +230,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     long long ehb = ((long long)node * mtry + feat) * n_bins * n_causes * n_time_bins;
 
     // at_risk_total: each thread reverse-cumsums one (or several) bins along t,
-    // atomically adding into shared at_risk_total. Per-bin n_total contribution
-    // captured from t=0 running.
+    // atomically adding into shared at_risk_total. n_total counts every
+    // sample, including those censored before the first grid time.
+    long long nbb = ((long long)node * mtry + feat) * n_bins;
     int n_total_local = 0;
     for (int b = tid; b < n_bins; b += blockDimX) {
         long long bin_off_n = ahb + (long long)b * n_time_bins;
@@ -218,7 +242,7 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
             running += (double)v;
             atomicAdd(&s_at_risk_total[t], running);
         }
-        n_total_local += (int)running;
+        n_total_local += (int)n_bin[nbb + b];
     }
     // Sum n_total across threads via shared scratch (red_num).
     s_red_num[tid] = (double)n_total_local;
@@ -279,7 +303,7 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                 running += (double)v;
                 s_at_risk_left[t] += running;
             }
-            n_left = s_scalars[0] + (int)running;
+            n_left = s_scalars[0] + (int)n_bin[nbb + b];
             s_scalars[0] = n_left;
         }
         // d_k_left += event_hist[b, k, t]; d_any_left = sum_k d_k_left.
@@ -304,9 +328,13 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
         if (n_left < min_samples_leaf || n_right < min_samples_leaf) eligible = false;
         if (!eligible) continue;
 
-        // (iii) per-thread partial sums over t-stripe
-        double thread_num = 0.0;
-        double thread_var = 0.0;
+        // (iii) per-thread partial sums over t-stripe, kept per cause so the
+        // causes can be combined in value order below (the statistic must not
+        // depend on how the causes are numbered).
+        double thread_num[MAX_CAUSES];
+        double thread_var[MAX_CAUSES];
+        for (int k = 0; k < MAX_CAUSES; k++) { thread_num[k] = 0.0; thread_var[k] = 0.0; }
+        int n_parts = (splitrule_code == 0) ? n_causes : 1;
 
         if (splitrule_code == 0) {
             // Build ar_left_inc[k, t] (Lau cumsum on left); same shape as setup pass.
@@ -327,9 +355,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                     double arlinc_t = s_ar_left_inc[k * n_time_bins + t];
                     double d_t  = s_d_k_total[k * n_time_bins + t];
                     double dl_t = s_d_k_left[k * n_time_bins + t];
-                    thread_num += dl_t - d_t * arlinc_t / arinc_t;
+                    thread_num[k] += dl_t - d_t * arlinc_t / arinc_t;
                     if (ar_total_t >= 2.0) {
-                        thread_var += d_t * arlinc_t * (arinc_t - arlinc_t) * (arinc_t - d_t)
+                        thread_var[k] += d_t * arlinc_t * (arinc_t - arlinc_t) * (arinc_t - d_t)
                                      / (arinc_t * arinc_t * (arinc_t - 1.0));
                     }
                 }
@@ -342,20 +370,24 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                 double d_t  = s_d_k_total[kc * n_time_bins + t];
                 double dl_t = s_d_k_left[kc * n_time_bins + t];
                 double arl_t = s_at_risk_left[t];
-                thread_num += dl_t - d_t * arl_t / ar_t;
-                thread_var += d_t * arl_t * (ar_t - arl_t) * (ar_t - d_t)
+                thread_num[0] += dl_t - d_t * arl_t / ar_t;
+                thread_var[0] += d_t * arl_t * (ar_t - arl_t) * (ar_t - d_t)
                              / (ar_t * ar_t * (ar_t - 1.0));
             }
         }
 
-        // Reduce num and var across the block.
-        s_red_num[tid] = thread_num;
-        s_red_var[tid] = thread_var;
+        // Reduce num and var across the block, one reduction per cause.
+        for (int k = 0; k < n_parts; k++) {
+            s_red_num[k * blockDimX + tid] = thread_num[k];
+            s_red_var[k * blockDimX + tid] = thread_var[k];
+        }
         __syncthreads();
         for (int s = blockDimX / 2; s > 0; s >>= 1) {
             if (tid < s) {
-                s_red_num[tid] += s_red_num[tid + s];
-                s_red_var[tid] += s_red_var[tid + s];
+                for (int k = 0; k < n_parts; k++) {
+                    s_red_num[k * blockDimX + tid] += s_red_num[k * blockDimX + tid + s];
+                    s_red_var[k * blockDimX + tid] += s_red_var[k * blockDimX + tid + s];
+                }
             }
             __syncthreads();
         }
@@ -363,8 +395,8 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
         // tid==0 computes stat and updates best (lowest b on within-block tie
         // is preserved by strict-greater update — b iterates ascending).
         if (tid == 0) {
-            double num_sum = s_red_num[0];
-            double var_sum = s_red_var[0];
+            double num_sum = sum_sorted_strided(s_red_num, n_parts, blockDimX);
+            double var_sum = sum_sorted_strided(s_red_var, n_parts, blockDimX);
             if (var_sum >= 1e-12) {
                 double stat = num_sum * num_sum / var_sum;
                 if (!isnan(stat) && stat > s_best_stat[0]) {
@@ -459,9 +491,31 @@ extern "C" __global__ void best_split_v2_reduce_features(
 """
 
 
+def _allow_dynamic_shared_memory(kernel, smem_bytes: int) -> None:
+    """Let ``kernel`` launch with ``smem_bytes`` of dynamic shared memory.
+
+    CUDA caps dynamic shared memory at 48 KB per block unless the kernel opts
+    in, up to the device's ``MaxSharedMemoryPerBlockOptin``. Raises
+    ``ValueError`` if the device cannot provide it.
+    """
+    default_cap = 48 * 1024
+    if smem_bytes <= default_cap:
+        return
+    import cupy as cp
+
+    limit = int(cp.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"])
+    if smem_bytes > limit:
+        raise ValueError(
+            f"the GPU split kernel needs {smem_bytes} bytes of shared memory per block "
+            f"but this device allows {limit}; use fewer split time bins (split_ntime)"
+        )
+    kernel.max_dynamic_shared_size_bytes = smem_bytes
+
+
 def best_split_kernel_per_node(
     event_hist,  # cupy (N_nodes, mtry, n_bins, n_causes, n_time_bins) uint32
     n_at,  # cupy (N_nodes, mtry, n_bins, n_time_bins) uint32
+    n_bin,  # cupy (N_nodes, mtry, n_bins) uint32: every sample per bin
     cand_mask,  # cupy (N_nodes, mtry, n_bins-1) bool
     out_feat,  # cupy (N_nodes,) int32
     out_bin,  # cupy (N_nodes,) int32
@@ -526,23 +580,26 @@ def best_split_kernel_per_node(
     # Per-block shared-memory budget (doubles unless noted):
     #   at_risk_left, at_risk_total, d_any_left, d_any_total: 4 * T
     #   d_k_left, d_k_total, ar_total_inc, ar_left_inc:       4 * K * T
-    #   red_num, red_var:                                     2 * THREADS
+    #   red_num, red_var:                                     2 * K * THREADS
     #   best_stat:                                            1
     #   plus s_scalars (4 ints = 16 B) + alignment slack
-    # At K=8, T=256, THREADS=64 the budget is ~17 KB, well under the 48 KB
-    # default per-block cap on RTX 5070 Ti / A6000.
+    # At T=256, THREADS=64 this is about 26 KB for K=2 and 82 KB for K=8.
+    # Above the 48 KB default per-block cap the kernel opts in to the
+    # device's larger limit (99 KB on A6000 / L40S).
     threads = 64
     smem_bytes = (
-        8 * (4 * n_time_bins + 4 * n_causes * n_time_bins + 2 * threads + 1)
+        8 * (4 * n_time_bins + 4 * n_causes * n_time_bins + 2 * n_causes * threads + 1)
         + 16  # s_scalars (4 ints)
         + 16  # alignment slack
     )
+    _allow_dynamic_shared_memory(scan_kernel, smem_bytes)
     scan_kernel(
         (N_nodes, mtry, 1),
         (threads, 1, 1),
         (
             event_hist,
             n_at,
+            n_bin,
             cand_mask,
             pf_bin,
             pf_stat,
@@ -585,6 +642,8 @@ def _accumulate_leaf_cpu(
     leaf_ar[leaf_idx] = 0
     for s in idx_view:
         ti = t_idx_full[s]
+        if ti < 0:  # censored before the first grid time
+            continue
         ev = event[s]
         if 1 <= ev <= n_causes:
             leaf_ec[leaf_idx, ev - 1, ti] += 1
@@ -632,6 +691,7 @@ extern "C" __global__ void leafify_accumulate_kernel(
     for (int i = start + tid; i < end; i += blockDimX) {
         int s = sample_perm[i];
         int ti = t_idx_full[s];
+        if (ti < 0) continue;  // censored before the first grid time
         int ev = event[s];
         if (ev >= 1 && ev <= n_causes) {
             atomicAdd(&leaf_event_counts[ec_off + (long long)(ev - 1) * n_time_bins + ti], 1u);
@@ -1020,6 +1080,7 @@ def build_flat_tree_gpu(
     # written by leafify_kernel_per_level (atomicAdd into pre-zeroed slices).
     leaf_event_counts_d = cp.zeros((N_max_nodes, n_causes, n_time_bins_full), dtype=cp.uint32)
     leaf_at_risk_d = cp.zeros((N_max_nodes, n_time_bins_full), dtype=cp.uint32)
+    out_leaf_n = np.zeros(N_max_nodes, dtype=np.uint32)  # in-bag samples per leaf
 
     n_nodes_used = 1
     n_leaves_used = 0
@@ -1039,6 +1100,7 @@ def build_flat_tree_gpu(
             starts_h[k] = s
             ends_h[k] = e
             out_idx_h[k] = li
+            out_leaf_n[li] = e - s
         leafify_kernel_per_level(
             sample_perm_dev,
             t_idx_full_d,
@@ -1117,6 +1179,7 @@ def build_flat_tree_gpu(
         cand_mask_d = cp.asarray(cand_mask_h)
         ehist = cp.zeros((N_active, mtry, n_bins, n_causes, n_time_bins_split), dtype=cp.uint32)
         nat = cp.zeros((N_active, mtry, n_bins, n_time_bins_split), dtype=cp.uint32)
+        nbin = cp.zeros((N_active, mtry, n_bins), dtype=cp.uint32)
 
         # histogram_kernel_per_level reads X_binned[s * mtry + feat] where
         # s is a global sample index from sample_perm. For per-node mtry we
@@ -1144,6 +1207,7 @@ def build_flat_tree_gpu(
             node_ends_d,
             ehist,
             nat,
+            nbin,
             n_bins=n_bins,
             n_causes=n_causes,
             n_time_bins=n_time_bins_split,
@@ -1156,6 +1220,7 @@ def build_flat_tree_gpu(
         best_split_kernel_per_node(
             ehist,
             nat,
+            nbin,
             cand_mask_d,
             out_feat_d,
             out_bin_d,
@@ -1276,4 +1341,5 @@ def build_flat_tree_gpu(
         leaf_idx_of_node=out_leaf_idx_of_node[:n_nodes_used],
         leaf_event_counts=out_leaf_event_counts,
         leaf_at_risk=out_leaf_at_risk,
+        leaf_n=out_leaf_n[:n_leaves_used].copy(),
     )

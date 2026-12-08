@@ -50,7 +50,7 @@ def _naive_oob_vimp(forest, *, cause: int, random_state: int) -> np.ndarray:
         _derive_perm_seeds,
         _predict_tree_mortality,
     )
-    from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
+    from comprisk.metrics import concordance_index_uno_cr
 
     X = forest._X_train_oob_
     time = forest._y_train_oob_["time"]
@@ -60,8 +60,6 @@ def _naive_oob_vimp(forest, *, cause: int, random_state: int) -> np.ndarray:
     bin_edges = forest.bin_edges_ if forest.mode == "default" else None
     time_grid = forest.time_grid_ if forest.mode == "default" else forest.unique_times_
     seeds = _derive_perm_seeds(random_state, n_trees, n_features)
-
-    uno_weights = compute_uno_weights(time, event)
 
     # Reference ensemble mortality
     ref_pred_sum = np.zeros(n_train)
@@ -88,7 +86,6 @@ def _naive_oob_vimp(forest, *, cause: int, random_state: int) -> np.ndarray:
         time[mask],
         ref_pred[mask],
         cause=cause,
-        weights=uno_weights[mask],
     )
 
     # Per-feature permuted ensemble mortality
@@ -122,7 +119,6 @@ def _naive_oob_vimp(forest, *, cause: int, random_state: int) -> np.ndarray:
             time[local_mask],
             perm_pred[local_mask],
             cause=cause,
-            weights=uno_weights[local_mask],
         )
         out[f] = ref_C - perm_C
     return out

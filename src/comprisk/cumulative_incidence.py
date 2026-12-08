@@ -42,7 +42,8 @@ class CIFCurve:
     Stores the CIF jump times and corresponding step values plus pointwise
     variance estimates. The step function is right-continuous: the CIF at a
     query time ``q`` is the value at the latest jump time ``<= q``, or zero
-    if ``q`` lies before the first jump.
+    if ``q`` lies before the first jump. Beyond the stratum's last observed
+    time it is NaN, as in ``cmprsk::timepoints``: no subject is followed there.
 
     Attributes
     ----------
@@ -52,11 +53,14 @@ class CIFCurve:
         Cumulative incidence values at the jump times.
     var : np.ndarray of shape (n_jumps,)
         Pointwise variance estimates at the jump times.
+    last_time : float
+        Last observed time (event or censoring) in the stratum.
     """
 
     times: np.ndarray = field(default_factory=lambda: np.zeros(0))
     cif: np.ndarray = field(default_factory=lambda: np.zeros(0))
     var: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    last_time: float = np.inf
 
     def evaluate(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate the right-continuous step function at query times.
@@ -69,20 +73,22 @@ class CIFCurve:
         Returns
         -------
         cif_at_t : np.ndarray
-            CIF values at the query times. Zero below the first jump,
-            value at the last jump for queries beyond the last jump.
+            CIF values at the query times. Zero below the first jump, the
+            value at the last jump up to ``last_time``, NaN beyond it.
         var_at_t : np.ndarray
             Pointwise variance at the query times, with the same step
             convention.
         """
         t = np.asarray(t, dtype=np.float64)
         if self.times.size == 0:
-            return np.zeros_like(t), np.zeros_like(t)
-        # Right-continuous: index of latest jump time <= q.
-        idx = np.searchsorted(self.times, t, side="right") - 1
-        cif_out = np.where(idx >= 0, self.cif[np.clip(idx, 0, None)], 0.0)
-        var_out = np.where(idx >= 0, self.var[np.clip(idx, 0, None)], 0.0)
-        return cif_out, var_out
+            cif_out, var_out = np.zeros_like(t), np.zeros_like(t)
+        else:
+            # Right-continuous: index of latest jump time <= q.
+            idx = np.searchsorted(self.times, t, side="right") - 1
+            cif_out = np.where(idx >= 0, self.cif[np.clip(idx, 0, None)], 0.0)
+            var_out = np.where(idx >= 0, self.var[np.clip(idx, 0, None)], 0.0)
+        beyond = t > self.last_time
+        return np.where(beyond, np.nan, cif_out), np.where(beyond, np.nan, var_out)
 
 
 def _aalen_johansen_curves(
@@ -105,10 +111,11 @@ def _aalen_johansen_curves(
     Returns a dict mapping each requested cause code to a ``CIFCurve``.
     """
     # --- group counts at unique event times -----------------------------------
+    last_time = float(time.max())
     is_event = event > 0
     event_times = np.unique(time[is_event])
     if event_times.size == 0:
-        return {k: CIFCurve() for k in requested_causes}
+        return {k: CIFCurve(last_time=last_time) for k in requested_causes}
 
     # Recurse over all observed causes, not just the requested subset, so the
     # at-risk dynamics and cross-cause variance terms are complete.
@@ -222,10 +229,11 @@ def _aalen_johansen_curves(
             times=np.asarray(jump_times[k], dtype=np.float64),
             cif=np.asarray(jump_cif[k], dtype=np.float64),
             var=np.asarray(jump_var[k], dtype=np.float64),
+            last_time=last_time,
         )
         for k in cause_codes
     }
-    return {k: fitted.get(k, CIFCurve()) for k in requested_causes}
+    return {k: fitted.get(k, CIFCurve(last_time=last_time)) for k in requested_causes}
 
 
 class CumulativeIncidence:
@@ -351,9 +359,10 @@ class CumulativeIncidence:
         Returns
         -------
         est : np.ndarray of shape (n_curves, n_t)
-            Cumulative incidence at the query times.
+            Cumulative incidence at the query times. NaN beyond the group's
+            last observed time, as in ``cmprsk::timepoints``.
         var : np.ndarray of shape (n_curves, n_t)
-            Pointwise variance at the query times.
+            Pointwise variance at the query times, NaN where ``est`` is.
         """
         if not hasattr(self, "curves_"):
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
@@ -367,9 +376,7 @@ class CumulativeIncidence:
         est = np.zeros((n_curves, n_t), dtype=np.float64)
         var = np.zeros((n_curves, n_t), dtype=np.float64)
         for i, key in enumerate(keys):
-            cif_at, var_at = self.curves_[key].evaluate(t_arr)
-            est[i] = cif_at
-            var[i] = var_at
+            est[i], var[i] = self.curves_[key].evaluate(t_arr)
         return est, var
 
 
@@ -411,14 +418,11 @@ def _cif_interval(
     """
     if method not in CI_METHODS:
         raise ValueError(f"method must be one of {CI_METHODS}, got {method!r}")
-    curve = CumulativeIncidence().fit(time=time, event=event).curves_.get((None, cause))
-    est, var = 0.0, 0.0
-    if t > time.max():
-        # No subject is followed to t, so the estimate is not identified.
-        est = float("nan")
-    elif curve is not None:
-        cif_at, var_at = curve.evaluate(np.array([t], dtype=np.float64))
-        est, var = float(cif_at[0]), float(var_at[0])
+    curve = (
+        CumulativeIncidence(cause_codes=[cause]).fit(time=time, event=event).curves_[(None, cause)]
+    )
+    cif_at, var_at = curve.evaluate(np.array([t], dtype=np.float64))
+    est, var = float(cif_at[0]), float(var_at[0])
     alpha = 1.0 - level
     if method == "loglog":
         if not 0.0 < est < 1.0:

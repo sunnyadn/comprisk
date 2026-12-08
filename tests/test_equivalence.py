@@ -143,7 +143,7 @@ def test_default_mode_cindex_stable_across_seeds():
     same data, compute C-index per forest, require that the seed-to-seed
     standard deviation is plausible (not catastrophic).
     """
-    from comprisk.metrics import concordance_index_uno_cr
+    from comprisk.metrics import concordance_index_cr
 
     X, time, event = load_dataset("pbc")
     rng = np.random.default_rng(0)
@@ -164,13 +164,7 @@ def test_default_mode_cindex_stable_across_seeds():
         cif = f.predict_cif(X[te])  # (n_te, n_causes, n_time)
         # Mortality risk score = integrated CIF for cause 1.
         risk = cif[:, 0, :].sum(axis=1)
-        c = concordance_index_uno_cr(
-            event=event[te],
-            time=time[te],
-            estimate=risk,
-            cause=1,
-            weights=np.ones(len(te), dtype=np.float64),
-        )
+        c = concordance_index_cr(event[te], time[te], risk, cause=1)
         cindexes.append(c)
 
     cindexes = np.array(cindexes)

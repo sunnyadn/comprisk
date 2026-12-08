@@ -87,14 +87,17 @@ chf_full = forest.predict_chf(X)
 chf_at   = forest.predict_chf(X, times=[1.0, 2.0])
 
 # (d) Per-subject risk scalar — convenient for Wolbers C-index pairs.
-risk_cause1 = forest.predict_risk(X, cause=1)            # default: integrated CHF over time grid
+risk_cause1 = forest.predict_risk(X, cause=1)            # default: CIF integrated over the time grid
 risk_cif_last = forest.predict_risk(X, cause=1, kind="cif_last")  # CIF at t_max
 ```
 
 `kind` for `predict_risk`:
 
-- `"integrated_chf"` (default) — the rfSRC `predict$predicted[, cause]`
-  convention. Captures curve shape + saturation behaviour.
+- `"integrated_cif"` (default) — the cause-specific CIF integrated over the
+  time grid, the expected time lost to the cause; the rfSRC
+  `predict$predicted[, cause]` convention. It accounts for competing causes.
+- `"integrated_chf"` — the cause-specific CHF summed over the grid; the
+  default before 0.11.
 - `"cif_last"` — single-time-point summary (`CIF[k, t_max]`). Simpler but
   loses signal when CIF saturates near 1.
 
@@ -112,21 +115,19 @@ c_cause1 = forest.score(X, time, event, cause=1)
 c_cause2 = forest.score(X, time, event, cause=2)
 ```
 
-For Uno IPCW C-index (recommended in heavily-censored data), use the
-top-level metric on a precomputed risk vector:
+For the inverse-probability-of-censoring weighted C-index (Wolbers et al.
+2014; recommended in heavily censored data), use the top-level metric on a
+risk vector. It estimates the censoring weights itself; see
+[Concordance under competing risks](cindex.md):
 
 ```python
-from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
+from comprisk import concordance_index_uno_cr
 
-w = compute_uno_weights(time, event)                 # IPCW weights, shape (n,)
 risk = forest.predict_risk(X, cause=1)
-c_uno = concordance_index_uno_cr(event, time, risk, cause=1, weights=w)
+c_ipcw = concordance_index_uno_cr(event, time, risk, cause=1)
 ```
 
-`compute_uno_weights` defaults to ESS-truncation gating
-(`gmin="auto"`, `ess_frac=0.20`), per Cole & Hernán (2008).
-
-For a **confidence interval** on the Uno C-index, use the closed-form
+For a **confidence interval** on the weighted C-index, use the closed-form
 influence-function estimator instead of bootstrapping — it is deterministic
 and orders of magnitude faster:
 
@@ -141,8 +142,9 @@ delta = concordance_index_delta_ci(event, time, risk_a, risk_b, cause=1)
 print(delta.estimate, delta.ci_low, delta.ci_high, delta.pvalue)
 ```
 
-The variance includes the censoring-`G` estimation error; tail stabilisation
-(the default `gmin="auto"`, or an explicit `tau`) keeps it valid.
+The variance includes the censoring-`G` estimation error. In heavily censored
+right tails the weights grow; truncating the cases with `tau` keeps the
+variance stable.
 
 ### Cross-validation
 
@@ -258,7 +260,7 @@ vimp_oob = forest.compute_importance(random_state=42)
 print(vimp_oob.sort_values("composite_vimp", ascending=False).head())
 ```
 
-OOB scoring uses the Uno IPCW C-index over the cached training data, with
+OOB scoring uses the weighted (IPCW) C-index over the cached training data, with
 each tree's permutation seeded reproducibly so results are bit-equivalent
 across `n_jobs`.
 
@@ -335,9 +337,10 @@ shap_slice = shap[:, :, -1, 0]   # last timepoint, cause 1  (n, p)
 
 # "Risk-score" SHAP — collapse the time axis to one scalar per cause
 # *before* the attribution (the (n, p, n_times, n_causes) tensor is never
-# built). Output shape (n, p, n_causes). "sum" == shap.sum(axis=2) exactly;
-# "trapezoid" is the grid-spacing-aware time integral.
-risk_shap, risk_base = forest.shap_values(X[:10], time_aggregate="sum")
+# built). Output shape (n, p, n_causes). "integrated_cif" explains the
+# default predict_risk score; "sum" == shap.sum(axis=2) exactly; "trapezoid"
+# is the grid-spacing-aware time integral.
+risk_shap, risk_base = forest.shap_values(X[:10], time_aggregate="integrated_cif")
 
 # Threaded over samples (default n_jobs=-1 = all cores). Bit-identical across
 # thread counts; on a many-core node it scales ~linearly with cores.

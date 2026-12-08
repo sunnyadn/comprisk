@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from comprisk import FineGrayRegression, Surv
+from comprisk import CauseSpecificCox, FineGrayRegression, PenalizedFineGrayRegression, Surv
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -166,3 +166,63 @@ def test_cengroup_path_runs():
     fg_no_cg = FineGrayRegression().fit(X, time=time, event=event)
     # Different cengroup yields different fit (KM-of-censoring per stratum).
     assert not np.allclose(fg.coef_, fg_no_cg.coef_, atol=1e-8)
+
+
+def _cengroup_data():
+    """The crr cengroup cross-check data: (frame, X, time, status)."""
+    d = pd.read_csv(FIXTURES_DIR / "crr_cengroup_data.csv")
+    return d, d[["x1", "x2", "x3"]].to_numpy(), d["time"].to_numpy(), d["status"].to_numpy()
+
+
+def test_cengroup_matches_crr_beyond_a_strata_follow_up():
+    """Stratified censoring with cause-2 events after another stratum's last
+    observed time: the censoring survival there is 0, as in cmprsk::crr
+    (pyOpenSci review #340 audit). Reference: tests/cross_check_crr_cengroup.R."""
+    d, X, t, e = _cengroup_data()
+    ref = pd.read_csv(FIXTURES_DIR / "crr_cengroup_ref.csv")
+    fg = FineGrayRegression(cause=2).fit(X, t, e, cengroup=d["cg"].to_numpy())
+    np.testing.assert_allclose(fg.coef_, ref.loc[ref.kind == "coef", "value"], atol=1e-9)
+    assert fg.log_likelihood_ == pytest.approx(
+        ref.loc[ref.kind == "loglik", "value"].item(), abs=1e-8
+    )
+    times = ref.loc[ref.kind == "time", "value"].to_numpy()
+    cif = fg.predict_cumulative_incidence(X[:5], times=times)
+    np.testing.assert_allclose(
+        cif, ref.loc[ref.kind == "cif", "value"].to_numpy().reshape(-1, 5).T, atol=1e-9
+    )
+
+
+def test_cengroup_labels_need_not_be_integers():
+    d, X, t, e = _cengroup_data()
+    as_int = FineGrayRegression(cause=2).fit(X, t, e, cengroup=d["cg"].to_numpy())
+    as_float = FineGrayRegression(cause=2).fit(X, t, e, cengroup=d["cg"].to_numpy() + 0.5)
+    as_str = FineGrayRegression(cause=2).fit(X, t, e, cengroup=d["cg"].astype(str).to_numpy())
+    np.testing.assert_array_equal(as_float.coef_, as_int.coef_)
+    np.testing.assert_array_equal(as_str.coef_, as_int.coef_)
+
+
+@pytest.mark.parametrize("estimator", ["fg", "pfg"])
+def test_cause_coded_zero_with_nonzero_cencode(estimator):
+    """Censoring coded 5 and the cause of interest coded 0: the fit equals the
+    one on the usual coding (censoring 0, cause 1), and cause == cencode is an
+    error (pyOpenSci review #340 audit)."""
+    _, X, t, e = _cengroup_data()
+    usual = np.where(e == 2, 1, np.where(e == 0, 0, 2))  # cause of interest 1, censoring 0
+    recoded = np.where(usual == 1, 0, np.where(usual == 0, 5, 2))  # cause 0, censoring 5
+    cls = FineGrayRegression if estimator == "fg" else PenalizedFineGrayRegression
+    kw = {} if estimator == "fg" else {"lambdas": [0.05]}
+    a = cls(cause=1, **kw).fit(X, t, usual)
+    b = cls(cause=0, cencode=5, **kw).fit(X, t, recoded)
+    np.testing.assert_allclose(b.coef_, a.coef_, atol=1e-12)
+    assert b.score(X, t, recoded) == pytest.approx(a.score(X, t, usual), abs=1e-12)
+    with pytest.raises(ValueError, match="must differ"):
+        cls(cause=5, cencode=5, **kw).fit(X, t, recoded)
+
+
+def test_cause_specific_cox_score_honours_cencode():
+    d, X, t, e = _cengroup_data()
+    recoded = d["status_c9"].to_numpy()  # censoring coded 9
+    a = CauseSpecificCox(cause=2).fit(X, t, e)
+    b = CauseSpecificCox(cause=2, cencode=9).fit(X, t, recoded)
+    np.testing.assert_array_equal(b.coef_, a.coef_)
+    assert b.score(X, t, recoded) == pytest.approx(a.score(X, t, e), abs=1e-12)

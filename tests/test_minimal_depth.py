@@ -115,7 +115,8 @@ def test_planted_signal_ranks_above_noise():
 
 def test_pure_stump_edge_case():
     """Forest fit on near-zero-event data yields pure stumps; D_T = 0 so all
-    features get min_depth = 0 (sentinel) and threshold = 0 (degenerate)."""
+    features get min_depth = 0 (sentinel) and threshold = 0 (degenerate). No
+    tree splits on anything, so nothing is selected."""
     rng = np.random.RandomState(0)
     n, p = 50, 4
     X = rng.randn(n, p)
@@ -130,7 +131,7 @@ def test_pure_stump_edge_case():
     ).fit(X, y)
     df = forest.minimal_depth()
     assert (df["mean_min_depth"] == 0.0).all()
-    assert df["selected"].all()  # 0 <= 0 trivially
+    assert not df["selected"].any()
 
 
 def test_tree_mode_coverage():

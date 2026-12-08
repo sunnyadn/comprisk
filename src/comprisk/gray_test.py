@@ -109,6 +109,8 @@ def _coerce_inputs(
     m = np.zeros(event_int.shape[0], dtype=np.int64)
     is_event = event_int != 0
     is_cause = is_event & (event_int == cause)
+    if not np.any(is_cause):
+        raise ValueError(f"no events of cause {cause}; Gray's test is undefined")
     m[is_cause] = 1
     m[is_event & ~is_cause] = 2
 

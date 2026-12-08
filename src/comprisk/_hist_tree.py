@@ -44,6 +44,9 @@ class HistTreeNode:
     # Internal nodes leave count fields None.
     event_counts_sparse: SparseEventCounts | None = None
     at_risk_sparse: SparseAtRisk | None = None
+    # In-bag samples in a leaf (the TreeSHAP cover); None on internal nodes
+    # and on trees built before it was recorded.
+    n_samples: int | None = None
     # Grid shape needed to materialize dense views without querying the forest.
     _n_causes: int = 0
     _n_time_bins: int = 0
@@ -91,6 +94,8 @@ def _leaf_counts(
     at_risk[t]         = count of samples with time_index >= t.
     """
     event_counts = np.zeros((n_causes, n_time_bins), dtype=np.uint32)
+    in_grid = time_indices >= 0  # -1: censored before the first grid time
+    time_indices, event = time_indices[in_grid], event[in_grid]
     for k in range(n_causes):
         mask = event == (k + 1)
         if mask.any():
@@ -392,6 +397,7 @@ def _make_leaf(
         is_leaf=True,
         event_counts_sparse=to_sparse_event_counts(event_counts),
         at_risk_sparse=to_sparse_at_risk(at_risk),
+        n_samples=int(time_indices.size),
         _n_causes=n_causes,
         _n_time_bins=n_time_bins,
     )

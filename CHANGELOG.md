@@ -11,6 +11,185 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [Unreleased]
+
+Responses to pyOpenSci review #340 (reviewer 2, second round), and an audit of
+the same kind of problem across the package.
+
+### Changed (results change)
+
+- **Competing-risks C-index now follows Wolbers et al. (2014).** One estimator
+  serves `concordance_index_cr` (unweighted, Section 3.2), `concordance_index_uno_cr`
+  (inverse-probability-of-censoring weighted, eq. 3.4), `concordance_index_ci`,
+  `concordance_index_delta_ci`, `score` on every estimator, `oob_score`, and OOB
+  permutation importance (only the deprecated `weights=` path keeps the 0.10.0
+  calculation). Two changes from 0.10.0:
+  - Subjects with a competing event before a case's event are comparators, as
+    they never have the event of interest. The 0.10.0 unweighted index
+    (`concordance_index_cr`, `score`, `oob_score`) dropped them; the weighted
+    index already kept them.
+  - Censoring weights use the Kaplan-Meier estimate of the censoring
+    distribution, where only `event == 0` is censoring. 0.10.0 followed
+    randomForestSRC, which counts every event code other than 1 as censoring,
+    so results changed when causes were renumbered.
+  The weighted C-index matches `pec::cindex(..., cause=, cens.model="marginal")`,
+  the implementation cited by Wolbers et al., to 1e-12 on 23 of 24 reference
+  points (`tests/cross_check_pec_cindex.R`). The 24th has a case with zero
+  censoring survival, where pec returns NaN and comprisk leaves the case out.
+  Numbers differ from randomForestSRC's C-index; see the documentation.
+- `concordance_index_ci` and `concordance_index_delta_ci` derive their standard
+  errors from the influence function of the new estimator, including the
+  censoring term. It is the exact derivative of the estimator with respect to
+  each subject's weight, tied censoring times included. Checked against that
+  derivative computed numerically, the bootstrap, and simulated coverage (95%
+  intervals covered 94-95% of the time in the designs tested). Under heavy
+  censoring without `tau`, the sparse right tail makes the standard error too
+  small: with 70% censoring and 400 subjects it was about 20% low and 95%
+  intervals covered about 87-90%. Setting `tau` fixes this (coverage 94-95%);
+  the docstrings and the C-index page recommend it.
+- `tau` truncates the cases only (`time <= tau`); comparators are not restricted.
+  0.10.0 dropped comparators beyond `tau` as well.
+- Rows with a NaN estimate, time or event code are dropped consistently by every
+  C-index function. A cause with no events gives 0.5 with a warning from
+  `concordance_index_cr`, `score` and `oob_score`, however the causes are
+  numbered (0.10.0 raised only when the code was above the largest one).
+  A case with zero estimated censoring survival (an infinite weight) is left
+  out with a warning.
+- Ties: a case and a subject censored at the same time form a usable pair (the
+  `pec` convention); two cases at the same time do not. Data with such ties can
+  give different values from 0.10.0.
+- `PenalizedFineGrayRegression` standard errors use the full information of the
+  weighted partial likelihood in the sandwich, instead of the diagonal working
+  curvature of the coordinate descent (crrp's approximation). As `lambda -> 0`
+  they now equal `FineGrayRegression`'s model-based standard errors, and they no
+  longer depend on where covariates are centred with `standardize=False`. As in
+  Fan & Li (2001, eq. 3.10, here in its model-based form) the sandwich covers
+  the coefficients an L1-type penalty selects; those it sets to zero have no standard error (NaN). Ridge
+  selects nothing and keeps every standard error. On the bundled datasets the
+  selected coefficients' standard errors differ from crrp's LASSO path by up to
+  7% (pbc) and 2% (follic).
+- `compute_uno_weights` uses the same censoring estimate, so its weights no
+  longer depend on how causes are numbered.
+- `CompetingRiskForest.predict_risk`, `predict` and `score` now default to
+  `kind="integrated_cif"`: the cumulative incidence integrated over the time
+  grid, which accounts for competing causes. This is randomForestSRC's
+  `predicted` and the score `predict_oob_risk` already returned. The 0.10
+  default, the cause-specific cumulative hazard summed over the grid, remains
+  available as `kind="integrated_chf"`; its docstring had wrongly said it
+  mirrored randomForestSRC. On two clinical cohorts (18,820 and 47,612
+  held-out patients) the new default ranked patients better under both the
+  weighted and unweighted C-index; risk scores and `score()` values change.
+
+### Documentation
+
+- `CompetingRiskForest(max_depth=...)` and the benchmarks page ("Tree depth")
+  say that tree depth changes held-out discrimination in either direction
+  depending on the cohort, compare the default depth with randomForestSRC
+  3.10.0 on two cohorts, and recommend tuning it per cohort. The default (15)
+  is unchanged.
+
+### Deprecated
+
+- `concordance_index_uno_cr(weights=...)`: still honours the given weights, with
+  the earlier per-subject weighting, and warns. Weights saved from 0.10.0
+  reproduce the 0.10.0 value; weights recomputed with `compute_uno_weights` in
+  0.11.0 can differ, since it now uses the censoring-only Kaplan-Meier. Omit `weights` for the Wolbers
+  estimator. Removal in 0.12.0.
+- `gmin` and weight keyword arguments of `concordance_index_ci` and
+  `concordance_index_delta_ci`: no effect, warn; use `tau`. Removal in 0.12.0.
+- `compute_uno_weights`: its weights were only used by the deprecated
+  `weights=` argument. Warns; removal in 0.12.0.
+
+### Fixed
+
+- `PenalizedFineGrayRegression`: ridge and elastic-net standard errors used the
+  lasso penalty correction because the mixing parameter was not passed to the
+  standard-error step; MCP and SCAD with a ridge admixture had the same problem.
+  The penalty is now one specification shared by the solver and the standard
+  errors.
+- `PenalizedFineGrayRegression(standardize=False)` fitted uncentred covariates
+  directly, where the coordinate descent converges slowly or not at all (a
+  covariate shifted by 50 did not converge in 10,000 sweeps). Covariates are
+  now always centred, which leaves the model and coefficients unchanged.
+- `PenalizedFineGrayRegression(cv=...)`: folds without cause-of-interest events
+  on both sides are skipped explicitly; every lambda is summed over the same
+  valid folds; `fit` raises when no fold is valid (it used to select a lambda
+  from all-NaN fold deviances turned into zeros). New `cv_n_valid_folds_`,
+  and a warning when folds are skipped; `lambda_1se_` is `None` with a single
+  valid fold.
+- `CompetingRiskForest` default (histogram) mode counted subjects censored
+  before the first event time as at risk at the first grid time, so its CIF
+  drifted from Aalen-Johansen with early censoring. It now matches
+  Aalen-Johansen and reference mode. The split statistics no longer count them
+  as at risk either, so default-mode trees can change too. Such subjects still
+  count toward `min_samples_leaf` on the side of the split they fall, on CPU
+  and GPU.
+- `oob_score` counted rows that were never out-of-bag as risk 0. Such rows now
+  have no OOB prediction (NaN) and are left out. `predict_oob_risk` documents
+  that it returns the integrated CIF.
+- `CumulativeIncidence.timepoints` and `CIFCurve.evaluate` return NaN beyond
+  the stratum's last observed time, as `cmprsk::timepoints` does (new
+  `CIFCurve.last_time`). Fitting `CumulativeIncidence` on empty input now
+  raises instead of returning empty curves.
+- `score_cr`: iAUC and IBS average over a window fixed by the point estimate and
+  shared by every bootstrap replicate; warnings say when AUC is undefined at
+  some eval times and when replicates that cannot score the whole window are
+  left out of the iAUC/IBS intervals.
+- `CompetingRiskForest` and `gray_test` reject a cause with no events in the
+  data (`gray_test` returned p = 1).
+- Regression estimators' `score` honours `cencode`; the forest's `score` and
+  `oob_score` default to the forest's `cause` (`oob_score` used cause 1).
+
+- `FineGrayRegression` and `PenalizedFineGrayRegression` with `cencode != 0`
+  and the cause of interest coded 0 fitted the censored subjects as the cause:
+  the censoring code was recoded but the cause was not. Events and cause are
+  now recoded together (also in `score`), and `cause == cencode` raises.
+- With `cengroup`, the censoring survival of a stratum past its last observed
+  time is 0, as in `cmprsk::crr`; it used to stay at its last value, which
+  changed the fit when cause-of-interest events fell after another stratum's
+  follow-up. `cengroup` labels need not be integers (non-integer labels were
+  truncated, merging strata).
+- `CauseSpecificCox` accepts `cencode`, so its `score` tells censoring from
+  competing events (the fit does not depend on it).
+
+- `CompetingRiskForest.compute_importance` validates `causes` on the OOB path
+  too (`causes=[0]` silently scored the last cause against censored rows), and
+  a forest with `cause_weights` can score a subset of causes (it raised).
+  Refitting clears the cached `feature_importances_`.
+- `CompetingRiskForest.shap_values(time_aggregate="integrated_cif")` explains
+  the default `predict_risk` score (base plus SHAP values equals it); the docs
+  no longer point to `"sum"` for that.
+- `CompetingRiskForest.predict_risk` and `predict_oob_risk` default to the
+  forest's `cause`, as `score` and `oob_score` do (`predict` stays cause 1).
+- `minimal_depth` selects no variable that no tree splits on (an all-stump
+  forest selected every variable).
+
+- `score_cr` and `calibration_cr` validate their inputs: `cause=0`, negative
+  or non-integer event codes, and missing or non-finite times or predictions
+  raise (they were scored silently); a cause with no events in the test set
+  warns.
+- `score_cr` at eval times beyond the last observed time reports NaN with a
+  warning. Before, the Brier score there was NaN or a number depending on
+  whether the last observed time was censored.
+  At the last observed time, where the censoring survival can be 0 but nobody
+  is followed past it, AUC and Brier are now reported (they were NaN). Per-time
+  bootstrap intervals are NaN where the point estimate is, and replicates left
+  out of an interval are counted in a warning. The docs state the IBS span
+  (eval times only, not from time 0 as in `riskRegression`).
+
+- The forest no longer depends on how the causes are numbered. The composite
+  (`logrankCR`) split statistic summed the per-cause terms in cause-number
+  order, and floating-point rounding of that sum could break an exact tie
+  between candidate splits differently after renumbering. Per-cause sums are
+  now combined in value order (CPU, GPU and reference mode), so renumbering
+  the causes gives identical trees. Forests fitted with the same seed can
+  differ from 0.10 at such ties. `equivalence="rfsrc"` keeps rfSRC's
+  cause-order sum.
+- On the GPU, the split kernel failed to launch when its shared memory went
+  over CUDA's 48 KB default per block (many causes on a fine split grid,
+  e.g. 5 or more causes with `split_ntime=None`). It now opts in to the
+  device's larger limit, and raises a clear error if even that is too small.
+
 ## [0.10.0] — 2026-12-04
 
 Responses to pyOpenSci review #340 (reviewer 1).

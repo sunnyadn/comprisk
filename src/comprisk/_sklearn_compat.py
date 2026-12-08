@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from comprisk._validation import check_event_codes, check_time
+from comprisk._validation import check_event_codes, check_time, recode_censoring
 from comprisk.metrics import concordance_index_cr
 
 
@@ -140,6 +140,8 @@ class ConcordanceScoreMixin:
     """
 
     def score(self, X, time=None, event=None, *, y=None) -> float:
-        """Cause-specific concordance index (Wolbers et al., 2009) of ``predict(X)``."""
+        """Cause-specific concordance index (Wolbers et al., 2014) of ``predict(X)``."""
         time, event = resolve_time_event(time, event, y)
-        return float(concordance_index_cr(event, time, self.predict(X), cause=self.cause))
+        # getattr: CauseSpecificCox pickled before it took ``cencode`` has none.
+        event, cause = recode_censoring(event, self.cause, getattr(self, "cencode", 0))
+        return float(concordance_index_cr(event, time, self.predict(X), cause=cause))

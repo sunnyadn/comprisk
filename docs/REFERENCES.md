@@ -86,34 +86,33 @@ the function's docstring.
   incomplete observations." *Journal of the American Statistical
   Association* 53(282): 457–481.
   → Underlying KM estimator for the censoring distribution used by
-    `_km_censor_fit`.
+    `_km_censoring_cr`.
 
-* **Wolbers, M., Koller, M.T., Witteman, J.C.M., Schemper, M.** (2009).
-  "Concordance for prognostic models with competing risks."
-  *Biostatistics* 10(4): 715–727.
-  → Cause-specific concordance pair structure used by both
-    `concordance_index_cr` (unweighted) and `concordance_index_uno_cr`
-    (IPCW-weighted).
+* **Wolbers, M., Koller, M.T., Witteman, J.C.M., Steyerberg, E.W.** (2009).
+  "Prognostic models with competing risks: methods and application to
+  coronary risk prediction." *Epidemiology* 20(4): 555–561.
+  → First adaptation of Harrell's concordance to competing risks; the
+    pair structure is formalised in Wolbers et al. (2014) below.
 
 * **Uno, H., Cai, T., Pencina, M.J., D'Agostino, R.B., Wei, L.J.** (2011).
   "On the C-statistics for evaluating overall adequacy of risk
   prediction procedures with censored survival data." *Statistics in
   Medicine* 30(10): 1105–1117.
-  → IPCW C-statistic principle used by `concordance_index_uno_cr`;
-    weighting form `1/G(t^-)^2`. The perturbation-resampling inference of
-    Uno's `survC1` package (`Inf.Cval`/`Inf.Cval.Delta`) is the external
-    oracle the `concordance_index_ci` variance was validated against in the
-    degenerate single-cause case.
+  → IPCW C-statistic principle. The per-subject weight `1/G(t^-)^2` is used
+    only by the deprecated `compute_uno_weights` / `weights=` path.
 
 * **Wolbers, M., Blanche, P., Koller, M.T., Witteman, J.C.M., Gerds, T.A.**
   (2014). "Concordance for prognostic models with competing risks."
   *Biostatistics* 15(3): 526–539.
+  → Definition and weights (eq. 3.4) of the cause-specific concordance used
+    by `concordance_index_cr` (unweighted) and `concordance_index_uno_cr`
+    (weighted); matched against `pec::cindex`.
   → Asymptotic linearity (Lemma 3.1) and the closed-form influence function
     / consistent asymptotic-variance estimator (Web Appendix D) for the
     cause-specific IPCW concordance. Basis for the deterministic variance in
     `concordance_index_ci` / `concordance_index_delta_ci` (pair term +
-    censoring-`G` term), validated to agree with the nonparametric bootstrap
-    and with survC1's perturbation inference.
+    censoring-`G` term), checked against the numerical derivative of the
+    estimator, the nonparametric bootstrap, and simulated coverage.
 
 * The paired comparison `concordance_index_delta_ci` forms
   `C(A) - C(B)` from the two influence-function expansions above. Its
@@ -130,19 +129,16 @@ the function's docstring.
 
 ### Implementation choices not from a publication
 
-* The "events-first" tie convention in the KM-of-censoring (cause-1
-  events removed from the risk pool first; cause ≥ 2 events plus true
-  censorings lumped as the "censoring" update) is the de-facto standard
-  in the R `survival` package and CR-IPCW reference implementations,
-  but is rarely spelled out in published papers. Annotated inline in
-  `_km_censor_fit`.
+* The "events-first" tie convention in the KM-of-censoring (events of
+  every cause leave the risk set before censorings at the same time; only
+  `event == 0` is censoring) is the de-facto standard in the R `survival`
+  and `prodlim` packages, but is rarely spelled out in published papers.
+  Annotated inline in `_km_censoring_cr`.
 
-* The symmetric `sqrt(w_i) * sqrt(w_j)` weighting in Branch C of
-  `concordance_index_uno_cr` (case-vs-competing pairs) is a natural
-  extension of Uno (2011) IPCW to the Wolbers (2009) competing-pair
-  structure, but the specific sqrt-sqrt symmetrisation appears to be
-  an implementation choice rather than a directly-cited formula.
-  Annotated inline.
+* The symmetric `sqrt(w_i) * sqrt(w_j)` weighting of case-vs-competing
+  pairs in the deprecated `weights=` path of `concordance_index_uno_cr`
+  was an implementation choice rather than a published formula. The
+  default path uses the Wolbers et al. (2014) weights instead.
 
 * The time-tie tolerance `_EPS_T = 1e-9` is an empirically chosen
   IEEE-754 double-comparison threshold, defensible across the range

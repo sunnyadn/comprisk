@@ -48,7 +48,7 @@ def test_node_histograms_counts_events_per_cause_per_time_bin():
     bin_idx = np.array([[0], [0]], dtype=np.uint8)
     t_idx = np.array([0, 1], dtype=np.int32)
     ev = np.array([1, 2], dtype=np.int64)
-    ev_hist, _ = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=2, n_time_bins=2)
+    ev_hist, _, _ = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=2, n_time_bins=2)
     # feature 0, bin 0: cause 1 at t=0, cause 2 at t=1
     assert ev_hist[0, 0, 0, 0] == 1  # cause 1 at t=0
     assert ev_hist[0, 0, 1, 1] == 1  # cause 2 at t=1
@@ -61,7 +61,7 @@ def test_node_histograms_at_risk_is_reverse_cumsum():
     bin_idx = np.array([[0], [0], [0]], dtype=np.uint8)
     t_idx = np.array([0, 1, 2], dtype=np.int32)
     ev = np.array([0, 0, 0], dtype=np.int64)
-    _, ar_hist = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=1, n_time_bins=3)
+    _, ar_hist, _ = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=1, n_time_bins=3)
     # at_risk[t] = count with time_index >= t
     # at bin 0: 3 at t=0, 2 at t=1, 1 at t=2
     np.testing.assert_array_equal(ar_hist[0, 0], [3, 2, 1])
@@ -71,7 +71,7 @@ def test_node_histograms_ignores_censored_in_event_hist():
     bin_idx = np.array([[0], [0]], dtype=np.uint8)
     t_idx = np.array([0, 0], dtype=np.int32)
     ev = np.array([0, 0], dtype=np.int64)  # both censored
-    ev_hist, ar_hist = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=1, n_time_bins=1)
+    ev_hist, ar_hist, _ = _node_histograms(bin_idx, t_idx, ev, n_bins=2, n_causes=1, n_time_bins=1)
     assert ev_hist.sum() == 0
     assert ar_hist[0, 0, 0] == 2  # both at risk at t=0
 
@@ -89,7 +89,7 @@ def test_best_split_in_feature_no_valid_split_when_all_one_bin():
     # bin 1 is empty: ar_hist[1, :] = 0
     all_true = np.ones(n_bins - 1, dtype=np.bool_)
     best_bin, best_stat = _best_split_in_feature(
-        ev_hist, ar_hist, n_node=5, min_samples_leaf=1, candidate_mask=all_true
+        ev_hist, ar_hist, samples_per_bin=ar_hist[:, 0], min_samples_leaf=1, candidate_mask=all_true
     )
     assert best_bin == -1  # right side has 0 samples < 1 ⇒ no valid split
     assert best_stat == 0.0
@@ -109,7 +109,7 @@ def test_best_split_in_feature_picks_separating_bin():
     ar_hist[1, 1] = 2
     all_true = np.ones(n_bins - 1, dtype=np.bool_)
     best_bin, best_stat = _best_split_in_feature(
-        ev_hist, ar_hist, n_node=4, min_samples_leaf=1, candidate_mask=all_true
+        ev_hist, ar_hist, samples_per_bin=ar_hist[:, 0], min_samples_leaf=1, candidate_mask=all_true
     )
     # Only candidate split at bin 0 (left = bin <= 0 ⇒ 2 samples)
     assert best_bin == 0
@@ -125,7 +125,7 @@ def test_best_split_in_feature_enforces_min_samples_leaf():
     ar_hist[1, 0] = 1
     all_true = np.ones(n_bins - 1, dtype=np.bool_)
     best_bin, _ = _best_split_in_feature(
-        ev_hist, ar_hist, n_node=2, min_samples_leaf=2, candidate_mask=all_true
+        ev_hist, ar_hist, samples_per_bin=ar_hist[:, 0], min_samples_leaf=2, candidate_mask=all_true
     )
     assert best_bin == -1
 
@@ -225,10 +225,10 @@ def test_best_split_in_feature_lr_single_cause_matches_reference():
     grid = np.unique(time)
     t_idx = np.searchsorted(grid, time, side="left").astype(np.int32)
 
-    event_hist, at_risk = _node_histograms(X_binned, t_idx, event, 32, 2, len(grid))
+    event_hist, at_risk, n_bin = _node_histograms(X_binned, t_idx, event, 32, 2, len(grid))
     all_true = np.ones(32 - 1, dtype=np.bool_)
     best_bin, best_stat = _best_split_in_feature_lr(
-        event_hist[0], at_risk[0], n, min_samples_leaf=2, cause=1, candidate_mask=all_true
+        event_hist[0], at_risk[0], n_bin[0], min_samples_leaf=2, cause=1, candidate_mask=all_true
     )
     assert best_bin >= 0
 
@@ -305,14 +305,22 @@ def test_best_split_in_feature_respects_candidate_mask():
 
     all_true = np.ones(n_bins - 1, dtype=np.bool_)
     best_bin_all, best_stat_all = _best_split_in_feature(
-        event_hist, at_risk_hist, n_node=40, min_samples_leaf=1, candidate_mask=all_true
+        event_hist,
+        at_risk_hist,
+        samples_per_bin=at_risk_hist[:, 0],
+        min_samples_leaf=1,
+        candidate_mask=all_true,
     )
 
     # Mask out the top-scoring boundary; result should change
     mask = all_true.copy()
     mask[best_bin_all] = False
     best_bin_masked, best_stat_masked = _best_split_in_feature(
-        event_hist, at_risk_hist, n_node=40, min_samples_leaf=1, candidate_mask=mask
+        event_hist,
+        at_risk_hist,
+        samples_per_bin=at_risk_hist[:, 0],
+        min_samples_leaf=1,
+        candidate_mask=mask,
     )
     assert best_bin_masked != best_bin_all
     assert best_stat_masked <= best_stat_all + 1e-12
@@ -332,7 +340,7 @@ def test_best_split_in_feature_lr_respects_candidate_mask():
     best_bin_all, best_stat_all = _best_split_in_feature_lr(
         event_hist,
         at_risk_hist,
-        n_node=40,
+        samples_per_bin=at_risk_hist[:, 0],
         min_samples_leaf=1,
         cause=1,
         candidate_mask=all_true,
@@ -342,7 +350,7 @@ def test_best_split_in_feature_lr_respects_candidate_mask():
     best_bin_masked, best_stat_masked = _best_split_in_feature_lr(
         event_hist,
         at_risk_hist,
-        n_node=40,
+        samples_per_bin=at_risk_hist[:, 0],
         min_samples_leaf=1,
         cause=1,
         candidate_mask=mask,

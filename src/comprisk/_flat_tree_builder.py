@@ -48,6 +48,7 @@ def _build_flat_tree_njit(
     out_leaf_idx_of_node,  # (N_max_nodes,) int64; -1 for internal
     out_leaf_event_counts,  # (N_max_leaves, n_causes, n_time_bins_full) uint32
     out_leaf_at_risk,  # (N_max_leaves, n_time_bins_full) uint32
+    out_leaf_n,  # (N_max_leaves,) uint32; in-bag samples per leaf
 ):
     """Fill output arrays in place; return (n_nodes_used, n_leaves_used)."""
     np.random.seed(seed)
@@ -125,6 +126,7 @@ def _build_flat_tree_njit(
                 n_time_bins_full,
                 out_leaf_event_counts,
                 out_leaf_at_risk,
+                out_leaf_n,
                 n_leaves_used,
             )
             out_features[node_idx] = -1
@@ -196,6 +198,7 @@ def _build_flat_tree_njit(
                 n_time_bins_full,
                 out_leaf_event_counts,
                 out_leaf_at_risk,
+                out_leaf_n,
                 n_leaves_used,
             )
             out_features[node_idx] = -1
@@ -235,6 +238,7 @@ def _build_flat_tree_njit(
                 n_time_bins_full,
                 out_leaf_event_counts,
                 out_leaf_at_risk,
+                out_leaf_n,
                 n_leaves_used,
             )
             out_features[node_idx] = -1
@@ -281,9 +285,11 @@ def _accumulate_leaf(
     n_time_bins,
     out_leaf_event_counts,
     out_leaf_at_risk,
+    out_leaf_n,
     leaf_idx,
 ):
-    """Tally event_counts[c, t] and at_risk[t] for one leaf."""
+    """Tally event_counts[c, t], at_risk[t] and the sample count for one leaf."""
+    out_leaf_n[leaf_idx] = n_node
     for c in range(n_causes):
         for t in range(n_time_bins):
             out_leaf_event_counts[leaf_idx, c, t] = 0
@@ -291,6 +297,8 @@ def _accumulate_leaf(
         out_leaf_at_risk[leaf_idx, t] = 0
     for i in range(n_node):
         ti = t_idx_node[i]
+        if ti < 0:  # censored before the first grid time: never at risk
+            continue
         ev = event_node[i]
         if ev > 0 and ev <= n_causes:
             out_leaf_event_counts[leaf_idx, ev - 1, ti] += 1
@@ -343,6 +351,7 @@ def build_flat_tree(
     out_leaf_idx_of_node = np.full(N_max_nodes, -1, dtype=np.int64)
     out_leaf_event_counts = np.zeros((N_max_nodes, n_causes, n_time_bins_full), dtype=np.uint32)
     out_leaf_at_risk = np.zeros((N_max_nodes, n_time_bins_full), dtype=np.uint32)
+    out_leaf_n = np.zeros(N_max_nodes, dtype=np.uint32)
 
     n_nodes, n_leaves = _build_flat_tree_njit(
         X_binned,
@@ -370,6 +379,7 @@ def build_flat_tree(
         out_leaf_idx_of_node,
         out_leaf_event_counts,
         out_leaf_at_risk,
+        out_leaf_n,
     )
 
     # Compute leaf-CIF table in one vectorized pass over the leaf axis.
@@ -391,4 +401,5 @@ def build_flat_tree(
         leaf_idx_of_node=out_leaf_idx_of_node[:n_nodes],
         leaf_event_counts=out_leaf_event_counts[:n_leaves].copy(),
         leaf_at_risk=out_leaf_at_risk[:n_leaves].copy(),
+        leaf_n=out_leaf_n[:n_leaves].copy(),
     )

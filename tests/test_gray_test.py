@@ -86,3 +86,12 @@ def test_gray_test_no_events_at_unique_time_does_not_explode():
     res = gray_test(time, event, g, cause=1)
     # Just check it produces something finite (no fixture for this one).
     assert np.isfinite(res.stat) and 0 <= res.pvalue <= 1
+
+
+def test_gray_test_rejects_a_cause_with_no_events():
+    rng = np.random.default_rng(0)
+    time = rng.exponential(1.0, 100)
+    event = rng.integers(0, 3, 100)
+    group = rng.integers(0, 2, 100)
+    with pytest.raises(ValueError, match="no events of cause 7"):
+        gray_test(time, event, group, cause=7)

@@ -114,6 +114,24 @@ def check_event_codes(event) -> np.ndarray:
     return event_raw.astype(np.int64)
 
 
+def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.ndarray, int]:
+    """Event codes and the cause of interest in the internal coding, where
+    censoring is 0.
+
+    ``cencode`` and 0 swap places, so a raw 0 reads as a competing cause, and
+    a cause of interest coded 0 becomes ``cencode``. Every estimator that
+    accepts ``cencode`` recodes the events and the cause together through this
+    function.
+    """
+    if cause == cencode:
+        raise ValueError(f"cause ({cause}) and cencode ({cencode}) must differ")
+    event = np.asarray(event)
+    if cencode == 0:
+        return event, cause
+    swapped = np.where(event == cencode, 0, np.where(event == 0, cencode, event))
+    return swapped, cencode if cause == 0 else cause
+
+
 def check_inputs(X, time, event):
     """Validate and canonicalize (X, time, event) for a CR forest fit.
 

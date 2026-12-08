@@ -15,7 +15,7 @@ from sklearn.utils.validation import check_is_fitted
 from comprisk._binning import apply_bins, fit_bin_edges
 from comprisk._gpu_detect import detect_cuda
 from comprisk._hist_tree import build_tree_hist, predict_tree_hist, predict_tree_hist_chf
-from comprisk._importance import _OOB_REQUIREMENT, _compute_importance_impl
+from comprisk._importance import _OOB_REQUIREMENT, _compute_importance_impl, _integrated_cif
 from comprisk._shap import shap_values as _shap_values_impl
 from comprisk._sklearn_compat import (
     Surv,
@@ -37,6 +37,9 @@ def _detect_cuda_cached() -> tuple[bool, str]:
     return detect_cuda()
 
 
+_RISK_KINDS = ("integrated_cif", "integrated_chf", "cif_last")
+
+
 class CompetingRiskForest(BaseEstimator):
     """Competing risks random forest.
 
@@ -50,8 +53,13 @@ class CompetingRiskForest(BaseEstimator):
     ----------
     n_estimators : int, default=100
         Number of trees.
-    max_depth : int, default=15
-        Maximum tree depth.
+    max_depth : int or None, default=15
+        Maximum tree depth (``None``: no limit, as in randomForestSRC). Depth
+        can change held-out discrimination noticeably, in either direction
+        depending on the data: on two clinical cohorts, removing the limit
+        raised the C-index on one and lowered it on the other (see the
+        benchmarks page, "Tree depth"). Worth tuning per cohort on the
+        training data, for example by cross-validation or :meth:`oob_score`.
     min_samples_split : int, default=6
         Minimum samples required to attempt a split at an internal node.
     min_samples_leaf : int, default=3
@@ -307,7 +315,10 @@ class CompetingRiskForest(BaseEstimator):
             self._resolved_nsplit_ = int(self.nsplit)
         # Record column names before check_inputs' np.asarray discards them.
         record_feature_names(self, X)
+        self.__dict__.pop("_feature_importances_cache", None)  # belongs to the previous fit
         X, time, event, n_causes = check_inputs(X, time, event)
+        if not 1 <= self.cause <= n_causes:
+            raise ValueError(f"cause={self.cause} out of range [1, {n_causes}]")
         self.n_causes_ = n_causes
         self.n_features_in_ = X.shape[1]
         self._resolved_sampsize_ = self._resolve_sampsize(X.shape[0])
@@ -391,18 +402,17 @@ class CompetingRiskForest(BaseEstimator):
         self.time_grid_ = fit_time_grid(time, event, max_points=_tg_max)
         self.unique_times_ = self.time_grid_
         n_time_bins_full = len(self.time_grid_)
-        t_idx_full = np.clip(
-            np.searchsorted(self.time_grid_, time, side="right") - 1,
-            0,
-            n_time_bins_full - 1,
-        ).astype(np.int32)
+        # Index of the last grid time <= time. A subject censored before the
+        # first grid time (the first event time) gets -1: it is at risk at no
+        # grid time, so the tallies below skip it, as Aalen-Johansen does.
+        t_idx_full = (np.searchsorted(self.time_grid_, time, side="right") - 1).astype(np.int32)
 
         if self._split_ntime_eff_ is None or self._split_ntime_eff_ >= n_time_bins_full:
             t_idx_split = t_idx_full
             n_time_bins_split = n_time_bins_full
         else:
             full_to_split = coarsen_time_grid(self.time_grid_, self._split_ntime_eff_)
-            t_idx_split = full_to_split[t_idx_full]
+            t_idx_split = np.where(t_idx_full >= 0, full_to_split[t_idx_full], -1).astype(np.int32)
             n_time_bins_split = int(self._split_ntime_eff_)
 
         rng_mode = self._rng_mode_eff_
@@ -482,7 +492,9 @@ class CompetingRiskForest(BaseEstimator):
             # Legacy HistTreeNode path: split kernel can run batched (across
             # features in one njit call) when split_ntime is coarser than the
             # full grid. rfsrc_aligned mode requires per-feature interleaving
-            # so it never uses the batched kernel.
+            # so it never uses the batched kernel, which also keeps rfSRC's
+            # cause-order sum in the composite statistic (the batched kernel
+            # sums causes in value order).
             use_batched = n_time_bins_split < n_time_bins_full
             aligned_use_batched = False if rng_mode == "rfsrc_aligned" else use_batched
 
@@ -753,23 +765,41 @@ class CompetingRiskForest(BaseEstimator):
 
         return _project
 
-    def predict_risk(self, X, cause: int = 1, kind: str = "integrated_chf") -> np.ndarray:
+    def _resolve_cause(self, cause: int | None) -> int:
+        """``cause``, defaulting to the forest's, checked against the fitted causes."""
+        check_is_fitted(self, "trees_")
+        if cause is None:
+            cause = self.cause
+        if not 1 <= cause <= self.n_causes_:
+            raise ValueError(f"cause={cause} out of range [1, {self.n_causes_}]")
+        return cause
+
+    def predict_risk(self, X, cause: int | None = None, kind: str = "integrated_cif") -> np.ndarray:
         """Per-subject risk scalar for cause-specific concordance scoring.
 
         Parameters
         ----------
         X : array-like, shape (n_samples, n_features)
-        cause : int, default 1
-            Cause of interest (1..n_causes_).
-        kind : {"integrated_chf", "cif_last"}, default "integrated_chf"
+        cause : int, optional
+            Cause of interest (1..n_causes_). Defaults to the forest's ``cause``,
+            as in :meth:`score`.
+        kind : {"integrated_cif", "integrated_chf", "cif_last"}, default "integrated_cif"
             Risk scalar derived from the per-subject CIF/CHF curve:
 
-            - ``"integrated_chf"`` (default) — sum of cause-specific CHF
-              over the training time grid. Mirrors rfSRC's
-              ``predict$predicted[, cause]`` convention. Better Wolbers
-              C-index discrimination than ``cif_last`` when many subjects
-              share similar end-of-followup CIF but different hazard
-              accumulation paths.
+            - ``"integrated_cif"`` (default) — the cause-specific CIF
+              integrated over the time grid (left Riemann sum; Ishwaran et
+              al. 2014's "mortality", the expected time lost to the cause).
+              It accounts for the competing causes. This is randomForestSRC's
+              ``predict$predicted[, cause]`` and the score
+              :meth:`predict_oob_risk` returns. Events at the last grid time
+              add nothing to the left sum, as in randomForestSRC. With a
+              single grid time the score is the CIF there (randomForestSRC
+              returns 0).
+            - ``"integrated_chf"`` — the cause-specific CHF summed over the
+              grid points (a plain sum, not weighted by the time between
+              them); the default before 0.11. It ignores the competing
+              causes, and on two clinical cohorts it ranked held-out
+              patients slightly worse than ``"integrated_cif"``.
             - ``"cif_last"`` — CIF_cause at the last training time. Use
               when you want an absolute "probability of cause-k event by
               end of follow-up" instead of a ranking score.
@@ -781,36 +811,46 @@ class CompetingRiskForest(BaseEstimator):
         risk : ndarray, shape (n_samples,), float64
         """
         check_is_fitted(self, "trees_")
-        if cause < 1 or cause > self.n_causes_:
-            raise ValueError(f"cause={cause} out of range [1, {self.n_causes_}]")
-        if kind not in ("cif_last", "integrated_chf"):
-            raise ValueError(f"kind must be 'cif_last' or 'integrated_chf'; got {kind!r}")
+        cause = self._resolve_cause(cause)
+        if kind not in _RISK_KINDS:
+            raise ValueError(f"kind must be one of {_RISK_KINDS}; got {kind!r}")
         if kind == "cif_last":
             return self.predict_cif(X, times=self.unique_times_[[-1]])[:, cause - 1, 0]
-        # integrated_chf: per-tree time-axis sum keeps the accumulator at (n,)
-        # instead of materialising the (n, n_causes, n_time) ensemble tensor.
-        X_input, predict_fn = self._prepare_predict_inputs(
-            X, predict_tree_chf, predict_tree_hist_chf
-        )
-        c = cause - 1
-        return self._ensemble_mean(X_input, predict_fn, lambda arr: arr[:, c, :].sum(axis=-1))
+        # Per-tree projection to (n,) keeps the accumulator small instead of
+        # materialising the (n, n_causes, n_time) ensemble tensor.
+        if kind == "integrated_cif":  # the predict_oob_risk / rfSRC score
+            fns = (predict_tree, predict_tree_hist)
+            grid = self.unique_times_
 
-    def predict_oob_risk(self, cause: int = 1) -> np.ndarray:
-        """Per-row OOB ensemble integrated-CHF risk on the training set.
+            def project(arr):
+                return _integrated_cif(arr, cause, grid)
+        else:
+            fns = (predict_tree_chf, predict_tree_hist_chf)
 
-        For each training row, averages cause-specific integrated CHF over
-        only the trees where that row was out-of-bag. Mirrors rfSRC's
-        ``predict$predicted.oob[, cause]`` convention. Requires an OOB set,
-        i.e. ``samptype="swr"`` or ``samptype="swor"`` with ``sampsize < n``.
+            def project(arr):
+                return arr[:, cause - 1, :].sum(axis=-1)
 
-        Rows in-bag for every tree (probability ~0.37**n_estimators, i.e.
-        vanishingly small for n_estimators >= 100) get a risk of 0.
+        X_input, predict_fn = self._prepare_predict_inputs(X, *fns)
+        return self._ensemble_mean(X_input, predict_fn, project)
+
+    def predict_oob_risk(self, cause: int | None = None) -> np.ndarray:
+        """Per-row OOB ensemble risk on the training set: the integrated CIF.
+
+        For each training row, averages the cause-specific CIF integrated over
+        the time grid (Ishwaran et al. 2014's "mortality", the expected time
+        lost to the cause) over only the trees where that row was out-of-bag.
+        Mirrors rfSRC's ``predict$predicted.oob[, cause]``, and is the OOB
+        version of the default ``predict_risk`` score. Requires an
+        OOB set, i.e. ``samptype="swr"`` or ``samptype="swor"`` with
+        ``sampsize < n``.
+
+        Rows in-bag for every tree have no OOB prediction and get NaN.
+        ``cause`` defaults to the forest's ``cause``.
         """
         check_is_fitted(self, "trees_")
         if not getattr(self, "_oob_available_", False):
             raise ValueError(f"predict_oob_risk needs {_OOB_REQUIREMENT}")
-        if cause < 1 or cause > self.n_causes_:
-            raise ValueError(f"cause={cause} out of range [1, {self.n_causes_}]")
+        cause = self._resolve_cause(cause)
         X_train = getattr(self, "_X_train_oob_", None)
         if X_train is None:
             raise ValueError(f"training cache missing — refit; needs {_OOB_REQUIREMENT}")
@@ -824,30 +864,41 @@ class CompetingRiskForest(BaseEstimator):
             bin_edges=bin_edges,
             time_grid=self.unique_times_,
         )
-        return pred[0] / np.maximum(count, 1)
+        return np.where(count > 0, pred[0] / np.maximum(count, 1), np.nan)
 
-    def oob_score(self, cause: int = 1) -> float:
+    def oob_score(self, cause: int | None = None) -> float:
         """Out-of-bag cause-specific concordance index on the training set.
 
-        The index is Wolbers et al. (2009)'s cause-specific C-index (Harrell's C
+        The index is Wolbers et al. (2014)'s cause-specific C-index (Harrell's C
         adapted to competing risks, :func:`concordance_index_cr`), computed
-        against the cached training outcomes with the OOB integrated-CHF risk
-        from :meth:`predict_oob_risk`. OOB permutation importance
-        (:meth:`compute_importance` without an evaluation set) scores with the Uno
-        IPCW index instead. Requires an OOB set (``samptype="swr"`` or
-        ``"swor"`` with ``sampsize < n``).
+        against the cached training outcomes with the OOB risk from
+        :meth:`predict_oob_risk`, on the rows that have one. OOB permutation importance
+        (:meth:`compute_importance` without an evaluation set) scores with the
+        weighted index, :func:`concordance_index_uno_cr`. Requires an OOB set (``samptype="swr"`` or
+        ``"swor"`` with ``sampsize < n``). ``cause`` defaults to the forest's
+        ``cause``, as in :meth:`score`.
         """
+        cause = self._resolve_cause(cause)
         risk = self.predict_oob_risk(cause=cause)
         time, event = unpack_structured_y(self._y_train_oob_)
-        return float(concordance_index_cr(event, time, risk, cause=cause))
+        oob = ~np.isnan(risk)  # rows in-bag for every tree have no OOB risk
+        return float(concordance_index_cr(event[oob], time[oob], risk[oob], cause=cause))
 
     def score(
-        self, X, time=None, event=None, cause: int = 1, kind: str = "integrated_chf", *, y=None
+        self,
+        X,
+        time=None,
+        event=None,
+        cause: int | None = None,
+        kind: str = "integrated_cif",
+        *,
+        y=None,
     ) -> float:
-        """Cause-specific concordance index (Wolbers et al., 2009) of ``predict_risk``.
+        """Cause-specific concordance index (Wolbers et al., 2014) of ``predict_risk``.
 
-        The index is :func:`concordance_index_cr`. ``kind`` forwards to
-        :meth:`predict_risk`.
+        The index is :func:`concordance_index_cr`. ``cause`` defaults to the
+        forest's ``cause``, as the regression estimators' ``score`` does.
+        ``kind`` forwards to :meth:`predict_risk`.
 
         Accepts either the three-positional legacy form ``score(X, time, event)``
         or the sklearn-friendly ``score(X, y)`` where ``y`` is a structured
@@ -855,6 +906,7 @@ class CompetingRiskForest(BaseEstimator):
         """
         check_is_fitted(self, "trees_")
         time, event = resolve_time_event(time, event, y)
+        cause = self._resolve_cause(cause)
         risk = self.predict_risk(X, cause=cause, kind=kind)
         return concordance_index_cr(event, time, risk, cause=cause)
 
@@ -949,12 +1001,14 @@ class CompetingRiskForest(BaseEstimator):
         check_is_fitted(self, "trees_")
         if X_eval is not None:
             validate_predict_X(self, X_eval)
+        resolved_causes = (
+            list(range(1, self.n_causes_ + 1))
+            if causes is None
+            else [self._resolve_cause(k) for k in causes]
+        )
         if X_eval is None and y_eval is None:
             from comprisk._importance import _compute_importance_oob_impl
 
-            resolved_causes = (
-                list(causes) if causes is not None else list(range(1, self.n_causes_ + 1))
-            )
             df = _compute_importance_oob_impl(
                 self,
                 causes=resolved_causes,
@@ -973,7 +1027,6 @@ class CompetingRiskForest(BaseEstimator):
                 "y_eval must be a structured array with 'time' and 'event' fields; "
                 "see CompetingRiskForest.compute_importance docstring."
             )
-        resolved_causes = list(causes) if causes is not None else list(range(1, self.n_causes_ + 1))
         feature_names = self._importance_feature_names()
         df = _compute_importance_impl(
             self,
@@ -1086,7 +1139,7 @@ class CompetingRiskForest(BaseEstimator):
         times : array-like of float or None, default=None
             Time points at which to evaluate SHAP.  If ``None``, the
             model's ``unique_times_`` grid is used.
-        time_aggregate : {None, "sum", "trapezoid"}, default=None
+        time_aggregate : {None, "integrated_cif", "sum", "trapezoid"}, default=None
             Collapse the time axis to a single scalar per cause *before* the
             attribution, returning a "risk-score" SHAP whose values already
             sum (over features) to the aggregated CIF.  Because SHAP is linear
@@ -1094,10 +1147,12 @@ class CompetingRiskForest(BaseEstimator):
             ``shap_values().sum(axis=2)`` but is computed without ever
             materialising the per-time-point tensor (much faster and lighter).
 
+            - ``"integrated_cif"`` — left Riemann sum of ``CIF`` over the time
+              grid. With ``times=None`` this explains :meth:`predict_risk`'s
+              default score: base value plus SHAP values equals
+              ``predict_risk(X, cause=k)``.
             - ``"sum"`` — sum of ``CIF`` over the time grid (``times`` if
-              given, else ``unique_times_``).  Grid-dependent, like
-              :meth:`predict_risk` 's ``"integrated_chf"`` sum convention but
-              on the CIF.
+              given, else ``unique_times_``), without the spacing.
             - ``"trapezoid"`` — trapezoidal integral of ``CIF`` over the same
               grid (grid-spacing aware).
         n_jobs : int, default=-1

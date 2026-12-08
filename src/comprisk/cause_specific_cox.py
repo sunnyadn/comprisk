@@ -22,6 +22,7 @@ from sklearn.base import BaseEstimator
 
 from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
 from comprisk._validation import (
+    recode_censoring,
     record_feature_names,
     validate_predict_X,
     warn_if_not_converged,
@@ -113,6 +114,10 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         Cause-of-interest event code. All other positive event codes are
         competing events; ``0`` denotes administrative censoring. Both
         non-cause categories receive identical (censored) treatment.
+    cencode : int, default 0
+        Event code for censoring, as in :class:`FineGrayRegression`. The fit
+        does not depend on it; :meth:`score` uses it to tell censoring from
+        competing events.
     max_iter : int, default 25
     gtol : float, default 1e-9
 
@@ -145,10 +150,12 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         self,
         *,
         cause: int = 1,
+        cencode: int = 0,
         max_iter: int = 25,
         gtol: float = 1e-9,
     ) -> None:
         self.cause = cause
+        self.cencode = cencode
         self.max_iter = max_iter
         self.gtol = gtol
 
@@ -179,7 +186,8 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
             raise ValueError("time/event length must match X")
 
         # Cause-specific indicator.
-        is_event = (event_arr == self.cause).astype(np.int64)
+        event_arr, cause = recode_censoring(event_arr, self.cause, self.cencode)
+        is_event = (event_arr == cause).astype(np.int64)
         if not np.any(is_event):
             raise ValueError(f"no cause-{self.cause} events; cannot fit")
 
