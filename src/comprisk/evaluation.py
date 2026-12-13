@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from comprisk._validation import check_event_codes, check_time
+from comprisk._validation import check_time_event
 from comprisk.cumulative_incidence import CI_METHODS, _cif_interval
 from comprisk.metrics import _ghat_at, _ghat_minus, _km_censoring_cr
 
@@ -343,21 +343,18 @@ def _calibration_one_model(
 def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
     """Validate the inputs ``score_cr`` and ``calibration_cr`` share.
 
-    Times must be finite and non-negative, event codes non-negative integers
-    with 0 for censoring, ``cause`` a positive code (a warning if it never
+    Times and ``eval_times`` must be finite, times non-negative, event
+    codes non-negative integers with 0 for censoring, ``cause`` a positive code (a warning if it never
     occurs in ``test_event``), and every prediction a finite
     ``(n_test, n_eval_times)`` matrix.
     """
-    test_time = check_time(test_time)
-    test_event = check_event_codes(test_event)
+    test_time, test_event = check_time_event(test_time, test_event)
     eval_times = np.asarray(eval_times, dtype=float)
     n, T = test_time.size, eval_times.size
-    if test_event.size != n:
-        raise ValueError("test_time and test_event must have the same length")
-    if np.any(test_event < 0):
-        raise ValueError("event codes must be non-negative (0 = censored)")
     if T == 0:
         raise ValueError("eval_times must be non-empty")
+    if not np.all(np.isfinite(eval_times)):
+        raise ValueError("eval_times must be finite (no NaN or infinite values)")
     if not np.all(np.diff(eval_times) > 0):
         raise ValueError("eval_times must be strictly increasing")
     if not predictions:
@@ -433,8 +430,8 @@ def calibration_cr(
         Held-out fold time and event code (``0`` = censoring; ``cause``
         = cause of interest; other positive ints = competing events).
     eval_times : array-like of float
-        Times at which calibration is evaluated. The same eval-time
-        column index is used across all models.
+        Times at which calibration is evaluated, finite and strictly
+        increasing. The same eval-time column index is used across all models.
     cause : int, default 1
     n_bins : int, default 10
         Number of quantile bins per (model, time). Mirrors R's
@@ -535,8 +532,8 @@ def score_cr(
         the cause of interest; any other positive integer is a competing
         event.
     eval_times : array-like of float
-        Times at which the metrics are evaluated. Must align with the
-        columns of every prediction matrix.
+        Times at which the metrics are evaluated, finite and strictly
+        increasing. Must align with the columns of every prediction matrix.
     cause : int, default 1
         Cause of interest.
     metrics : sequence of str, default ``("auc", "brier")``

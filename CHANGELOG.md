@@ -11,6 +11,1009 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [Unreleased]
+
+Includes the responses to pyOpenSci review #340 (reviewer 2, third round), among other changes.
+
+### Removed
+
+The APIs deprecated in 0.11.0 for removal in 0.12.0. Passing a removed
+argument now raises `TypeError`.
+
+- `compute_uno_weights`: `concordance_index_uno_cr` computes its own censoring
+  weights from `time` and `event`.
+- The `weights=` argument of `concordance_index_uno_cr`, with the earlier
+  per-subject weighting it kept. Omit it for the Wolbers et al. (2014)
+  estimator; use `tau` to truncate the cases.
+- The `gmin`, `ess_frac`, `ess_min`, `eps` and `eps_keep` arguments of
+  `concordance_index_ci` and `concordance_index_delta_ci`, which had no effect
+  since 0.11.0. Use `tau` to truncate the right tail.
+
+### Changed (results change)
+
+- `FineGrayRegression` and `CauseSpecificCox` raise `ValueError` before the
+  fit when the design is rank-deficient among the subjects in the risk sets:
+  a column of ones, a full set of dummy columns with no reference level, age
+  in years and in months, or columns that are linearly dependent to within a
+  relative `1.3e-6` (smallest singular value of the centred, unit-length
+  columns at most `1.3e-6`). The cutoff is fixed, but the smallest singular
+  value depends on the whole design, so adding a column, even one almost
+  uncorrelated with the rest, can move a borderline design across it. The
+  decision does not depend on column order, and the error names the columns involved in the dependence; for powers of a variable such as year, year² and
+  year³ it suggests centring the variable first). Exact dependence raises as
+  in `cmprsk::crr` ("computationally singular"). The cutoff for near
+  dependence is a numerical policy of comprisk, not `coxph`'s rule (a
+  tolerance on the Cholesky pivots of the information), nor `crr`'s: some
+  identified but nearly dependent designs that `coxph` fits raise here.
+  Uncentred calendar-year cubics are refused by `crr` too; two
+  near-identical measurements are not (a 480-person design
+  `[x, 3*x + 5.5e-6*z]`, smallest normalized singular value `1.264e-6`,
+  raises here while `crr` and `coxph` both return estimates). Closer to
+  dependence than the cutoff, one example gave a robust variance
+  19% off the equivalent well-conditioned fit. A
+  design with at least as many columns as subjects in the risk sets raises
+  without a decomposition. Before,
+  the fit ran on the singular information: Fine-Gray reported the dependent
+  columns' standard errors as 0 or about `1e6`, depending on the sign of the
+  round-off, with `converged_` True and no warning, and a constant column
+  raised only some of the time. Strongly correlated but identified columns
+  (one column equal to another plus `1e-5` times a third) still fit, with
+  the standard errors of the equivalent design. A negative variance from
+  round-off is now NaN rather than 0.
+- The robust (sandwich) covariance of `FineGrayRegression` is formed as
+  `B'B` with `B = U I^-1` instead of `I^-1 (U'U) I^-1`, which loses less
+  to round-off: with nearly collinear columns the old product gave a
+  negative variance for a contrast (`-0.00035` where `crr` gives `0.0115`).
+  On ordinary data the change is at rounding level. Close to the rank
+  check's cutoff, a contrast along the near-dependence can still lose all
+  its digits (even its sign) in the stored `var_` (in one example:
+  `-1.5e-8` where the true value is `+3.0e-8`). The new
+  `FineGrayRegression.contrast_var(C)` gives `C @ var_ @ C.T` from the
+  information and the score residuals instead, without the stored matrix:
+  `+2.98998e-8` on that example, and equal to `var_` to rounding on ordinary
+  data. Saved models keep what it needs; models saved by earlier versions
+  fall back to `var_`. `CauseSpecificCox` has no `contrast_var` (its
+  model-based `var_` is the inverse information); its docstring says to
+  refit on an equivalent full-rank design for such a contrast.
+- When the information of `FineGrayRegression` or `CauseSpecificCox` is
+  singular where the iterations stopped, the fit now warns, reports
+  `converged_ = False` and NaN standard errors instead of raising
+  `RuntimeError`.
+- The Newton line search of `FineGrayRegression` and `CauseSpecificCox`
+  takes the full step first when the predicted decrease is itself within
+  the rounding of the likelihood (and the step does not raise the
+  likelihood by more than that). The sufficient-decrease test cannot
+  separate steps there, and it used to accept halved steps that left the
+  likelihood unchanged: `CauseSpecificCox` at its default `gtol` then
+  crawled at the maximum and could report `converged_ = False` after 25
+  iterations with the coefficients already at `coxph`'s (a binary covariate
+  present in 3 of 200 subjects). On 100 simulated data sets the Cox
+  iterations fall from 5.9 to 3.9 on average; `FineGrayRegression` at its
+  default `gtol` is unchanged to the last bit.
+- `FineGrayRegression` and `CauseSpecificCox` stop their Newton iteration
+  when the step still to take is below `gtol` standard errors (the Newton
+  decrement), instead of on cmprsk's scaled gradient,
+  `max |score_j| * max(|beta_j|, 1) < gtol * max(|nll|, 1)`. That rule
+  depends on the covariates' units: with one column of pbc, follic or
+  simulated data multiplied by `2**40`, every fit reported
+  `converged_ = False` (and suggested a larger `max_iter`, which did not
+  help) although its coefficients were exact to about `1e-13` standard
+  errors; and in a two-time cohort it stopped 0.43 standard
+  errors from the closed-form estimate. The iteration also works in a unit
+  of its own (each column scaled by the power of two that brings its span
+  over the risk sets' members into [0.5, 1)), and standard errors come from
+  that unit: with six subjects at `x = +-2**512` the information overflowed
+  to `inf`, the solve gave a zero step, and the fit returned coefficient 0
+  as converged. Now a column rescaled by a power of two converges in the same
+  number of steps to the same estimate and standard error, as long as they
+  stay within float64's range. Fine-Gray fits take about one more step than
+  before and move by up to about `1e-4` standard errors, from crr's
+  stopping point to the root; comparisons with `cmprsk::crr` agree to
+  crr's own stopping precision rather than to `1e-9`. The "unchanged to the
+  last bit" statements in this list compare with the solver before this
+  change; with it, Fine-Gray fits move as just described.
+- The decision to centre a column far from zero (`FineGrayRegression`,
+  `CauseSpecificCox`, `PenalizedFineGrayRegression`) compared the squared
+  median with the variance in the column's own unit, where for values near
+  `2**531` both overflow. A column shifted far from zero in such a unit was
+  then left uncentred: in an 18-subject example an exact shift of
+  `2**52` with the column in units of `2**531` moved the penalized
+  cumulative incidence at time 6 from 0.6871 to 0.7453 while both fits
+  reported convergence, and the Fine-Gray fit did not converge. In units of
+  `2**971` the two middle values were both near the largest float, the
+  median overflowed, and the centre was `inf` (NaN cumulative incidence).
+  The median is now the exact mean of the two middle values at that size,
+  and the comparison runs on each column scaled by the power of two that
+  brings its median's magnitude into [0.5, 1), so in the units and shifts
+  tested (up to `2**1023`) the centre and the cumulative incidence do not
+  change, also with one member far above the rest. A column whose members
+  lie at both ends of float64's range, so that a member minus the median
+  overflows, is not centred (the fit's working units handle it); a subject
+  outside every risk set does not take part in that decision. A prediction
+  row whose linear predictor would lose more than `1e-9` to rounding (a
+  difference from the training centre or from the subjects a risk set is
+  taken relative to that overflows, or large terms that cancel) is computed
+  exactly from the stored coefficients and rounded once. In one
+  example two terms of order `1e19` cancelled to a linear predictor of
+  -1.75, and the cumulative incidence was 0.342 instead of 0.0702 with no
+  warning. Other rows are computed as before, bit for bit. Models fitted or
+  saved by 0.11.0 keep its plain dot product, so they still predict exactly
+  as they did there. How a row is
+  computed depends only on that row. The null
+  log-likelihood is computed without the covariates (it does not depend on
+  them), which removes a numpy `RuntimeWarning` in such units.
+- `PenalizedFineGrayRegression(penalty="mcp" | "scad")`: the coordinate update
+  used the closed-form thresholding rules of Breheny & Huang (2011, eqs. 3.6
+  and 3.7) at every curvature, but they hold only while the scalar objective is
+  convex, for working curvature above `1/gamma` (MCP) or `1/(gamma - 1)`
+  (SCAD). Below it, which with Fine-Gray working weights is common, the
+  objective can have its minimum away from zero, and the rule returned zero
+  whenever `|z| <= lambda`. Below the bound a step now goes from the current
+  value to the local minimum reached by descent on the penalized objective
+  itself, not on its quadratic approximation (safeguarded Newton steps on
+  the exact derivatives, piece by piece of the penalty). Where the
+  coefficient and the closed-form step both lie inside one piece on which
+  the penalty is convex (the flat tail, SCAD's linear piece), or a zero is
+  held by `|z| <= lambda`, the step is the closed form on that piece (a step
+  of the quadratic approximation, as in 0.11.0). Zero stays where it
+  is a local minimizer, as in the reviewer's 40-subject example, so once the
+  steps of a `lambda` have converged every coordinate is also searched along
+  its whole length. The loss is convex, so only the side where it decreases
+  from zero can beat zero. On that side the minimum on the flat tail and on
+  SCAD's linear piece is found exactly (with the search bounded in units of
+  the linear predictor so it does not depend on the units of `x`), and on
+  the concave middle piece by a branch and bound search to within 1e-4 of
+  the piece's width. The coordinate whose search lowers the objective most
+  moves there and the local steps resume. A lower point inside the piece of
+  the penalty that holds the coefficient does not count when it is the local
+  minimum reached by descent there (on a convex piece, always): it is the
+  local steps' own minimum, which they reach to `tol`. (Counting it, an earlier
+  version of this round restarted the steps for gains of about 1e-10 per
+  subject, 155 times on a 10-`lambda` path, and took 85 times 0.11.0's time
+  on a simulated 400-subject, 60-covariate cohort with a shared factor.) A `lambda` is reported as
+  converged only after a sweep of exact local steps moves no coefficient by
+  more than `tol` (relative, the test every sweep uses) and no coordinate has
+  a lower point along it outside that basin. This is a
+  coordinate-wise check: a lower point that needs two coefficients to move
+  together can remain. Steps that rely on the quadratic approximation were
+  tried and fail: ranking its candidates did not converge for SCAD on pbc at
+  the 0.11.0 `lambda_max`, stopped at 0 when its far candidate overshot the
+  true minimizer, and cannot help when zero is its only candidate (both
+  cases from our own pre-release checks, now regression tests). Taking the search
+  along the whole coordinate as every step, as an earlier version of this
+  round did, fails with correlated covariates: the first coordinate visited
+  takes up the signal they share, and the fit converges at a higher point
+  that depends on the column order (SCAD at `lambda = 0.24` on a 53-subject
+  cohort: [-0.834, 0], objective 1.5073, against 0.11.0's [0, -1.260],
+  1.3884; MCP on an 86-subject cohort: 1.1960 against 1.1077; both
+  regression tests now). With one binary covariate (90 of 100 subjects
+  exposed) and MCP at `lambda = 0.101`, 0.11.0 stopped at 0 with
+  `converged_` True; the coefficient is now 1.466, the unpenalized estimate
+  (`cmprsk::crr` gives the same), and the penalized objective falls from
+  1.8421 to 1.8385. With 24 of 35 exposed and MCP at `lambda = 0.209` it
+  stopped at 0.0195 instead of 1.785. On the reviewer's 40-subject example
+  at `lambda = 0.03` the coefficient is 0.373 instead of 0 (penalized
+  objective 0.2710 instead of 0.2748 for MCP); at `lambda = 0.30` it stays 0.
+  LASSO, ridge and elastic net are unchanged.
+- MCP and SCAD: the objective is not convex, so which coordinate-wise
+  minimum the descent reaches depends on its steps. Local steps alone still
+  end above 0.11.0 on some correlated designs: a step to the minimizer along
+  a coordinate is longer than 0.11.0's closed-form step (on one simulated
+  cohort -1.63 against -0.78 from zero) and can lead to a higher minimum,
+  even at a single `lambda` from zero; and the warm start from the previous
+  `lambda` can follow a basin that later lies above the one 0.11.0's steps
+  follow. On the 17-column pbc in `validation/data` (cause 2, MCP, 0.11.0's
+  grid) an earlier version of this round was above 0.11.0 at two `lambda`
+  values (1.8064 against 1.8059, 1.7964 against 1.7952; one subject's
+  5-year incidence 0.369 against 0.569). 0.11.0's coordinate
+  descent (its closed-form steps and centring, in this release's partial
+  likelihood) now runs beside the path from its own warm starts. Where its
+  point is lower, the `lambda` is refitted from that point, and the refit is
+  kept if its objective is lower, unless it did not converge where the first
+  fit did.
+  Compared with 0.11.0 run separately on the same grids, both column orders,
+  at the default `tol` and at 1e-8: on the 6-column pbc of the `cmprsk`
+  example (cause 1), the 17-column pbc (cause 2) and follic (4 columns,
+  cause 1), each on 0.11.0's default 100-`lambda` grid, no objective is
+  higher by more than 1e-8 (relative); on pbc 1 to 14 per path are lower (by
+  up to 0.84%), and follic is unchanged. On 200 simulated cohorts (40 to 150
+  subjects, 2 to 6 covariates with pairwise correlation 0.5 to 0.97; MCP and
+  SCAD, a 10-`lambda` path and three single `lambda` values, both column
+  orders, `tol=1e-8`) and 280 simulated two-covariate cohorts on the same
+  path, none of 21,600 fitted `lambda` values is higher and 770 are lower
+  (with an earlier version's local steps but without 0.11.0's descent
+  beside them, 68 were
+  higher). These are the paths run;
+  the result is not proved for others. On these paths every fit that
+  converged in 0.11.0 converges, except at `lambda` values now flagged as
+  having no finite minimizer (separation, see below), which 0.11.0 reported
+  as converged. Elsewhere a fit can now reach `max_iter` where 0.11.0
+  reported convergence, at a lower objective: our pre-release checks found two
+  MCP `lambda` values on a wide cohort with a shared factor; one that did not (SCAD, six covariates correlated about 0.96,
+  `tol=1e-8`, `lambda = 0.01`) still reaches `max_iter`. On the first 6
+  columns of the 17-column pbc (cause 1), where one covariate has no finite
+  estimate (`coxph` also warns), 95 of the 100 MCP `lambda` values on
+  0.11.0's grid are flagged (SCAD 91; 0.11.0: none), and BIC selects
+  `lambda` = 0.055 (MCP; tied with 0.059, the same coefficients) and 0.059
+  (SCAD) instead of 0.025. A numerical tie in BIC can also move the
+  selected `lambda`: on follic, MCP selects 0.0707 instead of 0.0659, whose
+  BIC agrees to 5e-13 (cumulative incidences change by less than 2e-9). The objective still depends on the column order,
+  at 2,199 of 10,800 simulated `lambda` values by more than 1e-8 (0.11.0:
+  2,459). MCP/SCAD paths are slower than in 0.11.0: each
+  `lambda` ends with a search along every coordinate, a sweep of exact steps
+  and the check in the original risk sets, and 0.11.0's steps run beside the
+  path (9-14% of the time on the shared-factor cohort below). Default
+  100-`lambda` paths on one laptop core with single-threaded BLAS (median of
+  3; `cv=5` one run), 0.11.0 to this release: the `cmprsk` example's
+  6-column pbc 0.11 s (MCP)
+  and 0.04 s (SCAD) to 0.25 s and 0.34 s; the 17-column pbc 0.06-0.09 s to
+  0.58-0.70 s; 400 simulated subjects with 60 independent covariates
+  0.14-0.20 s to 1.8-2.2 s (13 and 11 times); 400 subjects with 60
+  covariates sharing a factor (`seed=127`) 0.49 s
+  and 1.19 s to 4.1 s and 6.5 s (8.4 and 5.5 times; MCP on 0.11.0's
+  10-`lambda` grid 0.16 s to 0.83 s); with `cv=5`, 0.19-0.30 s to
+  1.5-1.7 s, 0.55-0.56 s to 3.3-4.2 s and 0.77-1.02 s to 10.5-12.8 s. These
+  are the paths run, not a bound for other data.
+- For MCP and SCAD, `lambda_max` (the start of the automatic path) is the
+  smallest `lambda` at which the search along each coordinate from zero
+  keeps every coefficient there. It
+  can be larger than the KKT bound used before, so the default grid can shift
+  (pbc MCP 0.282 to 0.300; follic and pbc SCAD unchanged).
+- `PenalizedFineGrayRegression(cv=...)` now scores each fold by the
+  cross-validated partial likelihood of Verweij & van Houwelingen (1993), which
+  the documentation already cited, adapted to the weighted Fine-Gray
+  likelihood: the full-data weighted log partial likelihood minus that of
+  the other folds, both at the coefficients fitted without the fold
+  (glmnet's default for Cox models, `grouped=TRUE`). 0.11.0
+  scored only the held-out events' terms on the full-data risk sets. That
+  leaves out the held-out subjects' places in the training events' risk sets,
+  and it is not the cited criterion. `cv_deviance_`, `cv_deviance_se_`,
+  `lambda_min_` and `lambda_1se_` change: on the reviewer's 10-subject example
+  `lambda_min_` is 0.30 instead of 0.10; with 10-fold CV the LASSO
+  `lambda_min_` moves from 0.0005 to 0.0086 on pbc and from 0.012 to 0.018 on
+  follic. The training term uses censoring weights estimated on the training
+  folds, as the training fit does.
+- A CV deviance beyond float64's range (a held-out value near `2**1020`)
+  is now no score, with a warning; alone it raised an empty-array error in
+  the one-standard-error rule. The sum over folds and its standard error
+  are taken in a unit scaled by a power of two, so a standard error near
+  `3e306` is no longer `inf`.
+- `cv` larger than the number of subjects now raises. Empty folds scored 0
+  at every `lambda` and counted as valid, which changed `cv_deviance_se_`
+  (with 10 subjects, `cv=20` reported 20 folds).
+- With that criterion a fold needs no cause-of-interest events of its own:
+  its subjects still enter the full-data risk sets. Only a fold whose training
+  part (the other folds) has none is skipped, because no model can be fitted
+  without them. 0.11.0 also skipped folds without held-out events, and raised
+  when none was left. With one target event and `cv=2`, the fold without the
+  event is now scored (with a warning that the other was skipped) instead of
+  `fit` raising. That warning now says when the CV deviance comes from a
+  single fold (no standard error, no `lambda_1se_`). Whether a fold is valid
+  depends only on its events, never on the `lambda` grid: a valid fold that
+  cannot score a `lambda` (its training fit did not converge, has no finite
+  estimate, or is too far apart for float64, below) is not dropped, and that
+  `lambda` gets a NaN CV deviance, as in 0.11.0. That NaN now comes with a
+  warning that names the cause. When no `lambda` can be scored, `fit` raises
+  with the causes and suggests `cv=None` (BIC) if some full-data fit converged
+  or every `lambda` was flagged for separation, and otherwise warns and leaves
+  `lambda_min_` and `lambda_1se_` unset. Results change where a fold's
+  training fit has no finite estimate at any `lambda` (separation within the
+  fold, now detected for MCP/SCAD): cross-validation raises there.
+- `FineGrayRegression(robust_se=True)` now gives the robust variance of Fine &
+  Gray (1999) that `cmprsk::crr` reports. Each subject's score residual gains
+  the term for estimating the censoring distribution in the weights (`psi_i`).
+  0.11.0 left it out, which is the robust variance of `coxph` on
+  `survival::finegray` data (Geskus 2011); the documentation nevertheless said
+  it agreed with `crr` to about 0.001. At the same coefficients, the standard
+  errors now match `crr` to machine precision on the bundled pbc, follic and
+  synthetic data (0.11.0 differed by up to 0.6%) and on the reviewer's
+  10-subject example (0.11.0 differed by 0.0042 and 0.0067). Without censoring
+  the term is zero and nothing changes. With several censoring strata
+  (`cengroup`) `crr` sums the term over the events of each stratum only;
+  comprisk sums over all events, a first-order approximation that keeps each
+  stratum's censoring estimate in the risk sets of events in every stratum.
+  The standard errors differ by less than 0.1% on the bundled stratified data
+  (`tests/cross_check_crr_cengroup.R` now records `crr`'s standard errors
+  too). In 6,000 simulated data
+  sets with very different censoring rates in two strata, the median absolute
+  relative difference was 0.04% to 0.22% across designs and coefficients, at
+  most 2.99%, and in each set of 2,000 the two intervals disagreed on covering
+  the true value at most once per coefficient. As in `crr`, a censoring tied with a target
+  event time enters this term although the weights (`G` just before each time)
+  do not see it, so moving it to just after that time can change the
+  coefficients and both standard errors slightly (see the docstring).
+- `PenalizedFineGrayRegression(penalty="mcp" | "scad")` reports separation.
+  When a coefficient on the flat part of the penalty keeps improving the
+  partial likelihood as it grows, there may be no finite minimizer. 0.11.0 and
+  earlier versions of this round could stop at an arbitrary large value with
+  `converged_` True and a standard error of 0 (or 3e7). Separation is now
+  recognized from the risk sets: the loss decreases for ever in a direction
+  exactly when every target event's subject has the largest covariate value
+  in its risk set and some risk set has a smaller one. The tail's limiting
+  objective (the loss's limit plus the flat penalty) is then compared with the
+  finite candidates. Zero can still win for a large enough `lambda`, and a
+  ridge part (`l1_ratio < 1`) keeps the minimizer finite. Only when the limit
+  is lower does that `lambda` get `converged_path_` False, NaN standard errors
+  and a NaN `bic_path_`; BIC does not select it, a cross-validation fold does
+  not score it, and `fit` warns (`ConvergenceWarning`). If every `lambda` is
+  separated, `lambda_` is the largest, `coef_` is where the search stopped and
+  the warning says that none could be selected. Cross-validation selects
+  `lambda_min_` and `lambda_1se_` only among `lambda` values whose full-data
+  fit has a finite estimate (fold scores of the others stay in
+  `cv_deviance_`). Every MCP/SCAD update of a coefficient separated in either
+  direction searches the penalized objective along it, whatever the closed
+  form returns (zero included), because the working curvature of the
+  coordinate descent does not see the likelihood flatten. When the tail wins
+  there, the coefficient stays at its best finite value, since the other
+  coefficients may still move. Whether a `lambda` has no finite minimizer is
+  decided at its fitted point, with every other coefficient at its fitted
+  value, and at the start of the automatic path. Earlier versions of this
+  round decided it at the update itself, so the verdict could depend on the
+  column order: in one example a finite minimum (MCP at
+  `lambda = 0.285`, SCAD at 0.089) was rejected in one order and selected in
+  the other. A `lambda` flagged this way reports the coefficient where the
+  search towards infinity stopped. The fitted linear-predictor direction
+  `X @ coef`, after slow sweeps and at the end of each `lambda`, is checked
+  too: if the loss decreases for ever along it and the limit, with every
+  nonzero coefficient on the flat tail, is not above the objective at the
+  fit, that `lambda` is treated the same way. Separation along a combination
+  of covariates is not detected in general, only along a single covariate or
+  along the fitted direction itself. A jointly separated fit can still be
+  reported as converged, or reach `max_iter`, with very large coefficients
+  and standard errors, and on such data which `lambda` values are flagged can
+  depend on the column order. LASSO and ridge always have a finite minimizer.
+- `PenalizedFineGrayRegression` now only considers converged fits when it
+  selects `lambda` by BIC or cross-validation (`lambda_`, `lambda_min_` and
+  `lambda_1se_` all need `converged_path_` True). A `lambda` that stopped at
+  `max_iter` stays in the path attributes for diagnosis, and the warning
+  counts it among those not selected. Cross-validation does not score a
+  training fit that did not converge, and its warnings tell that apart from
+  a fit with no finite minimizer. When no `lambda` on the path converged,
+  `lambda_` is the largest, `converged_` is False and the warning says which
+  `lambda` values reached `max_iter` (increase it and refit) and which
+  stopped early. Cross-validation that can score no `lambda` still raises,
+  except when no full-data fit converged and some only ran out of
+  iterations. On a seed-37
+  joint-separation example BIC selected a `lambda` that had reached
+  `max_iter`, and which one depended on the column order (0.0196 or 0.249
+  for MCP). Both orders now select 0.358 by BIC; 3-fold CV raises the same
+  error in both orders, because a fold is separated at every `lambda`. On pbc,
+  follic and the other test data the selections are unchanged.
+- `FineGrayRegression` warns (`ConvergenceWarning`) when the partial
+  likelihood keeps increasing along a single covariate or along the fitted
+  linear predictor `X @ coef_` (separation): the coefficients may be
+  infinite, and the estimates and standard errors are only where the
+  iterations stopped, as `coxph` warns on `finegray` data. `cmprsk::crr`
+  gives the same numbers without a warning. The warning can come with
+  `converged_` True and standard errors at the stopping point. The new
+  option `separation_check="thorough"` (default `"basic"`, also on
+  `CauseSpecificCox`) also looks for separation along any combination of
+  the columns, whether or not the fit converged: a linear program over the
+  risk sets proposes a direction, which is then checked in floating point.
+  It warns, for example, on a factor whose reference level has no target
+  events (all 800 fits of 200 simulated cohorts: both models, at the
+  default `max_iter` and at 100), which the default checks often miss. It
+  is off by default because it can make `fit` several times slower and its
+  time limit depends on the machine (see Known issues). Turn it on when a coefficient or standard
+  error is very large, or a categorical covariate has levels with few or no
+  target events. A fit
+  that warns that its information is singular now has NaN for every
+  variance, robust ones included (the robust standard errors were finite). A standard error the information cannot
+  resolve (a variance that is not positive, as when the likelihood is flat
+  along a combination of columns) is now treated like a singular
+  information: the fit warns, `converged_` is False and the standard error
+  is NaN. Before, it was NaN without a warning.
+- `CauseSpecificCox` gives the same separation warning, from the same check
+  with unit weights. Before, a covariate that separated the events gave a
+  huge coefficient and standard error with `converged_` True and no warning,
+  where `coxph` warns.
+- The automatic `lambda` path with every predictor constant (or dropped as
+  near-constant) now returns a path of zero coefficients. 0.11.0 raised
+  `ValueError` (a maximum over an empty array).
+- Unpenalized fits with the default options are 1.5 to 2.3 times slower than
+  in 0.11.0.
+  Median of three fits on one laptop core, simulated data with three event
+  types, 0.11.0 to this release: `FineGrayRegression` 2,000 subjects and 6
+  covariates 0.002 s to 0.004 s, 20,000 and 30 0.06 s to 0.10 s, 100,000
+  and 30 0.33 s to 0.69 s; `CauseSpecificCox` 0.001 s to 0.003 s, 0.04 s
+  to 0.10 s and 0.30 s to 0.67 s. MCP/SCAD timings are above.
+
+### Known issues
+
+- By default, `FineGrayRegression` and `CauseSpecificCox` look for
+  separation only along each column and along the fitted linear predictor,
+  so separation along another combination of columns can give no
+  separation warning (0.11.0 gave none at all). On the 200 simulated
+  cohorts above (a factor whose reference level has no target events), the
+  default checks warned on 1 fit per model at the default `max_iter`; the
+  other 199 stopped at `max_iter` and warned of that. At `max_iter=100`, 199
+  Fine-Gray and 25 `CauseSpecificCox` fits gave no warning.
+  `separation_check="thorough"` warned on all of them. The warning for a
+  fit that reaches `max_iter` now suggests it.
+- With `separation_check="thorough"`, the check decides in floating point.
+  On 12,480 simulated fits whose answer is known by construction
+  (separated designs, and finite ones where one subject is moved by a
+  relative gap from 1e-3 down to 1e-15), it found all the separated designs
+  and was right on every finite one down to a gap of 1e-13; it warned on 6
+  of 480 finite fits at 1e-14 and on 132 of 480 at 1e-15. It gave no
+  separation warning on 882 ordinary fits. The check has one time budget,
+  calibrated on one machine (an Apple M4 Mac). When it runs out, or the
+  solvers fail, `fit` warns that the check did not finish; the estimates do
+  not depend on it. On 72 finite fits within `1e-8` to `1e-12` of a
+  separating direction (2,000 to 100,000 people, 3 to 30 columns, 1 to 100
+  censoring strata, both models), the check took at most 9.5 times the
+  ordinary check on data of the same size; the longest took 32 s (100,000
+  people, 12 strata, against 4.7 s). On a machine 4 times slower, one
+  separated 20,000-person Fine-Gray check did not finish. On ordinary data
+  the option makes `fit` slower: in one simulation with 30 columns, a
+  Fine-Gray fit took 0.76 s against 0.09 s without it at n = 20,000, and
+  5.3 s against 0.59 s at n = 100,000 (`CauseSpecificCox`: 3.6 s against
+  0.56 s).
+- `PenalizedFineGrayRegression(standardize=False)` computes standard errors
+  in the unit of `X`. For a column multiplied by about `2**512` or
+  `2**-512`, they can be `inf` with `converged_` True, or the fit raises
+  `numpy.linalg.LinAlgError`, although the standard errors are representable.
+  `standardize=True` (the default) is not affected. The docstring says so.
+- `PenalizedFineGrayRegression(standardize=False)` at `lambda = 0` can
+  report a zero coefficient and standard error with `converged_` True for
+  some columns on a very small scale (for example, multiplied by `1e-309`).
+  With the default `standardize=True`, a coefficient beyond float64's range
+  in the unit of `X` gives a warning and `converged_` False.
+- The exact recomputation of a prediction's linear predictor covers new rows
+  only. The baseline cumulative hazard is built at fit time from float64
+  linear predictors of the training subjects; where large terms of a
+  training subject's covariates cancel, its rounding carries into the
+  baseline and into every prediction from it. Rescale or centre such
+  covariates.
+- `PenalizedFineGrayRegression(standardize=True)` scales each column by its
+  spread over all subjects, including those outside every risk set. A
+  single such subject with a value near `1e200` collapses the other
+  subjects' scaled values; at `lambda = 0` the fit then returns coefficient
+  0 with `converged_ = False` and a `ConvergenceWarning`, where the
+  closed-form estimate is 0.549. `standardize=False` gives the closed form.
+
+### Fixed
+
+- A coefficient can be beyond float64's range in the unit of `X` while the
+  fit itself is fine. For example, a column scaled by `2**-1025` gives
+  `coef_ = inf` where the original unit gives 0.642. `FineGrayRegression`
+  and `CauseSpecificCox` now warn (`ConvergenceWarning`) and set
+  `converged_ = False` for such a fit. `coef_` is not finite, and `se_`, `var_`,
+  `predict` and `score` are NaN. The cumulative incidence is 0 before the
+  first target event and NaN from it on. `PenalizedFineGrayRegression`
+  with the default `standardize=True` warns and marks such a lambda as not
+  converged, so it is not selected. Its standard errors and BIC are
+  reported as NaN, and the same predictions apply when it is the lambda
+  reported. The other lambdas on the path are unchanged. A column
+  scaled by `2**-1024` still converges, with finite coefficients and
+  standard errors.
+- `score_cr` and `calibration_cr` accepted a NaN or infinite value in
+  `eval_times`. A NaN horizon gave a Brier score of 0.0, and calibration
+  rows at a NaN horizon. Both now raise `ValueError`.
+- `predict_cumulative_incidence` of `FineGrayRegression` and
+  `PenalizedFineGrayRegression` returned NaN before the first target event
+  for a row whose linear predictor overflows (a covariate value near the
+  largest float). The baseline there is exactly 0, and so is the cumulative
+  incidence.
+- `PenalizedFineGrayRegression` with `cv`: the warning that some folds could
+  not be scored was a `UserWarning`; it is now a `ConvergenceWarning` like
+  the other cross-validation warnings (a subclass of `UserWarning`, so
+  existing filters still catch it).
+- Follow-up times and event codes are checked by one validator at every
+  entry point that fits or scores: `fit` of `CumulativeIncidence`,
+  `FineGrayRegression`, `PenalizedFineGrayRegression`, `CauseSpecificCox` and
+  `CompetingRiskForest` (also in the `fit(X, y)` form), every estimator's
+  `score`, `CompetingRiskForest.compute_importance`, `gray_test`,
+  `concordance_index_cr`, `concordance_index_uno_cr`, `concordance_index_ci`,
+  `concordance_index_delta_ci`, `score_cr` and `calibration_cr`. Times must be
+  finite and non-negative. Event codes must be whole numbers (`1.0` is cause
+  1) and non-negative, except a negative
+  `cencode` chosen by the user. Before, `CumulativeIncidence.fit` accepted
+  negative times (a negative time gave a cumulative incidence above zero at
+  time zero), negative codes and fractional codes (`1.5` was counted as cause
+  1); the regression estimators, `gray_test` and the C-index functions
+  accepted negative codes (as competing events), and `gray_test` and the
+  C-index functions negative times and fractional codes. These now raise
+  `ValueError`. The C-index functions still drop rows with a NaN estimate,
+  but a NaN time or event code now raises there too, as in
+  `CumulativeIncidence.fit` and `gray_test`. They dropped such rows and
+  returned a value (`concordance_index_cr` gave 0.0 on times `[1, 2, nan, 4]`). Boolean event arrays are accepted everywhere (as 0 and 1).
+  Event codes must be numbers: strings such as `"1"`, which
+  `CumulativeIncidence.fit` and `concordance_index_cr` read as integers,
+  now raise `ValueError` (convert them first, for example with
+  `astype(int)`). Numbers held in an object array (`df.to_numpy()` on a
+  frame of mixed types) are checked one by one, so an integer code is kept
+  exactly; other number types (`Fraction`, `Decimal`) raise.
+  Event codes are checked before they are cast to integers: infinite codes
+  and codes outside the 64-bit integer range raise, where before an infinite
+  code became cause 9223372036854775807. `Surv.from_arrays` rejects unsigned
+  codes above that range instead of wrapping them to negative numbers.
+- Risk-set sums of the Fine-Gray partial likelihood no longer underflow when
+  linear predictors are far apart. They were computed with one offset for all
+  risk sets, the largest linear predictor. A subject with a large one (a
+  covariate of 1000 or 2000, say) that leaves early, censored before the
+  first target event or after an early event, made every later sum 0, so the
+  log partial likelihood was -inf: `FineGrayRegression` stopped short of the
+  estimate without converging, and `PenalizedFineGrayRegression` lost CV
+  lambdas or whole folds, with a warning that blamed missing target events.
+  The offset now covers only subjects that enter a risk set, and where a sum
+  would still fall below 1e-150 every risk set is scaled by its own largest
+  term (log-sum-exp) in the one helper all five risk-set computations share
+  (likelihood, score and information, the penalized solver's working
+  quantities and line search, baseline hazard, robust score residuals).
+  `predict_cumulative_incidence` combines the log baseline cumulative hazard
+  with the linear predictor before exponentiating, so a tiny hazard times a
+  huge `exp(x'b)` is no longer 0 times infinity. Results on ordinary data are
+  identical to the last bit. On a 21-subject case with one covariate of 2000
+  the estimates now match an independent log-sum-exp computation to 1e-9.
+  Cross-validation now says why a fold was skipped (no target events in its
+  training part) and why a `lambda` was not scored. The ordinary-scale baseline hazard is formed without
+  floating-point overflow errors (fits also run under
+  `np.errstate(over="raise")`). With linear predictors this far apart the
+  attainable precision is lower: `gtol` near 1e-9 can stop short with
+  `converged_` False where the default tolerance converges. The baseline
+  increments are always built from their logs, without exponentiating an
+  offset or a risk-set sum on the way, so fits and predictions do not depend
+  on a shift of a covariate (checked for shifts of +-700, +636 with 44,000
+  subjects, and +620 with a zero-weight censoring stratum).
+  `predict_cumulative_incidence` computes `1 - exp(-H)` as `-expm1(-H)`, so a
+  small cumulative incidence keeps its precision, and chooses between the
+  direct product and the log scale for each entry, so a row's prediction does
+  not depend on the other rows. Fitted coefficients are unchanged; baselines
+  and predictions of newly fitted models move by at most a few ulp (3e-16
+  absolute, 1.5e-15 relative on pbc, follic and the synthetic data). Models
+  saved by 0.11.0 have no log baseline, so they predict exactly as in 0.11.0 (0 where
+  the cumulative incidence underflows), and their robust standard errors
+  stay the 0.11.0 ones until refitted. In 0.11.0, `FineGrayRegression` and
+  `PenalizedFineGrayRegression` predicted NaN cumulative incidence for every
+  subject once a training subject's linear predictor exceeded about 700 in
+  size (for example with a column about 5e4 from zero). Such a saved model
+  still predicts NaN after loading and should be refitted.
+- The observed information and the score of the Fine-Gray and Cox partial
+  likelihoods (`FineGrayRegression`, `CauseSpecificCox`, the standard errors
+  and curvature check of `PenalizedFineGrayRegression`) were formed as a
+  risk-set second moment minus a squared mean, which cancels when a
+  covariate is far from its risk-set means relative to its spread there.
+  Where that would lose more than about 1e-12 of their precision they are now
+  computed from moments centred per risk set, accumulated one subject at a
+  time. In a 21-subject Cox example with one subject dominating its risk set
+  (covariate 1e5) the standard error was 6.8% high, and with 3e5 the fit did
+  not converge and reported a standard error of 0. Both now give the exact
+  maximum `log(4)` and standard error 0.79056942. A covariate shift of 4e7
+  moved the `FineGrayRegression` standard error from 0.14267 to 0.17678 with
+  `converged_` True (also in 0.11.0). On that 102-subject example (one
+  covariate, competing events, two censoring strata) the coefficient and the
+  model-based and robust standard errors are now unchanged to 1e-8 by shifts
+  of 1e5, 1e7 and 4e7, and the 21-subject example gives the same robust
+  standard error with a shift of 1e6. With every covariate of the
+  21-subject example shifted by 1e7 the fit did not converge (coefficient
+  off by 2e-5): the linear predictors were of that size and the log partial
+  likelihood kept too little precision for the line search. Shifts from 1e6
+  up could do this. `FineGrayRegression` and `CauseSpecificCox` now centre a
+  column at its median before fitting when the median is far from zero
+  relative to its spread (median squared above 1e3 times the variance).
+  `coef_` and `predict` keep their meaning, and the fitted model keeps the
+  centre, so `predict_cumulative_incidence` uses `X` minus the centre and
+  keeps its precision. Shifted by 1e7 or 1e9 the example converges to
+  `log(4)` within 3e-10, and predictions on shifted data equal those on the
+  unshifted data to the precision of the shifted inputs. Saved models keep
+  the centre (see the format versions below). Other columns are
+  not touched, so fits on pbc, follic and the other test data are unchanged
+  to the last bit. The Newton iterations of `FineGrayRegression` and `CauseSpecificCox`
+  also take a full step whose likelihood change is within rounding when no
+  shorter step passes the Armijo test, where they used to stop short of the
+  maximum. The score residuals behind the robust standard error (its
+  middle term) are computed with each covariate centred at its median when
+  the covariate's median is far from zero relative to its spread. Every
+  term is a covariate minus a risk-set mean, so this does not change them
+  mathematically, but it keeps them from cancelling. With the 21-subject
+  example shifted by 1e6 the robust standard error was off by 1.6e-9 and is
+  now within 1e-10 of `sqrt(1.088) / 1.6`. Results on pbc, follic and the
+  other test data are identical to the last bit. On the log scale a
+  subject's terms keep a relative precision of about `eps * |eta|`, so with a
+  linear predictor around 1e9 its residual, a difference of two terms of the
+  size of its covariate, could be far off: in the new 16-subject regression
+  test a subject with covariate 1e9 has all the weight in its own risk set
+  and contributes nothing, yet the robust standard error was 2.90 instead of
+  0.406, with no warning about it, and the fit did not converge, because the
+  log partial likelihood summed the linear predictors and the `log S0`
+  separately, two totals of about 1e9. Each event's term is now formed
+  first, and each subject's residual is computed with the linear predictor
+  shifted near its own: that fit converges and equals the fit without the
+  subject to 1e-10.
+- The censoring weights use the Kaplan-Meier left limit `G(t-)` over the
+  observed times strictly before `t`. They evaluated the curve at
+  `t * (1 - 100 eps)`, as `cmprsk::crr` does, which at `t = 0` is 0 itself
+  and includes a censoring at time 0. With a censoring and a competing event
+  at time 0, adding 10 to every time moved a coefficient from -0.81896 to
+  -0.81921 (also in 0.11.0); fits are now unchanged by a shift of the time
+  origin. The left limit is computed from the times as given. `crr` evaluates
+  its curve just below each time and `survival::survfit` merges very close
+  times, so the two can differ when observed times are at 0 or very close
+  together.
+- `PenalizedFineGrayRegression` with ridge, LASSO or elastic net did not
+  check for separation at `lambda = 0`, where there is no penalty. On a
+  nine-subject example in which every target event's subject has the
+  largest covariate in its risk set, `lambda = 0` was selected by BIC and by
+  CV with `converged_` True, a coefficient of 12.8 and a standard error of
+  2.6e7, without a warning. A `lambda = 0` fit of any penalty is now checked
+  as `FineGrayRegression` checks its fit: along the fitted linear predictor
+  and along each fitted covariate. Where the likelihood keeps improving, the
+  fit warns, the `lambda` has `converged_path_` False and NaN standard
+  errors, and it is not selected.
+- `PenalizedFineGrayRegression` scored cross-validation folds and predicted
+  cumulative incidence from `X @ coef_` on the scale of `X`. With covariates
+  shifted by `(2**42, -2**43)`, which leaves their differences exact, the
+  CV-selected `lambda` moved from 0.048 to 0.105, and with a shift of
+  `(2**49, -2**50)` a predicted cumulative incidence moved from 0.2913 to
+  0.3240. Predictions now use `X` minus the centre of columns far from zero,
+  as `FineGrayRegression` does, and fold scores are computed in the design
+  the solver fitted (the columns centred at their means, or medians for far
+  columns). Predictions on other data are unchanged to the last bit; CV
+  deviances move by about 1e-12 (pbc, follic), with the same selections.
+- When cross-validation could score no `lambda`, `PenalizedFineGrayRegression.fit`
+  raised after setting `coef_path_`, the CV results and the other path
+  attributes, so a refit that failed left them from the failed fit next to
+  `coef_` from the earlier one. A refit that raised also replaced
+  `feature_names_in_`, and when a `ConvergenceWarning` was turned into an
+  error the model kept the new coefficients with the old baseline (a
+  predicted cumulative incidence moved by 0.45). In all three regression
+  estimators, fitted attributes, column names included, are now set only
+  after everything that can raise or warn.
+- `PenalizedFineGrayRegression` reported a lambda as converged, and could
+  select it, when a coefficient was beyond float64 only in the unit of `X`
+  (a column spanning `2**-1023`: the standardized coefficient at lambda
+  0.1 is `-log(3)`, in the unit of `X` `-1.97e308`), so `coef_` was `-inf`
+  and predictions NaN. Such a lambda now has `converged_path_` False, is
+  not selected, and warns when it is the only one.
+- `PenalizedFineGrayRegression(standardize=True)` squared a column's
+  deviations in the unit of `X`. With an event at 0 and a censored subject
+  at `2**-537` the squares underflowed, the standard deviation came out 0
+  and the column was dropped as constant; at `2**1023` they overflowed.
+  The standard deviation is now taken in a unit scaled by a power of two,
+  exact otherwise, and both fits reach the analytic optimum (`-log(9)` at
+  lambda 0.1). With events at `-2**1023` and censored subjects at
+  `+2**1023` even the differences overflowed: the column was dropped and
+  lambda 0.6 selected, where the same data at -1 and +1 select 0.03.
+  Columns near float64's limit are now standardized, and scored in CV, in
+  a unit smaller by the least power of two that keeps their differences
+  and sums finite (in CV, over the subjects that enter a risk set: a far
+  value censored before every event set a unit in which a fold's finite
+  coefficient overflowed); fits, predictions and CV deviances equal those
+  at -1 and +1.
+- `PenalizedFineGrayRegression(standardize=True)` took the mean and standard
+  deviation of a column on the scale of `X`. A 0/(1/512) column shifted
+  exactly by `2**42` had its standard deviation move from 0.450 to 0.530
+  spacings, which changed the ridge coefficient and the CV deviance. The
+  solver's design is now `(x - ref) - center` per column. `ref` is a value
+  of the column (an order statistic over the subjects that enter a risk set:
+  the lower median, or a quartile, the minimum or the maximum when that
+  keeps more values apart), and `center` is the mean of the rest unless it
+  would round some of them into their neighbours. A value is kept apart when
+  the rounding of its design value stays below `2**-26` of its distance to
+  the nearest distinct value. An exact shift of a column shifts `ref` by the
+  same amount, so the design, and with it the whole path, the convergence
+  and resolution checks and the CV scores, is the same to the last bit. In
+  constructed examples a shift of 12 had moved the mean across the point where
+  the centre switched from mean to median (with `max_iter=18` BIC selected
+  another `lambda`), and a column with 37 of 73 subjects at `3 * 2**52` and
+  the rest at 0 or 1 was centred at the median, which made 0 and 1 the same
+  float64: the fit stayed near 0 and reported convergence where the direct
+  solution is 0.616. It now gives 0.616. The resolution check also treats
+  only rows with equal covariates as tied, not rows whose design values
+  rounded together. On ordinary data this moves `PenalizedFineGrayRegression`
+  results by rounding: with lasso and ridge on pbc, follic and the synthetic
+  data, coefficients, standard errors and predictions by at most 5e-16 and CV
+  deviances by about 1e-12, with the same selections; MCP and SCAD fits,
+  whose CV deviances can move by up to about 1e-7 relative, stay within the
+  solver tolerance. This supersedes the "unchanged to the last bit"
+  statements in this list for that estimator.
+- The centring keeps the values of a column apart only to its rounding, and
+  no choice of reference does so for every column. In one example
+  ten subjects at `3 * 2**52` and one at `-3 * 2**52` end at time 0, and the
+  last risk set holds a 0 and a 1. Every candidate reference is at
+  `+-3 * 2**52`, where 0 and 1 are the same float64: the ridge fit stopped at
+  2.6e-15 and reported convergence where the direct solution is 0.323. With
+  40 subjects a gap of 3, 5 or 9 in place of 1 gave the same, although those
+  values stay distinct in the design, and so did gaps of `2**28` to `2**32`,
+  where the far subjects dominate the curvature and the fit stopped 2 to 15
+  times short of the solution. The solver stops on the relative change of the
+  coefficients in its centred design, which is not the first-order condition
+  of the objective. Every converged `lambda` is now checked in the original
+  risk sets. For each column, the score is summed over the events from
+  differences of the original values within each risk set, which the design
+  does not round, and Newton steps are taken along the coefficient in the
+  original risk sets (the likelihood's curvature there plus the ridge part
+  of the penalty; the bend of MCP and SCAD is left out of the curvature but
+  not of the slope; from zero as well as from a nonzero coefficient, and
+  until a step moves the coefficient by less than a hundredth of the limit
+  below, since where a few far values dominate the curvature it falls by
+  orders of magnitude as the coefficient grows). A step that would cross
+  zero stops there when the penalty has a kink at zero and continues the
+  way the score points if zero does not hold it; with ridge it crosses.
+  Steps that have not settled after 50, or that leave the coordinate
+  without curvature, do not verify the fit. The steps move the linear predictors
+  by the column minus one risk-set member's value (of those that keep every
+  member's difference exact, the one nearest the middle of their range; if
+  none does, the nearest one anyway, whose rounded differences an exact
+  shift also leaves unchanged):
+  with columns shifted by `2**52`, adding the shift times the step had
+  rounded the predictors' differences away, and the check left `lambda = 0`
+  of a standardized ridge path at `tol=0.1` unverified only after the
+  shift. Because the constant is a member's value, an exact shift of a
+  column leaves the steps unchanged; with 0 as a candidate, 13 subjects with
+  eleven values at +-3 * 2**90 and two at 0 and 5 had kept 2**52 in the two
+  late subjects' steps after that shift, and at `tol=0.01` the check moved
+  the selected lasso `lambda` from 0.1 to 0.4; with the two at 1 and 6 no
+  member's value gives exact differences, and falling back to 0 did the
+  same. Where the rounding of that column, times the steps taken, could move
+  a linear predictor by more than 2**-26, the steps are taken again risk set
+  by risk set, each relative to its member with the largest weight: with 13
+  subjects whose central value is 2**57, the two late subjects at 1 and 6
+  (the only ones in the last risk set) became one value, and a lasso fit
+  stopped at a coefficient of 9e-27 was reported converged at the default
+  `tol`, where fixing the other coefficient the optimum is 0.036 and the
+  penalized negative log-likelihood falls from 1.94516 to 1.94196. The
+  bound also counts the rounding of adding each step to the linear
+  predictors: with 18 subjects of whom the six late ones share a second
+  covariate of 2**48 (linear predictors near -1.6e14), steps of a
+  coefficient whose covariate runs from -3 to 3 were added away, and a
+  lasso fit at 0 was reported converged where the conditional optimum is
+  0.0183. The per-risk-set steps form each subject's linear predictor
+  exactly (on an integer grid), add the log censoring weights exactly, and
+  round only the log weights relative to the member with the largest one,
+  so large terms that cancel keep the small difference between them,
+  whatever the row order; weights that underflow still count where times
+  the covariate (or its square) they do not, the exponent of the covariate
+  kept apart until the product is formed. They are also taken where the linear
+  predictors spread over more than 700, where the one-frame weights can
+  underflow: with x = [0, 2**500] and the coefficient at -750 / 2**500,
+  the steps had stopped at once where the lasso optimum is 748.6 / 2**500
+  away, and the first-order screen, which now also takes its score and
+  information risk set by risk set there, had passed the fit. The same
+  holds where a covariate spreads over more than 2**500 or a step's score
+  or information is not finite: with two subjects at 0 and 1.125 * 2**512,
+  the squared difference overflowed in one row order and the steps
+  stopped at once. The check compares the effects (a coefficient times its
+  covariate's spread) as logs: with columns times 2**900 the largest effect
+  fell below float64's range and the check passed every fit without
+  taking a step. Covariates beyond 2**1021 are differenced in halves (at
+  -2**1023 and 2**1023 their difference overflowed and the check found no
+  descent). A score that is still not finite leaves the fit unverified.
+  The check works in its own unit: every column is first multiplied by the
+  power of two that brings its span within the risk sets into [0.5, 1), so
+  a column given in any power-of-two unit reaches the check as the same
+  numbers (unless that unit had already rounded it). In the release
+  candidates it worked in the unit of X, and a column multiplied by
+  2**-537 or 2**513 lost its curvature to underflow, or to an overflowing
+  ridge term: four subjects lost both `lambda` values and every CV score.
+  An information
+  that is still not finite, or that rounds to 0 where a step is needed,
+  leaves only that step unverified (an information that overflowed after
+  a first step had given a wrong move). A zero coefficient is first checked
+  on its score alone: within the penalty it passes, beyond it the fit is
+  not taken as converged even if the information is 0. On 110 ordinary fits
+  (467 folds) the per-risk-set steps were never needed, and forcing them
+  for all 263 checks changed none of the 990 output arrays. They cost one
+  pass over every risk set per step: 1.3 s for a 2,000-subject fit with
+  1,989 event times that needed 41 of them. The `lambda` has converged
+  unless the steps move some coefficient by more than `10 * tol` of itself, kept
+  between 1e-5 and 0.5, and also move the linear predictor, per unit of the
+  covariate's spread within the risk sets, by more than that fraction of
+  the largest effect (a coefficient times its covariate's spread); from
+  zero only the second condition applies. Spreads are measured in the risk sets, so the
+  far values of subjects with negligible weight there do not set the scale.
+  On pbc, follic, the synthetic data, shifted and rescaled columns and
+  simulated cohorts, with each penalty, standardized or not, converged fits
+  move by at most 0.42 times `tol` at a `tol` of 1e-4 to 0.1, and the
+  fits that stopped short move by 1 or more. A `lambda` that fails gets
+  `converged_path_` False and a warning that the objective still decreases
+  along a covariate in the original risk sets (rescale or centre the
+  covariates), is not selected, and gets no CV deviance when a fold's
+  training fit fails the check. These cases are now reported as not
+  converged with ridge and lasso, shifted or not, alone or beside an
+  ordinary covariate (with lasso, gaps of 1 and 2 had also converged
+  silently). Standardized, the penalty on these data holds the coefficient
+  near 3e-17 (1e-17 with 40 subjects, 0 with lasso at gaps of 3 or more),
+  which matches the direct solution to 1e-7 at `tol=1e-7`, and those fits
+  still converge. A single event inside its risk set (`x = 1` among 0, 0, 1,
+  2, root `log(2) / 2`) converges with every penalty, and in two-fold CV of
+  80 such subjects the unpenalized `lambda` keeps the best deviance and is
+  selected; a check that measured the gap against the residuals' own size
+  had rejected both. Beside a second covariate of moderate values, ridge
+  left the far coefficient of the 13-row case at 0 with a first step of
+  4e-14, which a single step had accepted (with values of 3 * 2**90 the
+  steps had not reached it after 20); the steps from zero reach the
+  coordinate's optimum near 0.32 and the fit is reported as not converged.
+  With ridge at `lambda=0.001` and `tol=0.01` the same coefficient stopped
+  at -1e-15 and its optimum is near 3.15; the steps now cross zero and the
+  fit is reported as not converged.
+  Fits that passed before are unchanged to the last bit. Only the diagonal
+  of the information is formed and stored for the check: a 10-`lambda` lasso
+  path of 240 subjects and 768 covariates takes 1.07 times as long as
+  without it, 64 covariates 1.20 times, and a fit of 64 subjects and 1536
+  covariates allocates no more at its peak (5.2 MiB). The check moves one
+  coefficient at a time, so it does not see a decrease that needs two
+  nearly collinear covariates to move together.
+- A far value of a subject that enters no risk set (censored before the
+  first event) no longer lets a fit stall. Whether a fit can stall was
+  judged over all subjects, so at `tol=1e-11` a cross-validation fold of 15
+  subjects stalled when one censored at time 0 had covariates of -1.4e17,
+  and its `lambda` lost its CV deviance; the spread is now measured over the
+  risk sets' members, and the fold converges as it does with 0 there.
+- `score` of the three regression estimators ranked `X @ coef_` on the scale
+  of `X`. After an exact shift of `(2**49, -2**50)` two rows with distinct
+  risks rounded to a tie and the C-index of the pair fell from 1.0 to 0.5.
+  `score` now ranks rows of finite values by the exact dot product of `X` and
+  `coef_`, computed in integers over a shared power-of-two denominator, so
+  equal risks stay tied and different ones never round into a tie. Rows with
+  an infinite value in a column with a nonzero coefficient keep their
+  `X @ coef_`. Rows with no defined risk in `predict` (a missing covariate, or
+  an infinite value in a zero-coefficient column, since `0 * inf` is NaN) are
+  left out with a warning, where they were dropped silently, so `score` and
+  `predict` agree on which rows are usable. `predict` still returns
+  `X @ coef_`. On pbc, follic
+  and the synthetic data the scores are unchanged.
+- Columns were centred only when their median was far from zero relative to
+  their variance. One far value, such as a subject at `2**57` censored before
+  any event, inflated the variance: after an exact shift of `2**51`,
+  `PenalizedFineGrayRegression` CV selected 0.15 instead of 0.03 and a
+  predicted cumulative incidence moved from 0.180 to 0.200 with `converged_`
+  True, and `FineGrayRegression` and `CauseSpecificCox` did not converge. The
+  test now also compares the median with the median absolute deviation (or,
+  where that is 0, the smallest nonzero deviation), which one value cannot
+  move, and the median and both spreads are taken over the subjects that
+  enter a risk set, as subjects outside every risk set do not change the
+  partial likelihood (the standardization scale of penalized fits still uses
+  every subject). Other data are unchanged to the last bit.
+- `PenalizedFineGrayRegression` centred each column at its mean over all
+  subjects, including those censored before the first target event, who
+  enter no risk set. With such a subject's covariate at 1000
+  (`standardize=False`) the centre was far from every risk set, the
+  coordinate descent's quadratic approximation stepped far off, and the
+  LASSO deviance rose from 34 to 92 with `converged_path_` False from the
+  second `lambda`. The centre is now the mean over the subjects that enter a
+  risk set, so the path is the same as with that covariate at 0. A
+  competing-event subject counts only if its censoring stratum is still
+  followed at a later event time: one whose stratum ended before the first
+  target event has weight 0 in every risk set, and with its covariate at 1e10
+  a ridge coefficient converged to -0.0141 instead of -0.0380. Also, a
+  sweep of closed-form coordinate updates that raises the penalized
+  objective (beyond rounding) is now undone, and that `lambda` continues
+  with exact minimization along each coordinate, which cannot go uphill.
+  On pbc and follic every fit is unchanged to the last bit except the pbc
+  SCAD path with `n_lambda=30`, which had such a sweep at one `lambda` (the
+  objective rose by 9e-4 there). Its coefficients there move by 2e-6, and
+  its BIC selection moves between two `lambda` values whose BIC agrees to
+  the last digit (0.0062 to 0.0031). Fits on data with subjects censored
+  before the first event move within the convergence tolerance.
+- `CauseSpecificCox` offset its risk-set sums by the largest linear
+  predictor of all subjects, like Fine-Gray before the fix above. A large
+  covariate of a subject censored before every event made them underflow. In
+  the new 80-subject regression test the coefficient was 0.866 with that
+  covariate at 0, and 0.364 at 2000 down to 0.0007 at 1e6 with `converged_`
+  False, while `coxph` is unaffected (the subject enters no risk set). Its partial likelihood is now the Fine-Gray one with no
+  competing events and unit weights, so it shares the offset over risk-set
+  members and the per-risk-set log scale. Fits on ordinary data are
+  identical to the last bit (pbc and follic, both causes).
+- `PenalizedFineGrayRegression`: the coordinate descent's diagonal working
+  curvature (Simon et al. 2011) drops the risk sets' mean-square term. With a
+  covariate far from the risk-set means it can be many times the exact second
+  derivative, and the solver crawled (the 21-subject case above had not
+  converged after 200,000 sweeps). It is now checked against the exact
+  curvature, and where they differ by more than a factor of 4 the update is
+  the exact minimizer along that coordinate. A cheap bound rules out the case
+  where the working curvature is too small; too large only slows the steps,
+  so it is checked once a `lambda` takes more than 10 sweeps and before
+  convergence is accepted. On the bundled data they agree within 30% and
+  the fits do not change. LASSO, ridge and elastic-net paths are slower
+  than in 0.11.0, from this check (every sweep after the 10th) and the check
+  of each converged `lambda` in the original risk sets (above). Default
+  100-`lambda` paths on one laptop core with single-threaded BLAS, 0.11.0 to
+  this release (median of 7 and 3 runs): the `cmprsk` example's 6-column
+  pbc LASSO 0.060 s to
+  0.110 s (1.8 times), ridge 0.043 s to 0.069 s (1.6), elastic net
+  (`l1_ratio=0.5`) 0.060 s to 0.101 s (1.7); 400 subjects with 60 covariates
+  sharing a factor 2.6 s to 5.1 s (LASSO, 1.9-2.0), 1.0 s to 1.7 s (ridge,
+  1.7) and 2.6 s to 5.2 s (elastic net, 2.0). These are the paths run: our
+  pre-release checks on other correlated cohorts measured 2.4 (LASSO) and 2.3
+  (ridge) times. On
+  data with extreme covariate values the check can change LASSO, ridge and
+  elastic-net fits too, towards the exact optimum.
+- Covariates far larger than their differences gave wrong fits reported as
+  converged. In a 10-subject example two subjects with `x = far`
+  form the first risk set and the others have `x` of 0 or 1; the coefficient
+  is `log(3)` and the cumulative incidence at time 0 is `1 - exp(-0.5)`. At
+  `far = 2**40` the unpenalized `PenalizedFineGrayRegression` returned a
+  coefficient of 0 and a cumulative incidence of 0.095; at `2**54`
+  `FineGrayRegression` and `CauseSpecificCox` also lost the first risk set's
+  `log 2` (cumulative incidence 0.632 instead of 0.393), all with
+  `converged_` True and no warning. Each risk set's `log S0` was
+  stored as one number of the size of the linear predictor, so its O(1) part
+  (`log 2` for a tied pair) was rounded away, and the risk-set means of the
+  score were formed on the scale of `x` and rounded to its spacing. `log S0` is
+  now kept as the risk set's largest linear predictor plus an O(1) log-sum, and
+  every quantity built from it uses the two parts; the risk-set means are kept
+  relative to the dominant subject's covariates. In `PenalizedFineGrayRegression`
+  the snap of tiny coefficients to zero (an absolute 1e-10, which zeroed the
+  first step and declared convergence), the centring of a far column and the
+  bracket of the coordinate line search are now in units of the linear
+  predictor or of the gaps between covariate values, so they do not depend on
+  the covariates' units. On that example all three estimators now give
+  `log(3)` to the solver tolerance, with the right standard errors, log
+  likelihood and cumulative incidence, at every `far` from `2**12` to `2**54`,
+  and fits, CV deviances and predictions are unchanged by rescaling a covariate
+  by `2**k`. Fits on pbc, follic and the synthetic test data are identical to
+  the last bit. The baseline also keeps the covariates of the training
+  subjects whose linear predictors are its offsets, and a new row is
+  predicted from `(x - x_ref) @ coef`: a row at `2**50 + 1` in that example
+  got a cumulative incidence of 0.7431 instead of 0.7769, because `x @ coef`
+  rounds away the one unit. The subject is looked up among those in the
+  risk set, so one outside every risk set with the same rounded linear
+  predictor cannot stand in for it and make predictions depend on the row
+  order. Rows whose terms are large and nearly cancel are computed exactly
+  (see the centring entry above).
+- `PenalizedFineGrayRegression` standard errors inverted the penalized
+  information in the covariates' own units, and the pseudo-inverse's cutoff,
+  relative to the largest singular value, dropped the direction of a column
+  in small units: with `standardize=False` and one column times `2**27`, the
+  other column's standard error was 3e-19 instead of 0.129. The matrix is now
+  scaled to unit diagonal before the pseudo-inverse. Standard errors on the
+  bundled data move by at most 4e-15 relative.
+- Where float64 cannot resolve the differences that decide the risk sets (the
+  dominant subjects differ only by amounts that `X @ coef` rounds away, for
+  example a far pair split only by a second covariate, from about `2**25`), the
+  difference cannot be recovered from the rounded linear predictors (only a
+  computation in higher precision from the covariates could). The fit now bounds the error this
+  causes in the log likelihood and, when it is above `1e-8 * max(1,
+  |loglik|)`, warns (`ConvergenceWarning`, "too large for float64 to resolve
+  ... Rescale or centre the covariates") and sets `converged_` False. Rows
+  equal in every covariate are exempt, ignoring columns whose coefficient is
+  exactly 0. A coefficient that is not exactly 0, however small, still counts,
+  because a sum's rounding can then differ between the two subjects by one
+  unit in the last place of the linear predictor, so an unpenalized fit with a
+  negligible coefficient on a column that splits the far subjects can be
+  flagged although its estimates are right. For `PenalizedFineGrayRegression`
+  every `lambda` on the path is checked before one is selected, so
+  `converged_` is the selected entry of `converged_path_` (in one
+  example BIC and CV selected a `lambda` that a check run after selection, in
+  another design, then reported unresolved); an unresolved one gets
+  `converged_path_` False and is not selected. The bound is conservative:
+  in that 80-subject example it marks 0.08 and 0.012 of
+  `[0.22, 0.08, 0.012]` unresolved, so BIC selects 0.22 and 2-fold CV
+  raises, although a computation in higher precision puts the log
+  likelihood at those values within 4.3e-8 of float64's and BIC is lowest
+  at 0.012 (305.30186, against 305.31517 at 0.08 and 305.38840 at 0.22).
+  The check, and the cross-validation scores, are computed in the solver's
+  design (see the centring entry above), so an exact shift of a column
+  changes neither which `lambda` values pass nor which is selected.
+  A fit whose objective cannot improve beyond rounding for 100 sweeps (only
+  possible with a column far outside its own spread among the subjects that
+  enter a risk set) stops as stalled, with
+  `converged_path_` False and a warning that more iterations will not help,
+  instead of running to `max_iter`. (In the release candidates the count
+  started from `inf` minus its rounding, NaN, and never reset, so every such
+  fit stopped after 100 sweeps while its objective still fell.) Cross-validation applies the same
+  check to each fold's training fit and to the score of its coefficients on all
+  the data, whose risk sets hold subjects the fold did not see; a `lambda`
+  unresolved in either has no CV deviance and gets its own warning (it was
+  counted with `max_iter`, whose advice does not help there). In one
+  example such a score lost a tied pair's contribution and selected another
+  `lambda`, with every fit converged and no warning.
+- `PenalizedFineGrayRegression` dropped every column with standard deviation at
+  most 1e-6 (the absolute floor of `ncvreg`), so a covariate in small units
+  (`x * 2**-20`) got coefficient 0 with `converged_` True. A column is now
+  dropped only when it is constant up to rounding (standard deviation within
+  `1e3 * eps` of its largest deviation from its median, so that an exact
+  shift of the column does not change the decision). Columns with a small but
+  real spread are kept, which differs from `ncvreg`.
+- `.crm` format versions follow how a model predicts. A `FineGrayRegression`
+  fitted by this version predicts from its log baseline (and from the centre
+  when one was kept), which 0.11.0 would ignore, so it is saved as format
+  version 2, or 3 when its baseline needs the two-part log scale above; 0.11.0
+  refuses both rather than predict differently. A model loaded from a 0.11.0
+  file still predicts as 0.11.0 did and is saved as version 1.
+
 ## [0.11.0] — 2026-12-08
 
 Responses to pyOpenSci review #340 (reviewer 2, second round), and an audit of

@@ -8,7 +8,10 @@ dataset (avoids the O(n_competing x n_unique_event_times) row blowup).
 
 The estimator targets parity with R `cmprsk::crr()` defaults: Breslow
 tie-handling, KM-of-censoring left-limit weights per censoring stratum,
-Newton-Raphson with Armijo backtracking, ``gtol=1e-6, max_iter=10``.
+Newton-Raphson with Armijo backtracking, ``gtol=1e-6, max_iter=10``. The
+iteration stops when the Newton step still to take is below ``gtol`` standard
+errors rather than on crr's scaled gradient, which depends on the covariates'
+units; estimates agree with crr to within crr's own stopping point.
 
 References
 ----------
@@ -23,27 +26,49 @@ the Fine and Gray model under both left truncation and right censoring."
 
 from __future__ import annotations
 
+import math
+import warnings
 from dataclasses import dataclass
+from fractions import Fraction
+from typing import Literal
 
 import numpy as np
 from sklearn.base import BaseEstimator
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.utils.validation import check_is_fitted
 
-from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
+from comprisk._risk_sets import (
+    _EXACT_OFFSET,
+    RiskSetContext,
+    _armijo_step,
+    _centered_score,
+    _event_residuals,
+    _fit_design,
+    _imprecise,
+    _is_competing,
+    _log_parts,
+    _PLAlong,
+    _prefix_scan,
+    _relative_risk,
+    _safe_sums,
+    _stable_risk_sets,
+    _suffix_scan,
+    _unresolved,
+)
+from comprisk._separation import jointly_separated
+from comprisk._sklearn_compat import (
+    ConcordanceScoreMixin,
+    _linear_risk_score,
+    _no_estimate,
+    resolve_time_event,
+)
 from comprisk._validation import (
     recode_censoring,
     record_feature_names,
     validate_predict_X,
-    warn_if_not_converged,
 )
 
 __all__ = ["FineGrayRegression"]
-
-
-# When evaluating the censoring-survival KM at observed event times, the
-# left limit G(t-) is what enters the IPCW weight (cf. Fine & Gray 1999
-# eq. 4). The KM is right-continuous, so we evaluate at t * (1 - 100 ε)
-# to land just before any jump at t.
-_LEFT_LIMIT_FACTOR = 1.0 - 100.0 * np.finfo(np.float64).eps
 
 
 def _km_censoring_left_limit(
@@ -55,8 +80,15 @@ def _km_censoring_left_limit(
     """KM of the censoring distribution, evaluated at ``eval_times`` left-limit.
 
     For each censoring stratum ``k`` (unique value in ``cengroup``), fit
-    Kaplan-Meier to the censoring indicator (``event == 0``), then return
-    ``G_k(t-) := KM_k(t * (1 - 100*eps))`` for every ``t`` in ``eval_times``.
+    Kaplan-Meier to the censoring indicator (``event == 0``), then return its
+    left limit ``G_k(t-)``, the value over the observed times strictly before
+    ``t``, for every ``t`` in ``eval_times`` (the weight of Fine & Gray 1999,
+    eq. 4), computed from the input times as they are. ``cmprsk::crr``
+    evaluates its KM at ``t * (1 - 100 eps)``, and ``survival::survfit``,
+    which it calls, merges observed times that are very close, so the two
+    can differ when observed times are at 0 or very close together. At
+    ``t = 0`` ``crr`` includes a censoring at time 0 and so depends on where
+    the time origin is.
 
     Returns
     -------
@@ -65,7 +97,6 @@ def _km_censoring_left_limit(
         ``eval_times[i]`` in stratum ``k``. Cengroups are ordered by
         ``np.unique(cengroup)``.
     """
-    eval_at = eval_times * _LEFT_LIMIT_FACTOR
     cgs = np.unique(cengroup)
     n_eval = eval_times.shape[0]
     G = np.empty((n_eval, cgs.shape[0]), dtype=np.float64)
@@ -87,15 +118,13 @@ def _km_censoring_left_limit(
         with np.errstate(divide="ignore", invalid="ignore"):
             jumps = np.where(n_at > 0, 1.0 - d_cens / n_at, 1.0)
         G_at_unique = np.cumprod(jumps)
-        # Evaluate at left-limit eval_at: searchsorted side="right" returns
-        # the position AFTER any tied unique times, so subtracting 1 gives
-        # the largest unique time strictly < eval_at; using -1 sentinel
-        # before that gives G = 1.
-        idx = np.searchsorted(u_t, eval_at, side="right") - 1
+        # Left limit: the largest unique time strictly before t (side="left"
+        # minus 1), and G = 1 before the first.
+        idx = np.searchsorted(u_t, eval_times, side="left") - 1
         G_col = np.where(idx >= 0, G_at_unique[np.clip(idx, 0, None)], 1.0)
         # Past the stratum's last observed time nobody in it is followed, so
         # its censoring survival is 0, as in cmprsk::crr.
-        G_col[eval_at > u_t[-1]] = 0.0
+        G_col[eval_times > u_t[-1]] = 0.0
         G[:, ki] = G_col
     return G
 
@@ -106,39 +135,50 @@ def _build_event_time_grid(time: np.ndarray, event: np.ndarray, cause: int) -> n
     return et.astype(np.float64)
 
 
+def _working_units(X: np.ndarray, members: np.ndarray) -> np.ndarray:
+    """Per column of ``X``, the power-of-two exponent ``s`` such that
+    ``X * 2**s`` spans [0.5, 1) over the risk sets' members: the unit the
+    Newton iteration works in. Its information, score, steps and decrement
+    then do not depend on the power-of-two unit a column came in (unless that
+    unit had rounded it), and do not overflow or underflow where the data's
+    own unit would (a column times 2**512 had an infinite information). A
+    column constant over the members keeps ``s = 0``; no member's value is
+    scaled past 2**1022. Subjects outside every risk set do not enter: the
+    iteration sets their rows to 0, since they contribute nothing to it."""
+    xm = X[members] if not np.all(members) else X
+    if not xm.shape[0]:
+        return np.zeros(X.shape[1], dtype=int)
+    with np.errstate(over="ignore", invalid="ignore"):
+        half = np.ptp(0.5 * xm, axis=0)  # in halves: spans beyond 2**1023 overflow
+    shift = np.where(half > 0.0, -(np.frexp(half)[1] + 1), 0)
+    return np.minimum(shift, 1022 - np.frexp(np.max(np.abs(xm), axis=0))[1])
+
+
 def _newton_raphson_fg(
     X: np.ndarray,
-    time: np.ndarray,
-    event: np.ndarray,
-    cengroup: np.ndarray,
-    cause: int,
-    cengroup_index: np.ndarray,
-    G_at_event_times: np.ndarray,  # (n_event_times, ncg)
-    G_at_subject_times: np.ndarray,  # (n,)
-    event_times: np.ndarray,  # (n_event_times,)
+    ctx: RiskSetContext,
     *,
     max_iter: int,
     gtol: float,
     max_backtrack: int = 20,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, int, bool]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, int, bool, np.ndarray]:
     """Maximise weighted Breslow partial likelihood via Newton + Armijo.
 
-    Returns ``(beta, score, info, neg_log_pl, n_iter, converged)``.
+    The iteration works on ``X * 2**shift`` (:func:`_working_units`).
+    Returns ``(beta, score, info, neg_log_pl, n_iter, converged, shift)``:
+    ``beta`` in the unit of ``X``; ``score`` and ``info`` in the working unit
+    (in the unit of ``X`` they are ``score * 2**-shift`` and
+    ``info * 2**-(shift_j + shift_k)``, which can overflow), so the variance
+    is ``2**shift_j * inv(info)_jk * 2**shift_k``.
     """
+    shift = _working_units(X, ctx.members)
+    if not np.all(ctx.members):
+        X = np.where(ctx.members[:, None], X, 0.0)
+    X = np.ldexp(X, shift)
     p = X.shape[1]
     beta = np.zeros(p, dtype=np.float64)
 
-    nll, score, info = _negative_log_pl(
-        beta,
-        X,
-        time,
-        event,
-        cengroup_index,
-        cause,
-        event_times,
-        G_at_event_times,
-        G_at_subject_times,
-    )
+    nll, score, info = _negative_log_pl(beta, X, ctx)
 
     converged = False
     n_iter = 0
@@ -152,65 +192,56 @@ def _newton_raphson_fg(
             step = -score / (np.abs(np.diag(info)) + 1.0)
 
         # Armijo backtracking
-        accept = False
-        for _ in range(max_backtrack):
-            beta_new = beta + step
-            nll_new, score_new, info_new = _negative_log_pl(
-                beta_new,
-                X,
-                time,
-                event,
-                cengroup_index,
-                cause,
-                event_times,
-                G_at_event_times,
-                G_at_subject_times,
-            )
-            if np.isfinite(nll_new) and nll_new <= nll + 1e-4 * np.dot(score, step):
-                accept = True
-                break
-            step *= 0.5
-        if not accept:
+        found = _armijo_step(
+            lambda b: _negative_log_pl(b, X, ctx),
+            beta,
+            nll,
+            score,
+            step,
+            max_backtrack,
+        )
+        if found is None:
             break
 
-        # Scaled-gradient convergence: each component of the score is scaled
-        # by max(|β_j|, 1), and the threshold is scaled by max(|nll|, 1).
-        # Defaults gtol=1e-6, max_iter=10 are chosen so that R cmprsk
-        # users get the same convergence behavior by default.
-        beta = beta_new
-        nll, score, info = nll_new, score_new, info_new
-        crit = float(np.max(np.abs(score) * np.maximum(np.abs(beta), 1.0)))
-        rhs = float(max(abs(nll), 1.0) * gtol)
-        if crit < rhs:
+        # Converged when the Newton step still to take is below gtol in
+        # standard errors: its size in the information's metric (the Newton
+        # decrement, sqrt(score' info^-1 score)), which no change of the
+        # covariates' units moves. (It grows as the root of the sample size
+        # with the precision of the estimate.) (cmprsk's rule,
+        # max |score_j| * max(|beta_j|, 1) < gtol * max(|nll|, 1), depends on
+        # the units: a column multiplied by 2**40 never passed it.)
+        beta, nll, score, info = found
+        if not (np.all(np.isfinite(score)) and np.all(np.isfinite(info))):
+            continue  # no evidence of convergence
+        try:
+            remaining = float(np.sqrt(abs(score @ np.linalg.solve(info, score))))
+        except np.linalg.LinAlgError:
+            continue
+        if remaining < gtol:
             converged = True
             break
-    return beta, score, info, nll, n_iter, converged
+    with np.errstate(over="ignore"):
+        return np.ldexp(beta, shift), score, info, nll, n_iter, converged, shift
 
 
 def _negative_log_pl(
-    beta: np.ndarray,
-    X: np.ndarray,
-    time: np.ndarray,
-    event: np.ndarray,
-    cengroup_index: np.ndarray,
-    cause: int,
-    event_times: np.ndarray,
-    G_at_event_times: np.ndarray,
-    G_at_subject_times: np.ndarray,
+    beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Compute negative log partial likelihood, score, observed info.
 
     Implements Fine-Gray weighted Breslow PL via two cumulative-sum
-    streams per cengroup. Numerically stabilised by subtracting the max
-    linear predictor before exponentiating.
+    streams per cengroup. Numerically stabilised by subtracting the largest
+    linear predictor among the risk-set members (``ctx.members``,
+    :func:`_relative_risk`).
     """
-    n, p = X.shape
+    time, event, cengroup_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
+    event_times, G_at_event_times, G_at_subject_times = ctx.event_times, ctx.g_e, ctx.g_s
+    _, p = X.shape
     n_e = event_times.shape[0]
     ncg = G_at_event_times.shape[1]
 
     eta = X @ beta
-    eta_max = float(np.max(eta)) if n > 0 else 0.0
-    r = np.exp(eta - eta_max)
+    r, eta_max = _relative_risk(eta, ctx.members)
 
     # ------ Stream 1: standard at-risk set {i: time_i >= t_e} ------
     # Sort subjects by descending time so reverse-cumsum gives Σ over
@@ -243,7 +274,7 @@ def _negative_log_pl(
     # Per cengroup k:
     #   define c_j = r_j / G_k(t_j-) for j in cengroup k with event==competing
     #   then S0_comp(t_e | k) = G_k(t_e-) * Σ_{j: t_j < t_e} c_j
-    is_competing = (event != cause) & (event != 0)
+    is_competing = _is_competing(event, cause)
     S0_comp = np.zeros(n_e, dtype=np.float64)
     S1_comp = np.zeros((n_e, p), dtype=np.float64)
 
@@ -277,9 +308,18 @@ def _negative_log_pl(
     S0 = S0_normal + S0_comp
     S1 = S1_normal + S1_comp
 
-    if np.any(S0 <= 0) or not np.all(np.isfinite(S0)):
-        # Numerically infeasible (shouldn't happen with well-formed data).
-        return np.inf, np.zeros(p), np.eye(p)
+    def stable():
+        # Per-risk-set scaling and centred moments (_stable_risk_sets).
+        st = _stable_risk_sets(eta, X, ctx, drags=False)
+        if st.empty:
+            return np.inf, np.zeros(p), np.eye(p)
+        ci = event == cause
+        score = _centered_score(X, time, ci, event_times, st)
+        eidx = np.searchsorted(event_times, time[ci])
+        return -st.loglik(eta, ci, eidx), -score, st.information
+
+    if not _safe_sums(S0):
+        return stable()  # linear predictors too far apart for one offset
 
     log_S0 = np.log(S0)
     s1_over_s0 = S1 / S0[:, None]  # (n_e, p)
@@ -324,21 +364,19 @@ def _negative_log_pl(
         fe = idx_t_in_e[mask]
         w_subj_stream2 = c_scalar * suffix_Gw[fe]
         info += (X_j.T * w_subj_stream2) @ X_j
+    second = np.diag(info).copy()
     info -= (s1_over_s0.T * d_e) @ s1_over_s0
+    if _imprecise(second, np.diag(info)):
+        # The sums and nll are fine, but the second moment minus the squared
+        # mean cancels: the score and information from centred moments.
+        _, neg_score, info = stable()
+        return nll, neg_score, info
     return nll, score, info
 
 
 def _baseline_subdist_hazard(
-    beta: np.ndarray,
-    X: np.ndarray,
-    time: np.ndarray,
-    event: np.ndarray,
-    cengroup_index: np.ndarray,
-    cause: int,
-    event_times: np.ndarray,
-    G_at_event_times: np.ndarray,
-    G_at_subject_times: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple | None]:
     """Breslow-type baseline subdistribution-hazard increments.
 
     The plug-in estimator of the cumulative baseline subdistribution
@@ -348,44 +386,827 @@ def _baseline_subdist_hazard(
     at ``t_e`` (Fine & Gray 1999 §3). Cumulative subdistribution hazard is
     ``np.cumsum(dΛ_0)``.
 
-    Returns ``(event_times, dΛ_0_e)``.
+    Returns ``(event_times, dΛ_0_e, log Λ_0(t_e), parts)``; the log
+    cumulative hazard keeps its range when ``dΛ_0`` itself underflows (see
+    :func:`_predict_cif`). ``log Λ_0`` is of the size of the linear
+    predictors that dominate the risk sets, and on that scale it keeps only
+    ``eps * |eta|`` of absolute precision: at 1e16, nothing of the ``-log 2``
+    of a risk set held by two tied subjects. So where such a predictor is
+    beyond ``_EXACT_OFFSET``, ``parts`` is ``(offset, rel)`` with
+    ``log Λ_0 = rel - offset``, ``offset`` the linear predictor that
+    dominates the sum, and a prediction forms ``(eta - offset) + rel``
+    (exact for a subject like the dominant ones); otherwise ``parts`` is None.
+    The risk sets are those of the fit's ``ctx``.
     """
+    index = ctx.along
+    # Nothing is exponentiated before the increment itself: an offset or a
+    # risk-set sum can be out of range where the increment is not.
     eta = X @ beta
-    eta_max = float(np.max(eta)) if X.shape[0] > 0 else 0.0
-    r = np.exp(eta - eta_max)
+    offset, rel = index.log_s0_parts(eta)
+    log_d = np.log(index.d_e)  # d_e >= 1 on the grid
+    log_dL = log_d - (rel + offset)
+    # The ordinary-scale increments are exp(log_dL) where representable (0 or
+    # inf beyond); predictions use the log cumulative hazard where they are not.
+    with np.errstate(over="ignore", under="ignore"):
+        dL = np.exp(log_dL)
+    parts = None
+    if np.max(np.abs(offset), initial=0.0) > _EXACT_OFFSET:
+        # log Λ_0(t_k) = log sum_{e <= k} exp(-offset_e + log d_e - rel_e)
+        neg, cum_rel = _prefix_scan(-offset, log_d - rel)
+        cum_off = -neg[1:]
+        ref_x, ref_at = _offset_subjects(X, eta, offset, ctx)
+        parts = (cum_off, cum_rel[1:], ref_x, ref_at)
+    return ctx.event_times.copy(), dL, np.logaddexp.accumulate(log_dL), parts
+
+
+def _undefined_baseline(ctx: RiskSetContext):
+    """:func:`_baseline_subdist_hazard`'s output for a fit with no estimate: the
+    event times, with the hazard NaN from the first target event on."""
+    nan = np.full(ctx.event_times.shape, np.nan)
+    return ctx.event_times.copy(), nan, nan.copy(), None
+
+
+def _offset_subjects(X: np.ndarray, eta: np.ndarray, offset: np.ndarray, ctx: RiskSetContext):
+    """The covariates of the subjects whose linear predictors are the offsets
+    of the cumulative baseline.
+
+    ``offset[e]`` is the linear predictor that risk set ``e`` is taken
+    relative to (:meth:`~comprisk._risk_sets._PLAlong.log_s0_parts`):
+    its own largest, or one largest over the subjects that enter a risk set.
+    The cumulative baseline at event ``k`` is relative to the smallest of
+    ``offset[:k + 1]``. A prediction for a new row ``x`` needs ``x' beta``
+    minus it; formed as ``(x - x_ref)' beta`` from the covariates it keeps
+    the difference however large both linear predictors are (``x = 2**50 + 1``
+    against ``x_ref = 2**50``). The subject is looked up among those in the
+    risk set (then among those entering any risk set): a subject outside it
+    with the same rounded linear predictor and other covariates would make
+    the prediction depend on the row order. Returns ``(ref_x, ref_at)``: the
+    distinct subjects' rows and, per event time, its row in ``ref_x``.
+    """
+    n_e = offset.shape[0]
+    # e*(k): the first event up to k whose offset is the smallest so far
+    best = np.empty(n_e, dtype=np.int64)
+    cur = 0
+    for k in range(n_e):
+        if offset[k] < offset[cur]:
+            cur = k
+        best[k] = cur
+    members = ctx.members
+    competing = _is_competing(ctx.event, ctx.cause)
+    subj_of = {}
+    for e in np.unique(best):
+        cand = np.flatnonzero(eta == offset[e])
+        if cand.size:
+            t_e = ctx.event_times[e]
+            in_set = members[cand] & (
+                (ctx.time[cand] >= t_e)
+                | (
+                    competing[cand]
+                    & (ctx.time[cand] < t_e)
+                    & (ctx.g_e[e, ctx.cg_index[cand]] > 0.0)
+                )
+            )
+            pool = cand[in_set] if in_set.any() else cand[members[cand]]
+            if pool.size == 0:
+                pool = cand
+        else:  # not expected: the offsets are linear predictors of subjects
+            pool = np.array([int(np.argmin(np.abs(eta - offset[e])))])
+        # Several with other covariates: the linear predictors cannot tell
+        # them apart (the fit warns), and the smallest row in lexicographic
+        # order keeps the choice independent of the row order.
+        subj_of[int(e)] = (
+            int(pool[np.lexsort(X[pool].T[::-1])[0]]) if pool.size > 1 else int(pool[0])
+        )
+    subj = np.array([subj_of[int(e)] for e in best], dtype=np.int64)
+    rows, ref_at = np.unique(subj, return_inverse=True)
+    return X[rows].copy(), ref_at.astype(np.int64)
+
+
+def _q_cumsum(u, comp_time, comp_ipcw, comp_x, event_times, suffix_gw, suffix_gwx):
+    """``q_k(u)`` of :func:`_censoring_weight_term` from one-offset cumulative sums.
+
+    ``comp_*`` describe stratum ``k``'s competing-event subjects (``comp_ipcw``
+    is ``r_j / G_k(T_j-)``), and ``suffix_gw[e]``, ``suffix_gwx[e]`` are
+    ``sum_{e' >= e} (d / S0) G_k(t-)`` and the same times ``xbar``.
+    """
+    p = comp_x.shape[1]
+    # B(u), C(u): competing subjects of the stratum with T_j < u.
+    oc = np.argsort(comp_time, kind="stable")
+    cum_b = np.concatenate([[0.0], np.cumsum(comp_ipcw[oc])])
+    cum_c = np.concatenate([np.zeros((1, p)), np.cumsum(comp_ipcw[oc, None] * comp_x[oc], axis=0)])
+    n_before = np.searchsorted(comp_time[oc], u, side="left")
+    b_u, c_u = cum_b[n_before], cum_c[n_before]
+    # A(u), Ax(u): cause-of-interest event times t_e >= u.
+    fe = np.searchsorted(event_times, u, side="left")
+    return c_u * suffix_gw[fe, None] - b_u[:, None] * suffix_gwx[fe]
+
+
+def _censoring_weight_term(
+    time: np.ndarray, event: np.ndarray, in_stratum: np.ndarray, p: int, q_fn
+) -> np.ndarray:
+    """Per-subject ``psi_i``: the censoring-weight part of the score residual.
+
+    The weights ``G_k(t-) / G_k(T_j-)`` of the competing-event subjects use the
+    Kaplan-Meier estimate ``G_k`` of censoring stratum ``k``. Fine & Gray
+    (1999) add the effect of estimating it to each subject's score
+    residual, as ``psi_i = int q_k(u) / R_k(u) dM^c_i(u)`` over the censoring
+    martingale of subject ``i`` in stratum ``k``, with ``R_k(u)`` the number at
+    risk in the stratum and
+
+        q_k(u) = sum_{e : t_e >= u} (d_e / S0_e) G_k(t_e-)
+                     * sum_{j in k competing, T_j < u} r_j / G_k(T_j-) (x_j - xbar_e).
+
+    So ``psi_i = 1{i censored} q_k(T_i) / R_k(T_i)
+    - sum_{censoring times u <= T_i} q_k(u) dN^c_k(u) / R_k(u)^2``, as in
+    ``cmprsk::crr``, including its convention at a censoring time tied with
+    event times (competing events before ``u``, cause events at or after it).
+    It is a first-order (influence) approximation of how subject ``i``
+    changes the score through the estimate ``G_k``, which enters the
+    weights of stratum ``k``'s subjects in the risk set of every
+    cause-of-interest event. It is zero without censoring. The sum over
+    events therefore runs over every cause-of-interest event; crr's Fortran
+    sums only those in stratum ``k``, which drops the cross-stratum part and
+    matters only with several censoring strata.
+
+    ``q_fn(u)`` returns ``q_k(u)`` at the stratum's censoring times ``u``:
+    :func:`_q_cumsum` from one-offset sums, or the log-scale version of
+    :func:`_stable_score_residuals`. The stratum has competing-event
+    subjects. Returns an ``(n, p)`` array, zero outside the stratum.
+    """
+    out = np.zeros((time.shape[0], p))
+    cens_mask = in_stratum & (event == 0)
+    if not np.any(cens_mask):
+        return out
+    u, d_c = np.unique(time[cens_mask], return_counts=True)
+    q_u = q_fn(u)
+    # R(u): subjects of the stratum still at risk at u.
+    t_k = np.sort(time[in_stratum])
+    r_u = (t_k.shape[0] - np.searchsorted(t_k, u, side="left")).astype(np.float64)
+    q_u = np.where(np.isfinite(q_u), q_u, 0.0)  # a weight past G_k = 0 is never used
+    drift = np.cumsum(q_u * (d_c / (r_u * r_u))[:, None], axis=0)
+    idx = np.flatnonzero(in_stratum)
+    last_u = np.searchsorted(u, time[idx], side="right") - 1
+    has = last_u >= 0
+    out[idx[has]] -= drift[last_u[has]]
+    ci = np.flatnonzero(cens_mask)
+    at = np.searchsorted(u, time[ci])
+    out[ci] += q_u[at] / r_u[at, None]
+    return out
+
+
+def _score_residuals(beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext) -> np.ndarray | None:
+    """Per-subject score residuals ``eta_i + psi_i`` of Fine & Gray (1999), shape ``(n, p)``.
+
+    ``eta_i`` is subject ``i``'s contribution to the weighted score with the
+    censoring weights held fixed (the score residual of the weighted Cox
+    model, as ``coxph`` uses on ``survival::finegray`` data). ``psi_i`` is
+    the part from estimating those weights (:func:`_censoring_weight_term`).
+    ``None`` if a weighted risk set is empty.
+    """
+    time, event, cg_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
+    event_times, G_at_event_times, G_at_subject_times = ctx.event_times, ctx.g_e, ctx.g_s
+    n, p = X.shape
+    eta = X @ beta
+    members = ctx.members
+    r, _ = _relative_risk(eta, members)
+    # Every term is x_i minus a risk-set mean, so a column shift does not
+    # change the residuals. Far from zero relative to its spread, a column
+    # cancels in x_i * sum(d/S0) - sum(d xbar/S0): it is centred first, at
+    # the median of the subjects in some risk set (_running_moments does the
+    # same for the information); the others do not enter the residuals' sums.
+    ref = ctx.reference(X)
+    if _imprecise(ref * ref, X[members].var(axis=0)):
+        X = X - ref
+
+    # Recompute S0, S1 at each event time (S2 not needed here).
     n_e = event_times.shape[0]
     ncg = G_at_event_times.shape[1]
     order_asc = np.argsort(time, kind="stable")
     t_asc = time[order_asc]
     r_asc = r[order_asc]
+    Xr_asc = X[order_asc] * r_asc[:, None]
     r_rev = np.cumsum(r_asc[::-1])[::-1]
+    Xr_rev = np.cumsum(Xr_asc[::-1], axis=0)[::-1]
     pad_zeros_r = np.zeros(1, dtype=r_rev.dtype)
+    pad_zeros_X = np.zeros((1, p), dtype=Xr_rev.dtype)
     r_rev_p = np.concatenate([r_rev, pad_zeros_r])
-    idx_e_in_asc = np.searchsorted(t_asc, event_times, side="left")
-    S0 = r_rev_p[idx_e_in_asc].astype(np.float64)
-    is_competing = (event != cause) & (event != 0)
+    Xr_rev_p = np.concatenate([Xr_rev, pad_zeros_X], axis=0)
+    idx_e_asc = np.searchsorted(t_asc, event_times, side="left")
+    S0 = r_rev_p[idx_e_asc].astype(np.float64)
+    S1 = Xr_rev_p[idx_e_asc].astype(np.float64)
+    is_competing = _is_competing(event, cause)
     for k in range(ncg):
-        mask = is_competing & (cengroup_index == k)
+        mask = is_competing & (cg_index == k)
         if not np.any(mask):
             continue
         t_j = time[mask]
         r_j = r[mask]
+        X_j = X[mask]
         G_at_t_j = G_at_subject_times[mask]
         G_safe = np.where(G_at_t_j > 0, G_at_t_j, np.nan)
+        c_scalar = r_j / G_safe
+        c_vec = X_j * c_scalar[:, None]
         order_j = np.argsort(t_j, kind="stable")
-        cs_scalar = np.cumsum((r_j / G_safe)[order_j])
-        idx_e_in_j = np.searchsorted(t_j[order_j], event_times, side="left") - 1
-        valid = idx_e_in_j >= 0
+        cs_scalar = np.cumsum(c_scalar[order_j])
+        cs_vec = np.cumsum(c_vec[order_j], axis=0)
+        tj_sorted = t_j[order_j]
+        idx_e_j = np.searchsorted(tj_sorted, event_times, side="left") - 1
+        valid = idx_e_j >= 0
+        Ge = G_at_event_times[:, k]
         if np.any(valid):
-            S0[valid] += G_at_event_times[valid, k] * cs_scalar[idx_e_in_j[valid]]
+            S0[valid] += Ge[valid] * cs_scalar[idx_e_j[valid]]
+            S1[valid] += Ge[valid, None] * cs_vec[idx_e_j[valid]]
+    if not _safe_sums(S0):
+        return _stable_score_residuals(eta, X, ctx)
+    s1_over_s0 = S1 / S0[:, None]
+
+    # dN_i (cause events) per subject.
     is_cause = event == cause
-    eidx = np.searchsorted(event_times, time[is_cause])
-    d_e = np.bincount(eidx, minlength=n_e).astype(np.float64)
-    # Multiply through eta_max correction since r had it factored out:
-    # true r_i = exp(η_i) = exp(η_max) * r_i_scaled, so true S0 = exp(η_max)*S0.
-    # dLambda0(t_e) = d_e / S0_true = d_e / (exp(η_max) * S0_scaled).
-    dL = d_e / (S0 * np.exp(eta_max))
-    return event_times.copy(), dL
+    eidx_for_event = np.searchsorted(event_times, time[is_cause])
+
+    # Score residual per subject:
+    #   U_i = Σ_e {δ_i I[event=cause, t_i==t_e] (x_i - S1/S0)
+    #            - w_i(t_e) r_i [(x_i - S1/S0) (d_e/S0) ]}
+    # computed exactly as per-subject contributions to the score:
+    # for cause-events at t_e: + (x_i - bar_x_e) per event
+    # for risk-set members: - r_i_w_at_e (x_i - bar_x_e) (d_e / S0_e)
+    d_e = np.bincount(eidx_for_event, minlength=n_e).astype(np.float64)
+    bar_x = s1_over_s0
+    weight_per_e = d_e / S0
+    # cum_w[k]   = Σ_{e < k} weight_per_e[e]
+    # cum_w_bar[k] = Σ_{e < k} weight_per_e[e] * bar_x[e]
+    cum_w = np.concatenate([[0.0], np.cumsum(weight_per_e)])
+    cum_w_bar = np.concatenate(
+        [np.zeros((1, p)), np.cumsum(weight_per_e[:, None] * bar_x, axis=0)],
+        axis=0,
+    )
+
+    U = np.zeros((n, p), dtype=np.float64)
+    # Cause-event contributions: dN_i adds (X_i - bar_x_e) at the event.
+    cause_subjects = np.flatnonzero(is_cause)
+    U[cause_subjects] += X[cause_subjects] - bar_x[eidx_for_event]
+
+    # Stream 1 risk-set drag: every subject i is at risk for events
+    # 0..idx_t_in_e[i]-1, drag is r_i * (X_i * cum_w - cum_w_bar) at upto.
+    idx_t_in_e = np.searchsorted(event_times, time, side="right")
+    U -= r[:, None] * (X * cum_w[idx_t_in_e, None] - cum_w_bar[idx_t_in_e])
+
+    # Stream 2: competing-event subjects at t_j contribute at events e
+    # with t_e > t_j weighted by G_k(t_e-)/G_k(t_j-). Vectorise via
+    # per-cengroup suffix-cumsum: for j with first_e = first event index
+    # strictly greater than t_j,
+    #   Σ_{e ≥ first_e} G_k(t_e-) * weight_per_e[e] * (X_j - bar_x[e])
+    #     = X_j * suffix_Gw[first_e] - suffix_Gw_bar[first_e]
+    # times the per-subject IPCW factor r_j / G_k(t_j-).
+    first_e_all = np.searchsorted(event_times, time, side="right")
+    for k in range(ncg):
+        mask = is_competing & (cg_index == k)
+        if not np.any(mask):
+            continue
+        Ge = G_at_event_times[:, k]  # (n_e,)
+        Gw = Ge * weight_per_e  # (n_e,)
+        Gwx = Gw[:, None] * bar_x  # (n_e, p)
+        # suffix sums: suffix_Gw[i] = Σ_{e ≥ i} Gw[e].
+        suffix_Gw = np.concatenate(
+            [np.cumsum(Gw[::-1])[::-1], [0.0]]
+        )  # length n_e+1; suffix_Gw[n_e] = 0
+        suffix_Gwx = np.concatenate(
+            [np.cumsum(Gwx[::-1], axis=0)[::-1], np.zeros((1, p))],
+            axis=0,
+        )
+        G_at_t_j = G_at_subject_times[mask]
+        G_safe = np.where(G_at_t_j > 0, G_at_t_j, np.nan)
+        ipcw = r[mask] / G_safe  # (n_k,)
+        fe = first_e_all[mask]  # (n_k,)
+        U[mask] -= ipcw[:, None] * (X[mask] * suffix_Gw[fe, None] - suffix_Gwx[fe])
+
+        # Stream 3: estimating G_k moves every weight above; psi_i for the
+        # subjects of stratum k (zero without censoring).
+        def q_fn(u, mask=mask, ipcw=ipcw, suffix_Gw=suffix_Gw, suffix_Gwx=suffix_Gwx):
+            return _q_cumsum(u, time[mask], ipcw, X[mask], event_times, suffix_Gw, suffix_Gwx)
+
+        U += _censoring_weight_term(time, event, cg_index == k, p, q_fn)
+
+    return U
+
+
+# _stable_score_residuals computes a subject's row in a frame (a shift of
+# the linear predictor) at most _FRAME_SPAN from its own.
+_FRAME_SPAN = 64.0
+
+
+def _stable_score_residuals(eta, X, ctx: RiskSetContext):
+    """:func:`_score_residuals` with every risk-set quantity on the log scale
+    (:func:`_stable_risk_sets`), for linear predictors too far apart for one
+    offset.
+
+    On the log scale a subject's terms are ``exp(eta_i + c)`` with ``c`` of
+    the size of the linear predictors, so they keep a relative precision of
+    about ``eps * |eta_i|``: at ``|eta_i| = 1e9`` that is 1e-7, and a
+    residual formed as the difference of two such terms of size ``x_i``
+    can be wrong by ``1e-7 * x_i``. The residuals do not depend on a shift of
+    ``eta``, so each subject's row is taken from a shift that puts its own
+    linear predictor within ``_FRAME_SPAN`` of zero: the unshifted frame for
+    the subjects already there, and for the rest the fewest frames that
+    cover them, one pass of the risk sets each. Nor do they depend on a shift
+    of ``X`` (each term is a covariate minus a risk-set mean), so a frame
+    also subtracts the covariates of its first subject: a subject far from
+    the rest that holds all the weight of its risk sets then has a residual
+    of exactly zero rather than a difference of two terms of the size of its
+    covariates.
+    """
+    U = _stable_residuals_in_frame(eta, X, ctx)
+    if U is None:
+        return None
+    todo = np.abs(eta) > _FRAME_SPAN
+    while todo.any():
+        first = np.flatnonzero(todo)[np.argmin(eta[todo])]
+        c = float(eta[first]) + _FRAME_SPAN
+        rows = todo & (eta <= c + _FRAME_SPAN)
+        Uc = _stable_residuals_in_frame(eta - c, X - X[first], ctx)
+        U[rows] = Uc[rows]
+        todo &= ~rows
+    return U
+
+
+def _stable_residuals_in_frame(eta, X, ctx: RiskSetContext):
+    """:func:`_stable_score_residuals` at one shift of ``eta``."""
+    time, event, cg_index, cause, event_times = (
+        ctx.time, ctx.event, ctx.cg_index, ctx.cause, ctx.event_times,
+    )  # fmt: skip
+    st = _stable_risk_sets(eta, X, ctx)
+    if st.empty:
+        return None
+    is_cause = event == cause
+    U = st.drag_x - st.drag[:, None] * X
+    U[is_cause] += _event_residuals(X, time, is_cause, event_times, st)
+    xbp, xbn = _log_parts(st.xbar)
+    p = X.shape[1]
+    for k, idx, big, small, log_ge in st.comp:
+        # log of G_k(t_e-) d_e / S0_e is -s0_ref + c1; subject j's log weight
+        # eta_j - log G_k(T_j-) is big + small (see _StableSums)
+        c1 = st.log_d + log_ge - st.s0_rel
+        lxp, lxn = _log_parts(X[idx])
+        sm = small[:, None]
+        pj = _prefix_scan(big, np.column_stack([small, sm + lxp, sm + lxn]))
+        pe = _suffix_scan(-st.s0_ref, np.column_stack([c1, c1[:, None] + xbp, c1[:, None] + xbn]))
+
+        def q_fn(u, idx=idx, pj=pj, pe=pe):
+            # q_k(u) = sum_{j: T_j < u} sum_{e: t_e >= u} e^{a_j + c1_e} (x_j - xbar_e),
+            # each product formed from the difference of the two scans'
+            # linear predictors (eta_j - s0_ref_e, see _prefix_scan)
+            nb = np.searchsorted(time[idx], u, side="left")
+            fe = np.searchsorted(event_times, u, side="left")
+            sj, se = pj[1][nb], pe[1][fe]
+            lin = (pj[0][nb] + pe[0][fe])[:, None]
+            first = np.exp(lin + sj[:, 1 : 1 + p] + se[:, :1]) - np.exp(
+                lin + sj[:, 1 + p :] + se[:, :1]
+            )
+            second = np.exp(lin + sj[:, :1] + se[:, 1 : 1 + p]) - np.exp(
+                lin + sj[:, :1] + se[:, 1 + p :]
+            )
+            return first - second
+
+        U += _censoring_weight_term(time, event, cg_index == k, X.shape[1], q_fn)
+    return U
+
+
+# _predict_cif multiplies the cumulative hazard by exp(eta) directly while
+# both stay in a safe range, and works on the log scale otherwise.
+_CIF_MIN_HAZARD = 1e-150
+_CIF_MAX_ETA = 345.0
+# ... and while their product Λ_0 exp(eta) stays below exp(700).
+_CIF_MAX_LOG_PRODUCT = 700.0
+
+
+def _cumsum_ignoring_overflow(increments: np.ndarray) -> np.ndarray:
+    """Cumulative sum where an overflow to ``inf`` is expected, not an error:
+    predictions then use the log cumulative hazard."""
+    with np.errstate(over="ignore"):
+        return np.cumsum(increments)
+
+
+def _baseline_at(times, baseline_times, values, before):
+    """Step function of ``values`` over ``baseline_times`` at ``times`` (``before``
+    ahead of the first time); the values themselves if ``times`` is None."""
+    if times is None:
+        return values
+    idx = np.searchsorted(baseline_times, np.asarray(times, dtype=np.float64), side="right") - 1
+    return np.where(idx >= 0, values[np.clip(idx, 0, None)], before)
+
+
+def _predict_cif_v0_11_0(eta, times, baseline_times, cum_haz):
+    """``1 - exp(-Λ_0(t) exp(eta))`` exactly as comprisk 0.11.0 computed it, for
+    models fitted or saved by 0.11.0 (they have no log cumulative hazard).
+    ``eta`` must be 0.11.0's own ``X @ coef``, not the exact linear predictor."""
+    lam = _baseline_at(times, baseline_times, cum_haz, 0.0)
+    return 1.0 - np.exp(-lam[None, :] * np.exp(eta)[:, None])
+
+
+#: Largest rounding error accepted in a prediction's linear predictor before it
+#: is recomputed exactly. ``exp(eta)`` carries the same relative error, so this
+#: bounds the relative error the arithmetic adds to the hazard.
+_ETA_ROUNDING_TOL = 1e-9
+
+
+def _exact_linear(x_row, subtract_rows, coef) -> float:
+    """``sum_j (x_j - s1_j - ...) * coef_j`` in exact rational arithmetic,
+    rounded once to float64 (``+-inf`` past its range)."""
+    total = Fraction(0)
+    for j, b in enumerate(coef):
+        if b == 0.0:
+            continue
+        d = Fraction(float(x_row[j]))
+        for s in subtract_rows:
+            d -= Fraction(float(s[j]))
+        total += d * Fraction(float(b))
+    try:
+        return float(total)
+    except OverflowError:
+        return math.inf if total > 0 else -math.inf
+
+
+def _relative_linear(X: np.ndarray, subtract: list, coef: np.ndarray) -> np.ndarray:
+    """Per row, ``sum_j (X_j - s1_j - s2_j ...) * coef_j`` for the vectors in
+    ``subtract`` (the training centre, an offset subject's row).
+
+    Rows take the ordinary ``(X - s1 - ...) @ coef`` when its rounding error
+    is at most ``_ETA_ROUNDING_TOL``. The bound used is
+    ``(p + k + 1) * 2**-52 * sum_j |coef_j| * a_j``, where ``a_j`` sums the sizes of
+    column ``j``'s intermediate differences (each subtraction's rounding is at
+    most half an ulp of its result, so a step that rounds away information a
+    later step would have exposed still counts). A row with finite inputs
+    whose bound is larger (large terms that cancel) or not finite (a
+    difference or term past float64's range) is recomputed exactly from the
+    stored operands and rounded once: the correctly rounded linear predictor
+    at the stored coefficients, centre and reference rows. If ``eta`` is in
+    error by ``delta``, the cumulative incidence ``1 - exp(-H0 exp(eta))`` is
+    in error by at most ``|delta| / e``. How a row is computed depends only on
+    that row.
+    """
+    X = np.asarray(X, dtype=float)
+    coef = np.asarray(coef, dtype=float)
+    if _no_estimate(coef):  # also models saved without the NaN baseline of such a fit
+        return np.full(X.shape[0], np.nan)
+    subtract = [np.asarray(s, dtype=float) for s in subtract]
+    d = X
+    with np.errstate(over="ignore", invalid="ignore"):
+        size = np.zeros_like(X)
+        for s in subtract:
+            d = d - s
+            size = size + np.abs(d)
+        out = d @ coef
+        if not subtract:
+            size = np.abs(d)
+        bound = (size * np.abs(coef)).sum(axis=1)
+    k = len(subtract)
+    bound = bound * ((X.shape[1] + k + 1) * np.finfo(float).eps)
+    finite_in = np.isfinite(X).all(axis=1)
+    for s in subtract:
+        finite_in &= bool(np.isfinite(s).all())
+    redo = finite_in & ~(bound <= _ETA_ROUNDING_TOL)
+    rows = np.flatnonzero(redo)
+    for i in rows:
+        out[i] = _exact_linear(X[i], subtract, coef)
+    return out
+
+
+def _predict_cif(
+    eta, times, baseline_times, cum_haz, log_cum_haz, parts=None, x=None, coef=None, centre=None
+):
+    """``F(t | x) = 1 - exp(-H)`` with ``H = Λ_0(t) exp(eta)``, at ``times`` (the grid if None).
+
+    ``F`` is ``-expm1(-H)``, which keeps its precision for small ``H`` (where
+    ``1 - exp(-H)`` rounds to 0). ``H`` is the direct product unless that
+    loses range for the entry, judged entry by entry so a row's prediction
+    does not depend on the other rows: a cumulative hazard below
+    ``_CIF_MIN_HAZARD`` (or not finite), a linear predictor beyond
+    ``_CIF_MAX_ETA`` in size, or ``log Λ_0 + eta`` above
+    ``_CIF_MAX_LOG_PRODUCT`` (each factor finite, the product not). There
+    ``H = exp(log Λ_0 + eta)`` from the log cumulative hazard, so a tiny
+    ``Λ_0`` times a huge ``exp(eta)`` is not ``0 * inf``. With ``parts``
+    (``(offset, rel)`` of :func:`_baseline_subdist_hazard`, kept where the
+    linear predictors that dominate the risk sets are too large for
+    ``log Λ_0`` to hold its O(1) part) that is ``(eta - offset) + rel``, and
+    with the offset subjects' covariates (``parts[2:]``) and ``x`` and
+    ``coef`` given, ``eta - offset`` is ``(x - x_ref) @ coef``, which keeps
+    the difference of two linear predictors that ``x @ coef`` would round.
+    ``x`` is the new rows as given and ``centre`` the training centre
+    (None: none); every difference is formed by :func:`_relative_linear`.
+    """
+    lam = _baseline_at(times, baseline_times, cum_haz, 0.0)
+    log_lam = _baseline_at(times, baseline_times, log_cum_haz, -np.inf)
+    rel_eta = None
+    if parts is not None:
+        offset = _baseline_at(times, baseline_times, parts[0], 0.0)[None, :]
+        rel = _baseline_at(times, baseline_times, parts[1], -np.inf)[None, :]
+        ref_x, ref_at = parts[2], parts[3]
+        if ref_x is not None and len(ref_x):  # None in models saved without them
+            shift = [] if centre is None else [centre]
+            at = _baseline_at(times, baseline_times, ref_at, 0)
+            diffs = [_relative_linear(x, [*shift, r], coef) for r in ref_x]
+            rel_eta = np.column_stack(diffs)[:, at]
+    col_ok = (lam >= _CIF_MIN_HAZARD) & np.isfinite(lam)
+    row_ok = np.abs(eta) <= _CIF_MAX_ETA
+    lam2, e2, log2 = lam[None, :], eta[:, None], log_lam[None, :]
+    with np.errstate(invalid="ignore"):  # inf + -inf (NaN) takes the entrywise path
+        largest = np.max(eta, initial=-np.inf) + np.max(log_lam, initial=-np.inf)
+    if col_ok.all() and row_ok.all() and largest <= _CIF_MAX_LOG_PRODUCT:
+        return -np.expm1(-(lam2 * np.exp(e2)))  # the whole grid in range: the fast case
+    with np.errstate(over="ignore", invalid="ignore"):  # the log path covers those entries
+        direct = col_ok[None, :] & row_ok[:, None] & (log2 + e2 <= _CIF_MAX_LOG_PRODUCT)
+        H = lam2 * np.exp(e2)
+        if parts is None:
+            log_h = log2 + e2
+        elif rel_eta is None:
+            log_h = (e2 - offset) + rel
+        else:
+            log_h = rel_eta + rel
+        np.exp(log_h, out=H, where=~direct)
+        # Before the first target event the baseline is exactly 0, so is F,
+        # even where the row's linear predictor overflowed to inf.
+        H[np.broadcast_to(np.isneginf(log2), H.shape)] = 0.0
+    return -np.expm1(-H)  # exp -> inf above gives F = 1
+
+
+def _warn_if_separated(estimator, X: np.ndarray, beta: np.ndarray, index: _PLAlong) -> None:
+    """Warn when the partial likelihood keeps increasing along one column or the
+    fitted linear predictor (infinite coefficients). With the estimator's
+    ``separation_check="thorough"``, also along a combination of the columns, by
+    :func:`~comprisk._separation.jointly_separated`, or when that check did not finish."""
+    alone = [j for j in np.flatnonzero(beta) if index.separated(X[:, j], np.sign(beta[j]))]
+    if alone:
+        where = f"coefficient {', '.join(map(str, alone))} (each on its own)"
+    elif index.separated(X @ beta, 1.0):
+        where = "the fitted linear predictor"
+    elif _separation_check(estimator) != "thorough":
+        return
+    else:
+        joint = jointly_separated(X, index)
+        if joint is None:
+            warnings.warn(
+                f"{type(estimator).__name__}: the check for separation along a "
+                "combination of the columns did not finish (its linear program "
+                "reached the check's time or iteration limit, or the solver failed), "
+                "so separation along a combination of the columns was not checked. "
+                "The estimates and standard errors do not depend on this check.",
+                ConvergenceWarning,
+                stacklevel=4,
+            )
+        if not joint:
+            return
+        where = "a combination of the columns"
+    warnings.warn(
+        f"{type(estimator).__name__}: the partial likelihood keeps increasing along "
+        f"{where}, as under separation, so some coefficients may be "
+        "infinite. Their estimates and standard errors are where the iterations stopped.",
+        ConvergenceWarning,
+        stacklevel=4,
+    )
+
+
+def _log_cum_parts_fields(parts) -> dict:
+    """The state fields of :func:`_baseline_subdist_hazard`'s ``parts``."""
+    if parts is None:
+        return {}
+    return {
+        "baseline_log_cum_hazard_offset": parts[0],
+        "baseline_log_cum_hazard_rel": parts[1],
+        "baseline_offset_x": parts[2],
+        "baseline_offset_at": parts[3],
+    }
+
+
+def _log_cum_parts(state):
+    """``(offset, rel)`` of a fitted state for :func:`_predict_cif` (None if not kept)."""
+    offset = getattr(state, "baseline_log_cum_hazard_offset", None)
+    if offset is None:
+        return None
+    return (
+        offset,
+        state.baseline_log_cum_hazard_rel,
+        getattr(state, "baseline_offset_x", None),
+        getattr(state, "baseline_offset_at", None),
+    )
+
+
+# The design is rank-deficient when, with each column centred and scaled to
+# unit length among the subjects in the risk sets, its smallest singular
+# value is at most this (a unit combination of the columns moves no subject's
+# value by more than about that). The cutoff is fixed, but the smallest
+# singular value depends on the whole design: adding a column, even one
+# almost uncorrelated with the rest, can move a borderline design across it.
+# eps**0.375 = 1.3e-6: its square, the scale
+# of the information along that direction, is survival::coxph's toler.chol
+# (eps**0.75), below which coxph takes an information matrix as singular.
+# Closer to dependence the Newton solve and the standard errors lose most of
+# their digits. This is a numerical policy on the design, not coxph's rule
+# (coxph applies toler.chol to the Cholesky pivots of the information and
+# drops the column): some identified but nearly dependent designs that coxph
+# fits raise here (uncentred calendar-year cubics, which crr also refuses;
+# two near-identical measurements, which crr fits too); centring a variable
+# before taking its powers, or dropping one of the near-identical columns,
+# avoids it.
+_RANK_TOL = float(np.finfo(np.float64).eps) ** 0.375
+
+
+def _dependent_columns(X: np.ndarray, members: np.ndarray) -> list[int]:
+    """Columns taking part in a linear dependence of the design, exact or
+    within ``_RANK_TOL``, among the subjects in the risk sets (the partial
+    likelihood depends on a column only through its differences within risk
+    sets): a constant column, or the columns with a share in a right singular
+    vector whose singular value is at most ``_RANK_TOL``. The decision does
+    not depend on the order of the columns. Each column is first scaled by a
+    power of two (exact) so that centring cannot overflow."""
+    Z = X[members]
+    n, p = Z.shape
+    if n == 0 or p == 0:
+        return []
+    with np.errstate(invalid="ignore"):
+        _, e = np.frexp(np.max(np.abs(Z), axis=0))
+    Z = np.ldexp(Z, -e)
+    Z = Z - Z.mean(axis=0)
+    size = np.linalg.norm(Z, axis=0)
+    if not np.all(np.isfinite(size)):
+        return []  # left to the fit, as before
+    constant = size == 0.0
+    live = np.flatnonzero(~constant)
+    out = set(np.flatnonzero(constant).tolist())
+    if live.size >= n:  # centred, n rows have rank at most n - 1 < live.size
+        out.update(live.tolist())
+    elif live.size:
+        _, sv, vt = np.linalg.svd(Z[:, live] / size[live], full_matrices=False)
+        null = sv <= _RANK_TOL
+        if np.any(null):
+            share = np.sqrt(np.sum(vt[null] ** 2, axis=0))
+            # columns with a real part in the (near-)dependence: an unrelated
+            # column's share is of the order of the singular value, so the cut
+            # sits well above that (exact dependences keep small loadings) and
+            # at most 1e-3 of the largest share
+            floor = 1e4 * max(float(sv[null].max()), float(np.finfo(np.float64).eps))
+            out.update(live[share > min(1e-3 * share.max(), floor)].tolist())
+    return sorted(out)
+
+
+def _check_rank(estimator, X: np.ndarray, members: np.ndarray) -> None:
+    """Raise before the fit when the design is rank-deficient among the
+    subjects in the risk sets: the coefficients are not identified, as for
+    ``cmprsk::crr`` ("computationally singular")."""
+    dependent = _dependent_columns(X, members)
+    if dependent:
+        columns = ", ".join(map(str, dependent))
+        n = int(np.count_nonzero(members)) if members.dtype == bool else len(members)
+        wide = f" (it has {X.shape[1]} columns and {n} such subjects)" if X.shape[1] >= n else ""
+        raise ValueError(
+            f"{type(estimator).__name__}: the design is rank-deficient among the "
+            f"subjects in the risk sets{wide}: column(s) {columns} are constant, or linearly "
+            f"dependent to within a relative {_RANK_TOL:.1e} (for example a column of "
+            "ones, a full set of dummy columns, or a column and a multiple of it), so "
+            "their coefficients are not identified, or not to any useful precision. "
+            "Remove a redundant column from each dependence, or combine them; for "
+            "powers of a variable (year, year^2, year^3), centre the variable before "
+            "taking the powers."
+        )
+
+
+def _inverse_information(info: np.ndarray) -> np.ndarray:
+    """The inverse of the observed information, in the solver's working unit;
+    NaN when it is singular. The design is full rank (:func:`_check_rank`),
+    so a singular information at the stopping point means the partial
+    likelihood is flat along some combination of the columns, as under
+    separation; :func:`_diagnose_fit` warns."""
+    try:
+        return np.linalg.inv(info)
+    except np.linalg.LinAlgError:
+        return np.full_like(info, np.nan)
+
+
+def _unresolved_curvature(inv_info: np.ndarray) -> bool:
+    """Whether the inverse information gives no variance for some column:
+    singular (NaN), or a diagonal entry that is not positive, as when the
+    likelihood is flat to float64 along a combination of columns (coefficients
+    drifting towards infinity under separation)."""
+    d = np.diag(inv_info)
+    return bool(np.isnan(inv_info).any() or np.any(d <= 0.0))
+
+
+def _in_unit_of_x(var: np.ndarray, shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``(se, var)`` in the unit of X from a variance in the solver's working
+    unit (columns scaled by ``2**shift``). The standard errors are taken in
+    the working unit: in the unit of X a variance can be beyond float64
+    where its root is not. A negative variance (round-off) gives NaN, not 0."""
+    d = np.diag(var)
+    with np.errstate(invalid="ignore"):
+        se = np.ldexp(np.sqrt(np.where(d >= 0.0, d, np.nan)), shift)
+    with np.errstate(over="ignore", invalid="ignore"):
+        var = np.ldexp(var, shift[:, None] + shift[None, :])
+    return se, var
+
+
+_SEPARATION_CHECKS = ("basic", "thorough")
+
+
+def _separation_check(estimator) -> str:
+    """The estimator's ``separation_check`` ("basic" for models saved before it existed)."""
+    value = getattr(estimator, "separation_check", "basic")
+    if value not in _SEPARATION_CHECKS:
+        raise ValueError(
+            f"{type(estimator).__name__}: separation_check must be 'basic' or 'thorough'; "
+            f"got {value!r}"
+        )
+    return value
+
+
+def _warn_not_converged(estimator) -> None:
+    """The iteration-limit ``ConvergenceWarning``, for the caller of ``fit``.
+    Warned before any fitted attribute is set, so a warning turned into an
+    error leaves an earlier fit as it was."""
+    hint = ""
+    if _separation_check(estimator) == "basic":
+        hint = (
+            " If the coefficients keep growing as max_iter increases, the data may be "
+            "separated along a combination of the columns; separation_check='thorough' "
+            "looks for that."
+        )
+    warnings.warn(
+        f"{type(estimator).__name__} did not converge in {estimator.max_iter} iterations; "
+        f"increase max_iter.{hint} converged_ is False.",
+        ConvergenceWarning,
+        stacklevel=4,
+    )
+
+
+def _no_estimate_text(estimator, rescale: str, nan: str = "se_, var_, predict and score") -> str:
+    """The end of the warning for a coefficient beyond float64's range in the unit of X."""
+    cif = hasattr(estimator, "predict_cumulative_incidence")
+    cif = " The cumulative incidence is NaN from the first target event on." if cif else ""
+    return (
+        f"there is no estimate to report. Rescale {rescale}. coef_ is not finite, and "
+        f"{nan} are NaN.{cif} converged_ is False."
+    )
+
+
+def _diagnose_fit(estimator, X_fit, beta, ctx, nll: float, converged: bool, singular=False) -> bool:
+    """Warn as a Fine-Gray or Cox fit needs (no estimate, separation, unresolved
+    linear predictors, iteration limit) and return its ``converged_``. Warned
+    before any fitted attribute is set."""
+    if _no_estimate(beta):
+        columns = ", ".join(map(str, np.flatnonzero(~np.isfinite(beta))))
+        warnings.warn(
+            f"{type(estimator).__name__}: the coefficient of column {columns} is beyond "
+            f"float64's range in the unit of X, so {_no_estimate_text(estimator, 'that column')}",
+            ConvergenceWarning,
+            stacklevel=3,
+        )
+        return False
+    _warn_if_separated(estimator, X_fit, beta, ctx.along)
+    if singular:
+        warnings.warn(
+            f"{type(estimator).__name__}: the information matrix is singular where the "
+            "iterations stopped: the design is full rank, but the curvature of the "
+            "partial likelihood along some combination of the columns is below what "
+            "float64 resolves there, as when coefficients drift towards infinity under "
+            "separation. The standard errors are NaN. converged_ is False.",
+            ConvergenceWarning,
+            stacklevel=3,
+        )
+        return False
+    if _warn_if_unresolved(estimator, X_fit, beta, ctx, -float(nll)):
+        return False
+    if not converged:
+        _warn_not_converged(estimator)
+    return converged
+
+
+def _warn_if_unresolved(estimator, X: np.ndarray, beta: np.ndarray, ctx, loglik: float) -> bool:
+    """Warn, and return True, when the linear predictors at ``beta`` are too
+    large to resolve the differences that decide the risk sets
+    (:func:`~comprisk._risk_sets._unresolved`); the fit is then not converged."""
+    bound = _unresolved(X, beta, ctx, loglik)
+    if not bound:
+        return False
+    size = float(np.max(np.abs(X @ beta), initial=0.0))
+    warnings.warn(
+        f"{type(estimator).__name__}: the linear predictors (up to {size:.3g}) are too "
+        "large for float64 to resolve the differences between the subjects that "
+        f"dominate some risk sets, so the log likelihood is uncertain by up to {bound:.2g} "
+        "and the estimates may be inaccurate; more iterations will not help. Rescale or "
+        "centre the covariates. converged_ is False.",
+        ConvergenceWarning,
+        stacklevel=4,
+    )
+    return True
+
+
+def _restore_prediction_mode(obj, state: dict) -> None:
+    """Unpickle a model state, inferring ``prediction`` when the state predates
+    it: a state with a log baseline was fitted by this version ("log"), one
+    without by 0.11.0 ("0.11.0")."""
+    state = dict(state)
+    if "prediction" not in state:
+        has_log = state.get("baseline_log_cum_hazard") is not None
+        state["prediction"] = "log" if has_log else "0.11.0"
+    obj.__dict__.update(state)
 
 
 @dataclass
@@ -397,6 +1218,38 @@ class _FGState:
     G_at_event_times: np.ndarray  # (n_e, ncg)
     baseline_times: np.ndarray
     baseline_hazard_increments: np.ndarray  # (n_e,) hazard increments
+    # log cumulative baseline hazard, kept when the increments underflow
+    baseline_log_cum_hazard: np.ndarray | None = None
+    # How predict_cumulative_incidence computes: "log" for models fitted now,
+    # "0.11.0" for models fitted or saved by 0.11.0, which predict exactly as
+    # they did then. Set by the fit and the archive loader; for a pickled state
+    # without it, by __setstate__ from whether a log baseline is present.
+    prediction: str = "log"
+    # The covariate values the baseline is at (None: zero). The fit centres
+    # columns far from zero (_shift_centre) and predictions use X - x_centre,
+    # since moving the baseline to X = 0 would cost the precision of a
+    # linear predictor of the size of x_centre @ coef_.
+    x_centre: np.ndarray | None = None
+    # log Λ_0 = rel - offset, kept (None otherwise) where the linear
+    # predictors that dominate the risk sets are too large for
+    # baseline_log_cum_hazard to hold its O(1) part (_baseline_subdist_hazard).
+    baseline_log_cum_hazard_offset: np.ndarray | None = None
+    baseline_log_cum_hazard_rel: np.ndarray | None = None
+    # The covariates (centred as for prediction) of the training subjects
+    # whose linear predictors are the offsets, and per baseline time the row
+    # of its subject (_offset_subjects); kept with the offset.
+    baseline_offset_x: np.ndarray | None = None
+    baseline_offset_at: np.ndarray | None = None
+    # For contrast_var, in the solver's working unit (columns scaled by
+    # 2**var_shift): the information, and R of a QR of the score residual
+    # matrix U (robust_se only), so the sandwich is inv(I) R'R inv(I). None
+    # for a model fitted or saved by an earlier version, or without a variance.
+    var_information: np.ndarray | None = None
+    var_score_factor: np.ndarray | None = None
+    var_shift: np.ndarray | None = None
+
+    def __setstate__(self, state: dict) -> None:
+        _restore_prediction_mode(self, state)
 
 
 class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
@@ -411,24 +1264,89 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     cause : int, default 1
         Cause-of-interest event code (cmprsk's ``failcode``).
     cencode : int, default 0
-        Censoring event code (cmprsk's ``cencode``).
+        Censoring event code (cmprsk's ``cencode``). Event codes must be
+        non-negative integers, except this one.
     max_iter : int, default 10
         Maximum Newton iterations (cmprsk default).
     gtol : float, default 1e-6
-        Convergence tolerance on ``max(|score| * max(|beta|, 1))``.
+        Convergence tolerance on the Newton step still to take, in standard
+        errors (``sqrt(score' info^-1 score)``); it does not depend on the
+        units of the covariates.
     robust_se : bool, default False
-        If ``True``, compute cluster-robust sandwich SE via per-subject
-        score residuals; agrees with cmprsk's IPCW-corrected sandwich SE
-        to ~1e-3 (Geskus 2011 equivalence). When ``False``, ``se_`` is
-        the naive plug-in ``sqrt(diag(inv(info)))``.
+        If ``True``, ``var_`` and ``se_`` are the robust sandwich variance of
+        Fine & Gray (1999), the variance ``cmprsk::crr`` reports. Each
+        subject's score residual includes a term for estimating the censoring
+        distribution in the weights, so this is not the robust variance of
+        ``coxph`` on ``survival::finegray`` data (Geskus 2011), which treats
+        the weights as known (comprisk 0.11.0 and earlier computed that one).
+        The two agree without censoring and come closer as the sample grows. At
+        the same coefficients it matches ``crr`` to machine precision with one
+        censoring stratum when no observed time is 0 and tied times are exactly
+        equal; with near-ties (times that differ by about 1e-9) our
+        pre-release check found the two differing in the third digit. ``crr`` evaluates its
+        censoring Kaplan-Meier curve at ``ftime * (1 - 100 * eps)``, so at time
+        0 it counts a censoring at 0, and comprisk (the exact left limit) does
+        not; with observed times at 0 the two fits can differ. With several
+        censoring strata (``cengroup``), ``crr`` sums the censoring term over
+        the events of the same stratum only; comprisk sums over all events, a
+        first-order approximation that keeps each stratum's effect on the other
+        strata's risk sets. The standard errors differ from ``crr``'s by under
+        0.1% on the bundled test data; in 6,000 simulated data sets with very
+        different censoring in two strata the median difference was 0.04% to
+        0.22% and the largest 3% (``validation/review340/crr_cengroup_sim``).
+        As in ``crr``, a censoring tied with a
+        target event time enters the censoring term, although the weight at
+        that time (``G`` just before it) does not see it. Moving it to just
+        after that time can still change the size of the Kaplan-Meier step, and
+        so later weights, the coefficients and both standard errors, slightly.
+        This tie convention is ``crr``'s. It is not the exact derivative of the
+        left-limit weights with respect to the subjects (on heavily tied data
+        the two standard errors differ slightly, in the third significant digit
+        in one example), but keeping it gives exact agreement with ``crr`` on
+        tied data. comprisk does not follow ``crr``'s stratum sum, because that
+        leaves out a term the weights depend on. When ``False``, ``se_`` is the
+        model-based ``sqrt(diag(inv(info)))``.
+    separation_check : {"basic", "thorough"}, default "basic"
+        How ``fit`` looks for separation: a combination of covariates along
+        which the partial likelihood keeps increasing, so that some
+        coefficients are infinite. ``"basic"`` checks each covariate and the
+        fitted linear predictor ``X @ coef_``. ``"thorough"`` also searches for a
+        separating combination of the columns, with a linear program over the
+        risk sets. It finds
+        cases ``"basic"`` misses, for example a categorical covariate whose
+        reference level has no target events, but it makes ``fit`` slower
+        (a Fine-Gray fit
+        with 100,000 subjects and 30 columns took 5.3 s against 0.6 s in one
+        simulation) and has a
+        time budget; when the check does not finish, ``fit`` warns so. Use
+        ``"thorough"`` when a coefficient or standard error is very large, when
+        the fit does not converge, or when a categorical covariate has levels
+        with few or no target events.
 
     Attributes
     ----------
     coef_ : ndarray, shape (n_features,)
     se_ : ndarray, shape (n_features,)
     var_ : ndarray, shape (n_features, n_features)
+        The covariance of ``coef_``, stored in float64. With nearly dependent
+        columns (close to the rank check's cutoff), ``c @ var_ @ c`` for a
+        contrast ``c`` along the near-dependence can lose all its digits,
+        even its sign, because the stored matrix rounds that direction away.
+        Use :meth:`contrast_var`, which does not go through the stored matrix.
     n_iter_ : int
     converged_ : bool
+        When the partial likelihood keeps increasing along a single covariate
+        or along the fitted linear predictor ``X @ coef_`` (separation), or,
+        with ``separation_check="thorough"``, along another combination of
+        covariates,
+        ``fit`` warns (``ConvergenceWarning``). The warning can accompany
+        ``converged_`` True, with ``coef_`` and ``se_`` where the iterations
+        stopped. A standard error the information cannot resolve (flat
+        along a combination of covariates) warns, gives NaN and
+        ``converged_`` False.
+        A coefficient beyond float64 in the unit of ``X`` leaves no estimate. ``fit`` warns,
+        ``converged_`` is False, ``se_``, ``var_``, ``predict`` and ``score`` are NaN, and the
+        cumulative incidence is 0 before the first target event and NaN from it on.
     log_likelihood_ : float
         Maximised partial log-likelihood at ``coef_``.
     log_likelihood_null_ : float
@@ -457,12 +1375,19 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         max_iter: int = 10,
         gtol: float = 1e-6,
         robust_se: bool = False,
+        separation_check: Literal["basic", "thorough"] = "basic",
     ) -> None:
         self.cause = cause
         self.cencode = cencode
         self.max_iter = max_iter
         self.gtol = gtol
         self.robust_se = robust_se
+        self.separation_check = separation_check
+
+    def __setstate__(self, state: dict) -> None:
+        """A model pickled before separation_check existed checks as it did then."""
+        state.setdefault("separation_check", "basic")
+        super().__setstate__(state)
 
     def fit(
         self,
@@ -489,17 +1414,21 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         cengroup : array-like of int, shape (n_samples,), optional
             Censoring stratum for each subject (``cmprsk`` ``cengroup``).
             ``None`` (default) places all subjects in a single stratum.
+            As in ``crr``, a stratum's censoring survival is 0 at times
+            strictly later than the stratum's last observed time. Its
+            subjects with a competing event then leave the later risk sets.
 
         Returns
         -------
         self
         """
-        record_feature_names(self, X)
+        _separation_check(self)
+        names_from = X
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
 
-        time_arr, event_arr = resolve_time_event(time, event, y)
+        time_arr, event_arr = resolve_time_event(time, event, y, self.cencode)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
         n = X.shape[0]
@@ -544,79 +1473,71 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             )[:, ki]
             G_at_subject_times[mask] = G_subj_col
 
-        beta, score, info, nll, n_iter, converged = _newton_raphson_fg(
-            X,
-            time_arr,
-            event_internal,
-            cengroup_arr,
-            cause,
-            cg_index,
-            G_at_event_times,
-            G_at_subject_times,
-            event_times,
-            max_iter=self.max_iter,
-            gtol=self.gtol,
+        # The risk sets of the data (membership and centre), computed once.
+        # Fit on columns centred where they are far from zero (ctx.centre);
+        # coefficients, likelihood, score and information do not change. The
+        # baseline stays at X = centre, and predictions use X - centre.
+        ctx = RiskSetContext.build(
+            time_arr, event_internal, cg_index, cause, event_times,
+            G_at_event_times, G_at_subject_times, X=X,
+        )  # fmt: skip
+        centre = ctx.centre
+        X_fit = _fit_design(X, centre, ctx.members)
+        _check_rank(self, X_fit, ctx.members)
+        beta, score, info, nll, n_iter, converged, shift = _newton_raphson_fg(
+            X_fit, ctx, max_iter=self.max_iter, gtol=self.gtol
         )
+        # A coefficient beyond float64 in the unit of X leaves no estimate to
+        # take a variance, baseline or diagnostic at.
+        beyond = _no_estimate(beta)
 
-        # Variance: naive plug-in (default) or cluster-robust sandwich.
-        try:
-            inv_info = np.linalg.inv(info)
-        except np.linalg.LinAlgError as exc:
-            raise RuntimeError(
-                "observed information matrix is singular at the fitted "
-                "coefficients; design may be rank-deficient"
-            ) from exc
+        # Variance: naive plug-in (default) or cluster-robust sandwich, taken
+        # in the solver's working unit and brought back to the unit of X.
+        inv_info = _inverse_information(info)
+        singular = not beyond and _unresolved_curvature(inv_info)
 
-        if self.robust_se:
-            var = self._cluster_robust_sandwich(
-                beta,
-                X,
-                time_arr,
-                event_internal,
-                cg_index,
-                cgs,
-                event_times,
-                G_at_event_times,
-                G_at_subject_times,
-                inv_info,
-                cause,
+        score_factor = None
+        if beyond or singular:
+            # no estimate, or no variance at it: every variance undefined
+            var = np.full_like(inv_info, np.nan)
+        elif self.robust_se:
+            # the solver's working matrix: rows outside every risk set set to
+            # 0 (no subject's score residual depends on them) and scaled
+            X_w = X_fit if np.all(ctx.members) else np.where(ctx.members[:, None], X_fit, 0.0)
+            var, score_factor = self._cluster_robust_sandwich(
+                np.ldexp(beta, -shift), np.ldexp(X_w, shift), ctx, inv_info
             )
         else:
             var = inv_info
+        # what contrast_var needs, in the working unit (None where var_ is NaN)
+        keep = not (beyond or singular)
+        var_parts = dict(
+            var_information=info.copy() if keep else None,
+            var_score_factor=score_factor if keep else None,
+            var_shift=shift.astype(np.int64) if keep else None,
+        )
+        se, var = _in_unit_of_x(var, shift)
+        with np.errstate(over="ignore", invalid="ignore"):
+            score = np.ldexp(score, -shift)
+            info = np.ldexp(info, -(shift[:, None] + shift[None, :]))
 
         # Null log-likelihood at beta = 0 for likelihood-ratio tests.
-        nll0, _, _ = _negative_log_pl(
-            np.zeros_like(beta),
-            X,
-            time_arr,
-            event_internal,
-            cg_index,
-            cause,
-            event_times,
-            G_at_event_times,
-            G_at_subject_times,
-        )
+        # The null likelihood does not depend on X; zeros keep its unused
+        # score and information finite in any unit of X.
+        nll0, _, _ = _negative_log_pl(np.zeros_like(beta), np.zeros_like(X_fit), ctx)
 
         # Breslow-type baseline subdistribution hazard, used by
         # predict_cumulative_incidence below.
-        bt, bdL = _baseline_subdist_hazard(
-            beta,
-            X,
-            time_arr,
-            event_internal,
-            cg_index,
-            cause,
-            event_times,
-            G_at_event_times,
-            G_at_subject_times,
-        )
-
+        if beyond:
+            bt, bdL, log_cum, parts = _undefined_baseline(ctx)
+        else:
+            bt, bdL, log_cum, parts = _baseline_subdist_hazard(beta, X_fit, ctx)
+        converged = _diagnose_fit(self, X_fit, beta, ctx, nll, converged, singular=singular)
         self.coef_ = beta
         self.var_ = var
-        self.se_ = np.sqrt(np.maximum(np.diag(var), 0.0))
+        self.se_ = se
         self.n_iter_ = int(n_iter)
         self.converged_ = bool(converged)
-        warn_if_not_converged(self)
         self.log_likelihood_ = -float(nll)
         self.log_likelihood_null_ = -float(nll0)
         self.score_ = score
@@ -629,138 +1550,80 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             G_at_event_times=G_at_event_times,
             baseline_times=bt,
             baseline_hazard_increments=bdL,
+            baseline_log_cum_hazard=log_cum,
+            prediction="log",
+            x_centre=centre if centre.any() else None,
+            **_log_cum_parts_fields(parts),
+            **var_parts,
         )
+        record_feature_names(self, names_from)
         return self
 
     def _cluster_robust_sandwich(
-        self,
-        beta: np.ndarray,
-        X: np.ndarray,
-        time: np.ndarray,
-        event: np.ndarray,
-        cg_index: np.ndarray,
-        cgs: np.ndarray,
-        event_times: np.ndarray,
-        G_at_event_times: np.ndarray,
-        G_at_subject_times: np.ndarray,
-        inv_info: np.ndarray,
-        cause: int,
+        self, beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext, inv_info: np.ndarray
     ) -> np.ndarray:
-        """Geskus-style per-subject score-residual cluster sandwich.
+        """Fine & Gray (1999) sandwich ``I^-1 (sum_i u_i u_i') I^-1``, as ``cmprsk::crr``.
 
-        Per Therneau (R survival::finegray docs), this matches cmprsk's
-        IPCW-corrected sandwich SE to 3 digits in Geskus 2011 simulations.
+        ``u_i`` are the score residuals of :func:`_score_residuals`, including
+        the term for the estimated censoring weights. Falls back to ``I^-1``
+        if a weighted risk set is empty. Formed as ``B' B`` with
+        ``B = U I^-1``, so it is exactly symmetric. Also returns ``R`` of a QR
+        of ``U`` (``None`` in the fallback), from which :meth:`contrast_var`
+        takes a contrast's variance without the stored matrix.
         """
-        n, p = X.shape
-        eta = X @ beta
-        eta_max = float(np.max(eta)) if n > 0 else 0.0
-        r = np.exp(eta - eta_max)
+        U = _score_residuals(beta, X, ctx)
+        if U is None:
+            return inv_info, None
+        B = U @ inv_info
+        return B.T @ B, np.linalg.qr(U, mode="r")
 
-        # Recompute S0, S1 at each event time (S2 not needed here).
-        n_e = event_times.shape[0]
-        ncg = G_at_event_times.shape[1]
-        order_asc = np.argsort(time, kind="stable")
-        t_asc = time[order_asc]
-        r_asc = r[order_asc]
-        Xr_asc = X[order_asc] * r_asc[:, None]
-        r_rev = np.cumsum(r_asc[::-1])[::-1]
-        Xr_rev = np.cumsum(Xr_asc[::-1], axis=0)[::-1]
-        pad_zeros_r = np.zeros(1, dtype=r_rev.dtype)
-        pad_zeros_X = np.zeros((1, p), dtype=Xr_rev.dtype)
-        r_rev_p = np.concatenate([r_rev, pad_zeros_r])
-        Xr_rev_p = np.concatenate([Xr_rev, pad_zeros_X], axis=0)
-        idx_e_asc = np.searchsorted(t_asc, event_times, side="left")
-        S0 = r_rev_p[idx_e_asc].astype(np.float64)
-        S1 = Xr_rev_p[idx_e_asc].astype(np.float64)
-        is_competing = (event != cause) & (event != 0)
-        for k in range(ncg):
-            mask = is_competing & (cg_index == k)
-            if not np.any(mask):
-                continue
-            t_j = time[mask]
-            r_j = r[mask]
-            X_j = X[mask]
-            G_at_t_j = G_at_subject_times[mask]
-            G_safe = np.where(G_at_t_j > 0, G_at_t_j, np.nan)
-            c_scalar = r_j / G_safe
-            c_vec = X_j * c_scalar[:, None]
-            order_j = np.argsort(t_j, kind="stable")
-            cs_scalar = np.cumsum(c_scalar[order_j])
-            cs_vec = np.cumsum(c_vec[order_j], axis=0)
-            tj_sorted = t_j[order_j]
-            idx_e_j = np.searchsorted(tj_sorted, event_times, side="left") - 1
-            valid = idx_e_j >= 0
-            Ge = G_at_event_times[:, k]
-            if np.any(valid):
-                S0[valid] += Ge[valid] * cs_scalar[idx_e_j[valid]]
-                S1[valid] += Ge[valid, None] * cs_vec[idx_e_j[valid]]
-        if np.any(S0 <= 0):
-            return inv_info  # graceful fallback
-        s1_over_s0 = S1 / S0[:, None]
+    def contrast_var(self, contrast) -> np.ndarray | float:
+        """Variance of linear combinations of ``coef_``: ``C @ var_ @ C.T``.
 
-        # dN_i (cause events) per subject.
-        is_cause = event == cause
-        eidx_for_event = np.searchsorted(event_times, time[is_cause])
+        Computed from the information and the score residuals of the fit,
+        not from the stored ``var_``, so it stays accurate (and
+        non-negative) for a contrast along nearly dependent columns, where
+        ``c @ var_ @ c`` can lose all its digits. With ``robust_se=True`` it is
+        ``|R inv(I) c|^2``, with ``R`` from a QR of the score residual matrix;
+        otherwise ``c' inv(I) c``, both by solving with ``I`` rather than
+        inverting it.
 
-        # Score residual per subject:
-        #   U_i = Σ_e {δ_i I[event=cause, t_i==t_e] (x_i - S1/S0)
-        #            - w_i(t_e) r_i [(x_i - S1/S0) (d_e/S0) ]}
-        # We approximate via per-subject contributions to the score gradient:
-        # for cause-events at t_e: + (x_i - bar_x_e) per event
-        # for risk-set members: - r_i_w_at_e (x_i - bar_x_e) (d_e / S0_e)
-        d_e = np.bincount(eidx_for_event, minlength=n_e).astype(np.float64)
-        bar_x = s1_over_s0
-        weight_per_e = d_e / S0
-        # cum_w[k]   = Σ_{e < k} weight_per_e[e]
-        # cum_w_bar[k] = Σ_{e < k} weight_per_e[e] * bar_x[e]
-        cum_w = np.concatenate([[0.0], np.cumsum(weight_per_e)])
-        cum_w_bar = np.concatenate(
-            [np.zeros((1, p)), np.cumsum(weight_per_e[:, None] * bar_x, axis=0)],
-            axis=0,
-        )
+        Parameters
+        ----------
+        contrast : array-like, shape (n_features,) or (k, n_features)
 
-        U = np.zeros((n, p), dtype=np.float64)
-        # Cause-event contributions: dN_i adds (X_i - bar_x_e) at the event.
-        cause_subjects = np.flatnonzero(is_cause)
-        U[cause_subjects] += X[cause_subjects] - bar_x[eidx_for_event]
+        Returns
+        -------
+        float for one contrast, ndarray of shape (k, k) for ``k``.
 
-        # Stream 1 risk-set drag: every subject i is at risk for events
-        # 0..idx_t_in_e[i]-1, drag is r_i * (X_i * cum_w - cum_w_bar) at upto.
-        idx_t_in_e = np.searchsorted(event_times, time, side="right")
-        U -= r[:, None] * (X * cum_w[idx_t_in_e, None] - cum_w_bar[idx_t_in_e])
-
-        # Stream 2: competing-event subjects at t_j contribute at events e
-        # with t_e > t_j weighted by G_k(t_e-)/G_k(t_j-). Vectorise via
-        # per-cengroup suffix-cumsum: for j with first_e = first event index
-        # strictly greater than t_j,
-        #   Σ_{e ≥ first_e} G_k(t_e-) * weight_per_e[e] * (X_j - bar_x[e])
-        #     = X_j * suffix_Gw[first_e] - suffix_Gw_bar[first_e]
-        # times the per-subject IPCW factor r_j / G_k(t_j-).
-        first_e_all = np.searchsorted(event_times, time, side="right")
-        for k in range(ncg):
-            mask = is_competing & (cg_index == k)
-            if not np.any(mask):
-                continue
-            Ge = G_at_event_times[:, k]  # (n_e,)
-            Gw = Ge * weight_per_e  # (n_e,)
-            Gwx = Gw[:, None] * bar_x  # (n_e, p)
-            # suffix sums: suffix_Gw[i] = Σ_{e ≥ i} Gw[e].
-            suffix_Gw = np.concatenate(
-                [np.cumsum(Gw[::-1])[::-1], [0.0]]
-            )  # length n_e+1; suffix_Gw[n_e] = 0
-            suffix_Gwx = np.concatenate(
-                [np.cumsum(Gwx[::-1], axis=0)[::-1], np.zeros((1, p))],
-                axis=0,
+        A model fitted or saved by an earlier version has no factors, and
+        this returns ``C @ var_ @ C.T``. NaN where ``var_`` is NaN.
+        """
+        check_is_fitted(self, "coef_")
+        C = np.asarray(contrast, dtype=np.float64)
+        one = C.ndim == 1
+        C = np.atleast_2d(C)
+        if C.ndim != 2 or C.shape[1] != self.coef_.shape[0]:
+            raise ValueError(
+                f"contrast must have {self.coef_.shape[0]} columns, got shape {np.shape(contrast)}"
             )
-            G_at_t_j = G_at_subject_times[mask]
-            G_safe = np.where(G_at_t_j > 0, G_at_t_j, np.nan)
-            ipcw = r[mask] / G_safe  # (n_k,)
-            fe = first_e_all[mask]  # (n_k,)
-            U[mask] -= ipcw[:, None] * (X[mask] * suffix_Gw[fe, None] - suffix_Gwx[fe])
-
-        # Sandwich: inv_info @ (Σ U U^T) @ inv_info
-        meat = U.T @ U
-        return inv_info @ meat @ inv_info
+        if not np.all(np.isfinite(C)):
+            raise ValueError("contrast must be finite")
+        state = self._state
+        info = getattr(state, "var_information", None)
+        if info is None:
+            out = C @ self.var_ @ C.T
+        else:
+            Cw = np.ldexp(C, state.var_shift)  # the contrast in the working unit
+            Y = np.linalg.solve(info, Cw.T)
+            R = state.var_score_factor
+            if R is None:
+                out = Cw @ Y
+                out = (out + out.T) / 2
+            else:
+                Z = R @ Y
+                out = Z.T @ Z
+        return float(out[0, 0]) if one else out
 
     def save(self, path, *, compress: bool = True) -> None:
         """Write the fitted model to ``path`` in comprisk's pickle-free format;
@@ -775,9 +1638,16 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Not an absolute risk: use :meth:`predict_cumulative_incidence` for the
         cause-specific cumulative incidence. ``CompetingRiskForest.predict``
         is also a risk score (higher means higher risk), on a different scale.
+
+        The score is ``X @ coef_`` as given, not centred: for a column far
+        from zero relative to its spread (say values near 1e14), it keeps
+        only about ``eps * |x| * |coef|`` of absolute resolution, so nearby
+        rows can come out tied. :meth:`score` ranks rows by their exact
+        linear predictors, and :meth:`predict_cumulative_incidence` works
+        relative to the training centre; neither is affected.
         """
         X = validate_predict_X(self, X)
-        return X @ self.coef_
+        return _linear_risk_score(X, self.coef_)
 
     def predict_cumulative_incidence(self, X, times=None) -> np.ndarray:
         """Predicted cumulative incidence ``F(t | x)``.
@@ -796,18 +1666,26 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Returns
         -------
         F : ndarray, shape (n_samples, n_times)
+
+        Notes
+        -----
+        The linear predictor of a row (after subtracting the centre kept by
+        the fit) is a float64 dot product when a bound on its rounding error
+        is at most ``1e-9``. Otherwise, for example covariates of order
+        ``1e17`` whose terms cancel to a linear predictor of order 1, it is
+        computed exactly from the stored coefficients and rounded once. The
+        arithmetic of the prediction then changes the cumulative incidence by
+        at most about ``4e-10``; the baseline is the fit's, with the fit's
+        own rounding.
         """
         X = validate_predict_X(self, X)
-        eta = X @ self.coef_
-        Lambda0 = np.cumsum(self._state.baseline_hazard_increments)
-        if times is None:
-            times_arr = self._state.baseline_times
-            Lambda_at = Lambda0
-        else:
-            times_arr = np.asarray(times, dtype=np.float64)
-            # Step function: Λ̂_0 is left-continuous between event times.
-            idx = np.searchsorted(self._state.baseline_times, times_arr, side="right") - 1
-            Lambda_at = np.where(idx >= 0, Lambda0[np.clip(idx, 0, None)], 0.0)
-        # F(t|x) = 1 - exp(-Λ̂_0(t) * exp(η))
-        F = 1.0 - np.exp(-Lambda_at[None, :] * np.exp(eta)[:, None])
-        return F
+        state = self._state
+        centre = state.x_centre
+        cum_haz = _cumsum_ignoring_overflow(state.baseline_hazard_increments)
+        if state.prediction == "0.11.0":
+            return _predict_cif_v0_11_0(X @ self.coef_, times, state.baseline_times, cum_haz)
+        eta = _relative_linear(X, [] if centre is None else [centre], self.coef_)
+        return _predict_cif(
+            eta, times, state.baseline_times, cum_haz, state.baseline_log_cum_hazard,
+            _log_cum_parts(state), X, self.coef_, centre,
+        )  # fmt: skip

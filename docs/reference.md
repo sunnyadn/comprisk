@@ -38,8 +38,6 @@ usage see the [Quickstart](quickstart.md) and the runnable notebooks in
 
 ::: comprisk.DeltaConcordanceCI
 
-::: comprisk.compute_uno_weights
-
 ::: comprisk.score_cr
 
 ::: comprisk.calibration_cr

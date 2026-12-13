@@ -503,7 +503,7 @@ evidence — each one independent, none relying on elimination:
 | 9 | Within-lib seed-to-seed pairwise Spearman | pbc/follic/hd/synthetic all ≥0.58 (median) | [`vimp_within_stability.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_within_stability.py) |
 | 10 | ntime grid match (rfSRC `time.interest` vs comprisk `unique_times_`) | bit-identical 133-point grid on hd | [`_ntime_grid_check.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/_ntime_grid_check.py) |
 | 11 | Permutation-only noise floor at fixed forest | median Spearman +0.83 (45 pairs from 10 perm seeds) | [`permutation_only_noise.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/permutation_only_noise.py) |
-| 12 | **Replay rfSRC's actual per-tree permutations through comprisk's trees** (0.10 scorer) | **Pearson = 1.0000, mean\|Δ\| < 0.001 C-index units; Spearman ≥ 0.94 (run-to-run float noise from rfSRC OpenMP atomic accumulations flips ties at sub-1e-3 vimp magnitudes)** | [`vimp_perm_replay.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_perm_replay.py) + `_rfsrc_patches/importancePerm.c.patch` |
+| 12 | **Replay rfSRC's actual per-tree permutations through comprisk's trees** (0.10 scorer) | **Pearson = 1.0000, mean\|Δ\| < 0.001 C-index units; Spearman ≥ 0.94 (run-to-run float noise from rfSRC OpenMP atomic accumulations flips ties at sub-1e-3 vimp magnitudes)** | [`vimp_perm_replay.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/vimp_perm_replay.py) + `_rfsrc_patches/importancePerm.c.patch` (0.10 result; uses `compute_uno_weights`, whose weights changed in 0.11 and which was removed in 0.12.0: run from the `v0.10.0` tag) |
 
   Axis 12 is decisive. We instrumented `rfSRC::importancePerm.c` to emit
   the per-(tree, feature, OOB sample) permutation each tree actually
@@ -558,7 +558,8 @@ evidence — each one independent, none relying on elimination:
   - "**If a reviewer requires `use.uno=TRUE` semantics**" — implemented
     in `comprisk.metrics.compute_uno_weights` + `concordance_index_uno_cr`
     (default scoring for `forest.compute_importance()` from 2026-04-25 to
-    0.10; superseded in 0.11, see the note below).
+    0.10; superseded in 0.11, see the note below; `compute_uno_weights`
+    and the `weights=` argument were removed in 0.12.0).
     Numerical match against rfSRC's `use.uno=TRUE` is **partially**
     achieved: the C-index path matches bit-equivalently when given
     matched weight inputs (`uno_cindex_check.py` PASS, max |Δc| ≤
@@ -575,7 +576,7 @@ evidence — each one independent, none relying on elimination:
   > same estimator. The comparisons below describe comprisk 0.10 and earlier. See
   > [Concordance under competing risks](cindex.md).
 
-  comprisk now ships `metrics.compute_uno_weights` +
+  comprisk then shipped `metrics.compute_uno_weights` (removed in 0.12.0) +
   `metrics.concordance_index_uno_cr` (verified per-cell against rfSRC's
   `get.uno.weights.train` + `getCRConcordanceIndexIPCW_Fenwick`), and
   `forest.compute_importance()` uses Uno IPCW C-index for OOB scoring
@@ -622,7 +623,11 @@ evidence — each one independent, none relying on elimination:
   a rfSRC wrapper; for users who require exact numerical reproduction
   of rfSRC's `use.uno=TRUE` output, run rfSRC directly.
 
-  Reproduction recipes:
+  Reproduction recipes. The results here are from 0.10, and step 2 calls
+  `concordance_index_uno_cr(weights=)`, removed in 0.12.0: run them from the
+  `v0.10.0` tag (`git checkout v0.10.0`), which has these scripts and the
+  rfSRC patches.
+
 
   ```sh
   # 1. Build patched rfSRC (writes /tmp/rfsrc_patched_lib).

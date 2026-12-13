@@ -17,18 +17,49 @@ of competing risks." *Biometrics* 34(4):541-554.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 from sklearn.base import BaseEstimator
 
-from comprisk._sklearn_compat import ConcordanceScoreMixin, resolve_time_event
+from comprisk._risk_sets import RiskSetContext, _fit_design
+from comprisk._sklearn_compat import (
+    ConcordanceScoreMixin,
+    _linear_risk_score,
+    _no_estimate,
+    resolve_time_event,
+)
 from comprisk._validation import (
     recode_censoring,
     record_feature_names,
     validate_predict_X,
-    warn_if_not_converged,
+)
+from comprisk.fine_gray import (
+    _build_event_time_grid,
+    _check_rank,
+    _diagnose_fit,
+    _in_unit_of_x,
+    _inverse_information,
+    _negative_log_pl,
+    _newton_raphson_fg,
+    _separation_check,
+    _unresolved_curvature,
 )
 
 __all__ = ["CauseSpecificCox"]
+
+
+def _unit_context(time: np.ndarray, event: np.ndarray, X: np.ndarray | None) -> RiskSetContext:
+    """The risk sets that make the Fine-Gray partial likelihood the Breslow Cox
+    one: no competing events (``event`` is the 0/1 cause indicator), one
+    censoring stratum and unit weights, ``G = 1``, passed explicitly as "no
+    censoring weights". ``X`` is the design to centre (``None``: none)."""
+    event_times = _build_event_time_grid(time, event, 1)
+    n_e = event_times.shape[0]
+    return RiskSetContext.build(
+        time, event, np.zeros(time.shape[0], dtype=np.int64), 1, event_times,
+        np.ones((n_e, 1)), np.ones(time.shape[0]), X=X,
+    )  # fmt: skip
 
 
 def _cox_breslow_pl(
@@ -39,66 +70,12 @@ def _cox_breslow_pl(
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Negative log Breslow partial likelihood, score, observed info.
 
-    Standard Cox PH formulation with Breslow tie handling. Numerically
-    stabilised by max-subtraction; vectorised via reverse cumulative sums
-    over time-sorted samples.
+    The Fine-Gray partial likelihood with no competing events and unit weights
+    (:func:`_unit_context`), so the risk-set sums share its numerics: offset by
+    the largest linear predictor among subjects that enter a risk set, and per
+    risk set on the log scale when they are too far apart for one offset.
     """
-    n, p = X.shape
-    eta = X @ beta
-    eta_max = float(np.max(eta)) if n > 0 else 0.0
-    r = np.exp(eta - eta_max)
-
-    order = np.argsort(time, kind="stable")
-    t_asc = time[order]
-    r_asc = r[order]
-    Xr_asc = X[order] * r_asc[:, None]
-
-    # Reverse cumulative sums: at threshold position k, sum over i >= k.
-    # We don't materialise (n, p, p) — see Hessian rewrite below.
-    r_rev = np.cumsum(r_asc[::-1])[::-1]
-    Xr_rev = np.cumsum(Xr_asc[::-1], axis=0)[::-1]
-
-    # Unique event times (cause-specific failures only).
-    is_event = event == 1
-    if not np.any(is_event):
-        return np.inf, np.zeros(p), np.eye(p)
-    event_times = np.unique(time[is_event])
-    n_e = event_times.shape[0]
-    idx_e = np.searchsorted(t_asc, event_times, side="left")
-    pad_r = np.zeros(1, dtype=r_rev.dtype)
-    pad_X = np.zeros((1, p), dtype=Xr_rev.dtype)
-    r_rev_p = np.concatenate([r_rev, pad_r])
-    Xr_rev_p = np.concatenate([Xr_rev, pad_X], axis=0)
-    S0 = r_rev_p[idx_e].astype(np.float64)
-    S1 = Xr_rev_p[idx_e].astype(np.float64)
-
-    if np.any(S0 <= 0):
-        return np.inf, np.zeros(p), np.eye(p)
-
-    log_S0 = np.log(S0)
-    s1_over_s0 = S1 / S0[:, None]
-
-    eidx = np.searchsorted(event_times, time[is_event])
-    d_e = np.bincount(eidx, minlength=n_e).astype(np.float64)
-    sumX_e = np.zeros((n_e, p), dtype=np.float64)
-    X_events = X[is_event]
-    for j in range(p):
-        sumX_e[:, j] = np.bincount(eidx, weights=X_events[:, j], minlength=n_e)
-    sum_eta_e = np.bincount(eidx, weights=eta[is_event] - eta_max, minlength=n_e)
-
-    nll = -float(np.sum(sum_eta_e - d_e * log_S0))
-    score = -np.sum(sumX_e - d_e[:, None] * s1_over_s0, axis=0)
-
-    # Hessian via algebraic identity:
-    #   Σ_e d_e (S2[e]/S0[e] - bar_x[e] bar_x[e]^T)
-    #   = Σ_i r_i x_i x_i^T * Σ_{e: t_e ≤ t_i}(d_e/S0[e]) - Σ_e d_e bar_x[e] bar_x[e]^T
-    weight_per_e = d_e / S0
-    cum_w = np.concatenate([[0.0], np.cumsum(weight_per_e)])
-    idx_t_in_e = np.searchsorted(event_times, time, side="right")
-    w_subj = r * cum_w[idx_t_in_e]
-    info = (X.T * w_subj) @ X
-    info -= (s1_over_s0.T * d_e) @ s1_over_s0
-    return nll, score, info
+    return _negative_log_pl(beta, X, _unit_context(time, event, None))
 
 
 class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
@@ -120,14 +97,50 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         competing events.
     max_iter : int, default 25
     gtol : float, default 1e-9
+        Convergence tolerance on the Newton step still to take, in standard
+        errors (see :class:`~comprisk.FineGrayRegression`).
+    separation_check : {"basic", "thorough"}, default "basic"
+        How ``fit`` looks for separation: a combination of covariates along
+        which the partial likelihood keeps increasing, so that some
+        coefficients are infinite. ``"basic"`` checks each covariate and the
+        fitted linear predictor ``X @ coef_``. ``"thorough"`` also searches for a
+        separating combination of the columns, with a linear program over the
+        risk sets. It finds
+        cases ``"basic"`` misses, for example a categorical covariate whose
+        reference level has no target events, but it makes ``fit`` slower
+        (a fit with
+        100,000 subjects and 30 columns took 3.6 s against 0.6 s in one
+        simulation) and has a
+        time budget; when the check does not finish, ``fit`` warns so. Use
+        ``"thorough"`` when a coefficient or standard error is very large, when
+        the fit does not converge, or when a categorical covariate has levels
+        with few or no target events.
 
     Attributes
     ----------
     coef_ : ndarray, shape (n_features,)
     se_ : ndarray, shape (n_features,)
     var_ : ndarray, shape (n_features, n_features)
+        The covariance of ``coef_``, stored in float64. With nearly dependent
+        columns (close to the rank check's cutoff), the variance of a contrast
+        along the near-dependence can lose all its digits, even its sign, in
+        the stored matrix. To get it, refit on an equivalent full-rank design
+        in which the contrast is one coefficient: for ``b1 + b2``, replace
+        columns ``x1, x2`` by ``(x1 + x2) / 2`` and ``(x1 - x2) / 2`` and read
+        the first one's standard error.
     n_iter_ : int
     converged_ : bool
+        When the partial likelihood keeps increasing along a single covariate
+        or along the fitted linear predictor ``X @ coef_`` (separation), or,
+        with ``separation_check="thorough"``, along another combination of
+        covariates,
+        ``fit`` warns, as ``coxph`` does ("beta may be infinite"), and
+        ``converged_`` can still be True with ``coef_`` and ``se_`` where the
+        iterations stopped. A standard error the information cannot resolve
+        (flat along a combination of covariates) warns, gives NaN and
+        ``converged_`` False.
+        A coefficient beyond float64 in the unit of ``X`` leaves no estimate. ``fit`` warns,
+        ``converged_`` is False, and ``se_``, ``var_``, ``predict`` and ``score`` are NaN.
     log_likelihood_ : float
     log_likelihood_null_ : float
 
@@ -153,11 +166,18 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         cencode: int = 0,
         max_iter: int = 25,
         gtol: float = 1e-9,
+        separation_check: Literal["basic", "thorough"] = "basic",
     ) -> None:
         self.cause = cause
         self.cencode = cencode
         self.max_iter = max_iter
         self.gtol = gtol
+        self.separation_check = separation_check
+
+    def __setstate__(self, state: dict) -> None:
+        """A model pickled before separation_check existed checks as it did then."""
+        state.setdefault("separation_check", "basic")
+        super().__setstate__(state)
 
     def fit(self, X, time=None, event=None, *, y=None) -> CauseSpecificCox:
         """Fit cause-specific Cox PH.
@@ -174,11 +194,12 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         y : structured array, optional
             The same structured array passed by keyword, ``fit(X, y=...)``.
         """
-        record_feature_names(self, X)
+        _separation_check(self)
+        names_from = X
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
-        time_arr, event_arr = resolve_time_event(time, event, y)
+        time_arr, event_arr = resolve_time_event(time, event, y, self.cencode)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
         n = X.shape[0]
@@ -191,53 +212,37 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         if not np.any(is_event):
             raise ValueError(f"no cause-{self.cause} events; cannot fit")
 
-        beta = np.zeros(X.shape[1], dtype=np.float64)
-        nll, score, info = _cox_breslow_pl(beta, X, time_arr, is_event)
-        converged = False
-        n_iter = 0
-        for it in range(1, self.max_iter + 1):
-            n_iter = it
-            try:
-                step = -np.linalg.solve(info, score)
-            except np.linalg.LinAlgError:
-                step = -score / (np.abs(np.diag(info)) + 1.0)
-            accept = False
-            for _ in range(20):
-                beta_new = beta + step
-                nll_new, score_new, info_new = _cox_breslow_pl(beta_new, X, time_arr, is_event)
-                if np.isfinite(nll_new) and nll_new <= nll + 1e-4 * np.dot(score, step):
-                    accept = True
-                    break
-                step *= 0.5
-            if not accept:
-                break
-            beta = beta_new
-            nll, score, info = nll_new, score_new, info_new
-            crit = float(np.max(np.abs(score) * np.maximum(np.abs(beta), 1.0)))
-            rhs = float(max(abs(nll), 1.0) * self.gtol)
-            if crit < rhs:
-                converged = True
-                break
+        # The Fine-Gray fit with no competing events and unit weights is the
+        # Breslow Cox fit, so the same Newton iteration and risk-set numerics
+        # apply. Columns far from zero are centred (ctx.centre); nothing
+        # reported depends on a shift of a column.
+        ctx = _unit_context(time_arr, is_event, X)
+        centre = ctx.centre
+        X_fit = _fit_design(X, centre, ctx.members)
+        _check_rank(self, X_fit, ctx.members)
+        beta, _, info, nll, n_iter, converged, shift = _newton_raphson_fg(
+            X_fit, ctx, max_iter=self.max_iter, gtol=self.gtol
+        )
 
-        try:
-            inv_info = np.linalg.inv(info)
-        except np.linalg.LinAlgError as exc:
-            raise RuntimeError(
-                "observed information matrix is singular at the fitted "
-                "coefficients; design may be rank-deficient"
-            ) from exc
+        inv_info = _inverse_information(info)
+        singular = not _no_estimate(beta) and _unresolved_curvature(inv_info)
+        if _no_estimate(beta) or singular:
+            inv_info = np.full_like(inv_info, np.nan)
+        se, inv_info = _in_unit_of_x(inv_info, shift)
 
-        nll0, _, _ = _cox_breslow_pl(np.zeros_like(beta), X, time_arr, is_event)
-
+        # The null likelihood does not depend on X; zeros keep its unused
+        # score and information finite in any unit of X.
+        nll0, _, _ = _negative_log_pl(np.zeros_like(beta), np.zeros_like(X_fit), ctx)
+        converged = _diagnose_fit(self, X_fit, beta, ctx, nll, converged, singular=singular)
         self.coef_ = beta
         self.var_ = inv_info
-        self.se_ = np.sqrt(np.maximum(np.diag(inv_info), 0.0))
+        self.se_ = se
         self.n_iter_ = int(n_iter)
         self.converged_ = bool(converged)
-        warn_if_not_converged(self)
         self.log_likelihood_ = -float(nll)
         self.log_likelihood_null_ = -float(nll0)
         self.n_features_in_ = X.shape[1]
+        record_feature_names(self, names_from)
         return self
 
     def predict(self, X) -> np.ndarray:
@@ -246,6 +251,12 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         This estimator gives the cause-specific hazard ratio only, not an
         absolute risk. For cumulative incidence use :class:`FineGrayRegression`
         or :class:`CompetingRiskForest`.
+
+        The score is ``X @ coef_`` as given, not centred: for a column far
+        from zero relative to its spread (say values near 1e14), it keeps
+        only about ``eps * |x| * |coef|`` of absolute resolution, so nearby
+        rows can come out tied. :meth:`score` ranks rows by their exact
+        linear predictors and is not affected.
         """
         X = validate_predict_X(self, X)
-        return X @ self.coef_
+        return _linear_risk_score(X, self.coef_)

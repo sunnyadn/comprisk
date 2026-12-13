@@ -15,7 +15,6 @@ from comprisk.fine_gray import FineGrayRegression
 from comprisk.forest import CompetingRiskForest
 from comprisk.gray_test import GrayTestResult, gray_test
 from comprisk.metrics import (
-    compute_uno_weights,
     concordance_index_cr,
     concordance_index_uno_cr,
 )
@@ -36,7 +35,6 @@ __all__ = [
     "Surv",
     "__version__",
     "calibration_cr",
-    "compute_uno_weights",
     "concordance_index_ci",
     "concordance_index_cr",
     "concordance_index_delta_ci",

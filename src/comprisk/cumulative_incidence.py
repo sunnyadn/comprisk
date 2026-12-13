@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.stats import beta, norm
 
+from comprisk._validation import check_time_event
+
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
 
@@ -294,9 +296,11 @@ class CumulativeIncidence:
         Parameters
         ----------
         time : array-like of shape (n,)
-            Observed times.
+            Observed times: finite and non-negative.
         event : array-like of shape (n,)
-            Event indicators (``0`` = censored, positive integers = causes).
+            Event codes: ``0`` = censored, positive integers = causes.
+            Whole-number floats such as ``1.0`` are accepted; negative or
+            fractional codes raise ``ValueError``.
         group : array-like of shape (n,), optional
             Grouping variable. When supplied, a separate CIF is fit per
             ``(group, cause)`` pair.
@@ -309,19 +313,13 @@ class CumulativeIncidence:
         if time is None or event is None:
             raise ValueError("`time` and `event` are required.")
 
-        time_arr = np.asarray(time, dtype=np.float64)
-        event_arr = np.asarray(event)
-
-        if time_arr.shape != event_arr.shape:
-            raise ValueError("`time` and `event` must have the same shape.")
+        time_arr, event_int = check_time_event(time, event)
 
         # Determine the cause codes to fit.
         if self.cause_codes is None:
-            event_int = event_arr.astype(np.int64, copy=False)
             causes = sorted(int(c) for c in np.unique(event_int) if c > 0)
         else:
             causes = list(self.cause_codes)
-            event_int = event_arr.astype(np.int64, copy=False)
 
         # Determine grouping.
         if group is None:

@@ -96,7 +96,7 @@ on the regression models and a cause-1 score on the forest. For absolute risk us
 
 | Estimator | Estimates | R parity |
 |---|---|---|
-| `FineGrayRegression` | subdistribution-hazard ratios | `cmprsk::crr()` (β̂ to fp noise) |
+| `FineGrayRegression` | subdistribution-hazard ratios | `cmprsk::crr()` (β̂ to `crr()`'s own stopping precision, robust SE at the same β̂ with one censoring stratum) |
 | `PenalizedFineGrayRegression` | LASSO / ridge / EN / MCP / SCAD path | `crrp::crrp()` LASSO path to ~1e-6 |
 | `CauseSpecificCox` | cause-specific hazard ratios | `survival::coxph()` to 1e-9 |
 | `CumulativeIncidence` | non-parametric Aalen-Johansen CIF | `cmprsk::cuminc()` |

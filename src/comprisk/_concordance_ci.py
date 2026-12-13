@@ -19,29 +19,13 @@ large; truncating the cases at ``tau`` keeps the variance stable.
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.stats import norm
 
+from comprisk._validation import check_time_event
 from comprisk.metrics import _wolbers_influence
-
-_LEGACY_WEIGHT_KWARGS = frozenset({"ess_frac", "ess_min", "eps", "eps_keep"})
-
-
-def _legacy_args(gmin, weight_kwargs):
-    unknown = set(weight_kwargs) - _LEGACY_WEIGHT_KWARGS
-    if unknown:
-        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(unknown))}")
-    if gmin != "auto" or weight_kwargs:
-        warnings.warn(
-            "gmin and weight keyword arguments no longer apply: the estimator is "
-            "Wolbers et al. (2014) with Kaplan-Meier censoring weights. Use tau to "
-            "truncate the right tail. These arguments will be removed in 0.12.0.",
-            FutureWarning,
-            stacklevel=3,
-        )
 
 
 @dataclass(frozen=True)
@@ -76,10 +60,8 @@ def concordance_index_ci(
     *,
     cause: int = 1,
     confidence_level: float = 0.95,
-    gmin: float | str = "auto",
     tau: float | None = None,
     transform: str = "logit",
-    **weight_kwargs,
 ) -> ConcordanceCI:
     """Cause-specific IPCW concordance (Wolbers et al. 2014) with a closed-form
     influence-function confidence interval (no bootstrap).
@@ -87,7 +69,7 @@ def concordance_index_ci(
     The estimate equals :func:`concordance_index_uno_cr`. The standard error
     comes from the influence function, including the uncertainty from
     estimating the censoring distribution, at ``O(n log n)`` cost. Rows with a
-    NaN estimate are dropped.
+    NaN estimate are dropped. A NaN time or event code raises ``ValueError``.
 
     Parameters
     ----------
@@ -98,8 +80,6 @@ def concordance_index_ci(
         Cause of interest.
     confidence_level : float, default 0.95
         Two-sided confidence level.
-    gmin : deprecated
-        No longer used; passing anything other than ``"auto"`` warns.
     tau : float, optional
         Truncation time for the cases (``time <= tau``); comparators are not
         restricted. Recommended under heavy censoring: in the sparse right
@@ -131,7 +111,6 @@ def concordance_index_ci(
     """
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
-    _legacy_args(gmin, weight_kwargs)
     C, phi = _wolbers_influence(time, event, estimate, cause, tau=tau)
     n = phi.size
     if not np.isfinite(C):
@@ -158,9 +137,7 @@ def concordance_index_delta_ci(
     *,
     cause: int = 1,
     confidence_level: float = 0.95,
-    gmin: float | str = "auto",
     tau: float | None = None,
-    **weight_kwargs,
 ) -> DeltaConcordanceCI:
     """Paired difference in IPCW concordance, ``C(A) - C(B)``, with a closed-form
     influence-function CI and a two-sided Wald p-value.
@@ -175,7 +152,7 @@ def concordance_index_delta_ci(
         Event code (0 = censored) and observed time.
     estimate_a, estimate_b : array-like
         Predicted risk scores for ``cause`` from models A and B.
-    cause, confidence_level, gmin, tau
+    cause, confidence_level, tau
         As in :func:`concordance_index_ci`.
 
     Returns
@@ -194,12 +171,11 @@ def concordance_index_delta_ci(
     >>> bool(0.0 <= res.pvalue <= 1.0)
     True
     """
-    _legacy_args(gmin, weight_kwargs)
     a = np.asarray(estimate_a, dtype=float)
     b = np.asarray(estimate_b, dtype=float)
+    t, ev = check_time_event(time, event)  # before any row is dropped
     both = ~np.isnan(a) & ~np.isnan(b)  # the same subjects for both models
-    t = np.asarray(time, dtype=float)[both]
-    ev = np.asarray(event)[both]
+    t, ev = t[both], ev[both]
     Ca, phi_a = _wolbers_influence(t, ev, a[both], cause, tau=tau)
     Cb, phi_b = _wolbers_influence(t, ev, b[both], cause, tau=tau)
     n = phi_a.size

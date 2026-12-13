@@ -13,21 +13,34 @@ Correctness is pinned three ways:
 
 from __future__ import annotations
 
+import pickle
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.exceptions import NotFittedError
+from sklearn.base import clone
+from sklearn.exceptions import ConvergenceWarning, NotFittedError
 
 from comprisk import FineGrayRegression, PenalizedFineGrayRegression, Surv
 from comprisk.fine_gray import _build_event_time_grid, _km_censoring_left_limit
 from comprisk.penalized_fine_gray import (
+    _penalty_value,
     _prox_lasso,
     _prox_mcp,
     _prox_scad,
     _psh_working,
     _soft_threshold,
+)
+from tests._fg_data import (
+    far_apart_data,
+    fg_and_ridge,
+    ipcw,
+    oracle_loglik,
+    risk_sets,
+    separation_data,
+    two_group_data,
 )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -43,9 +56,12 @@ def _toy_cr(n: int = 300, p: int = 8, seed: int = 0, signal=(0.9, -0.7, 0.4)):
     t1 = rng.exponential(np.exp(-eta))  # cause 1 (depends on covariates)
     t2 = rng.exponential(2.0, n)  # competing cause 2
     cens = rng.exponential(3.0, n)
-    time = np.minimum.reduce([t1, t2, cens]) + 0.01
-    raw = time - 0.01
-    event = np.where(raw == t1, 1, np.where(raw == t2, 2, 0)).astype(np.int64)
+    # The first of the three times decides the event; the offset comes after.
+    # (Comparing time - 0.01 with t1 in floating point labelled 21 of the
+    # 300 seed-0 events as censored.)
+    raw = np.stack([t1, t2, cens])
+    event = np.array([1, 2, 0], dtype=np.int64)[np.argmin(raw, axis=0)]
+    time = raw.min(axis=0) + 0.01
     return x, time, event
 
 
@@ -82,6 +98,424 @@ def test_prox_scad_three_regimes():
     assert _prox_scad(0.5, l1, 0.0, gamma, v) == 0.0  # regime 1: zero
     # regime 3 (|z| > gamma*l1): unbiased
     assert _prox_scad(20.0, l1, 0.0, gamma, v) == pytest.approx(20.0 / v)
+
+
+_PROX = {"mcp": (_prox_mcp, 2.7), "scad": (_prox_scad, 3.7)}
+
+
+def _curvature_bound(kind: str, gamma: float) -> float:
+    # Breheny & Huang (2011): Eq. (3.6) needs gamma > 1/v (MCP), Eq. (3.7) gamma > 1 + 1/v (SCAD).
+    return 1.0 / gamma if kind == "mcp" else 1.0 / (gamma - 1.0)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+@pytest.mark.parametrize("v_scale", [1.5, 4.0])
+def test_prox_minimizes_scalar_objective_above_the_curvature_bound(kind, v_scale):
+    """Above the curvature bound, where the solver uses it, the closed-form prox
+    is the global minimizer of (v/2) b^2 - z b + p(|b|), checked on a fine grid."""
+    prox, gamma = _PROX[kind]
+    v = v_scale * _curvature_bound(kind, gamma)
+    l1 = 0.3
+    grid = np.linspace(-6.0, 6.0, 240_001)
+    pen = np.array([_penalty_value(abs(b), l1, gamma, kind) for b in grid])
+    for z in np.linspace(-0.9, 0.9, 37):
+        q_grid = 0.5 * v * grid**2 - z * grid + pen
+        b = prox(z, l1, 0.0, gamma, v)
+        q_b = 0.5 * v * b * b - z * b + _penalty_value(abs(b), l1, gamma, kind)
+        assert q_b <= q_grid.min() + 1e-9, (z, b, grid[q_grid.argmin()])
+
+
+def _low_curvature_cohort():
+    # 40 subjects; target events at t = 1..3, then 18 competing events and 19
+    # censored. The first update has curvature 0.073, below both bounds (0.37).
+    x = np.tile([1.0, 1.0, -1.0, -1.0], 10)
+    time = np.arange(1.0, 41.0)
+    event = np.repeat([1, 2, 0], [3, 18, 19])
+    return x, time, event
+
+
+def _low_curvature_objective(x, beta, lam, kind, gamma):
+    # Risk sets are suffixes: no one is censored or has a competing event
+    # before the last target event, so every censoring weight is 1.
+    eta = x * beta
+    loss = sum(np.logaddexp.reduce(eta[i:]) - eta[i] for i in range(3)) / len(x)
+    return loss + _penalty_value(abs(beta), lam, gamma, kind)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+@pytest.mark.parametrize("lam, expected", [(0.03, 0.3728367), (0.30, 0.0)])
+def test_low_curvature_mcp_scad_reach_the_lower_objective(kind, lam, expected):
+    """pyOpenSci #340, round 3: at lambda = 0.03 0.11.0 stopped at zero although
+    0.373 has a lower penalized objective. At 0.30 zero is still selected."""
+    x, time, event = _low_curvature_cohort()
+    gamma = _PROX[kind][1]
+    m = PenalizedFineGrayRegression(penalty=kind, lambdas=[lam], tol=1e-9).fit(
+        x[:, None], time=time, event=event
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_[0], expected, atol=1e-7)
+    f_fit = _low_curvature_objective(x, m.coef_[0], lam, kind, gamma)
+    f_zero = _low_curvature_objective(x, 0.0, lam, kind, gamma)
+    f_other = _low_curvature_objective(x, 0.3728367 if expected == 0.0 else 0.0, lam, kind, gamma)
+    assert f_fit <= min(f_zero, f_other) + 1e-12
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_low_curvature_update_never_raises_the_objective(kind):
+    """On pbc at the KKT bound of lambda (the 0.11.0 lambda_max) the curvature is
+    below the MCP/SCAD bound for some coordinates. For SCAD, minimizing the
+    quadratic surrogate alone jumps far from zero there and does not converge in
+    1000 sweeps. Minimizing the penalized objective itself along the coordinate
+    converges, no higher than at zero, for both penalties."""
+    cols = ["age", "edema", "bili", "albumin", "protime", "stage"]
+    data = pd.read_csv(FIXTURES_DIR / "cmprsk_pbc_data.csv")
+    x = data[cols].to_numpy(dtype=float)
+    x = (x - x.mean(0)) / x.std(0)
+    time = data["time"].to_numpy(dtype=float)
+    event = data["event"].to_numpy(dtype=int)
+    n = len(time)
+    cg, et, g_e, g_s = ipcw(time, event)
+
+    def objective(beta, lam):
+        loglik = _psh_working(x @ beta, risk_sets(time, event, cg, et, g_e, g_s))[2]
+        return -loglik / n + sum(_penalty_value(abs(b), lam, gamma, kind) for b in beta)
+
+    st0 = _psh_working(np.zeros(n), risk_sets(time, event, cg, et, g_e, g_s))[0]
+    lam_kkt = float(np.max(np.abs(x.T @ st0))) / n
+    gamma = _PROX[kind][1]
+    m = PenalizedFineGrayRegression(
+        penalty=kind, lambdas=[lam_kkt], standardize=False, max_iter=1000, tol=1e-9
+    ).fit(x, time=time, event=event)
+    assert m.converged_
+    assert objective(m.coef_, lam_kkt) <= objective(np.zeros(x.shape[1]), lam_kkt) + 1e-12
+
+
+def _correlated_pair_cohort(seed):
+    # A reproduction from our pre-release checks (round 3, second pass).
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(50, 100))
+    z = rng.normal(size=(n, 2))
+    rho = rng.uniform(0.65, 0.97)
+    x = np.c_[z[:, 0], rho * z[:, 0] + np.sqrt(1 - rho * rho) * z[:, 1]]
+    eta = x @ rng.uniform(-1.6, 1.6, 2)
+    clocks = np.array(
+        [
+            rng.exponential(9 * np.exp(-eta)),
+            rng.exponential(14 * np.exp(0.2 * x[:, 0])),
+            rng.exponential(10, size=n),
+        ]
+    )
+    time = np.floor(clocks.min(axis=0)) + 1
+    event = np.array([1, 2, 0])[clocks.argmin(axis=0)]
+    return x, time, event
+
+
+def _fitted_objectives(m, x, kind):
+    """The penalized objective at each fitted lambda: the package's loss
+    (deviance / 2n) plus the penalty of the standardized coefficients."""
+    gamma = _PROX[kind][1]
+    b = np.abs(m.coef_path_ * x.std(axis=0)[:, None])
+    pen = [
+        sum(_penalty_value(t, lam, gamma, kind) for t in col)
+        for col, lam in zip(b.T, m.lambdas_, strict=True)
+    ]
+    return m.deviance_path_ / (2 * x.shape[0]) + np.array(pen)
+
+
+@pytest.mark.parametrize(
+    "kind, seed, objective_0_11_0",
+    [("scad", 42018, 1.38837991222349), ("mcp", 42171, 1.1076573963477014)],
+)
+def test_correlated_pair_does_not_settle_above_0_11_0(kind, seed, objective_0_11_0):
+    """Pre-release check, round 3: with two correlated covariates the search
+    along the whole first coordinate, the second still at zero, took up their
+    shared signal ([-0.834, 0] for SCAD on 53 subjects, objective 1.5073), and
+    the fit converged there, above 0.11.0's [0, -1.260] (1.3884); MCP on 86
+    subjects went from 1.1077 to 1.1960. Reversing the columns gave the lower
+    point. The steps of a sweep are now local, so both orders reach 0.11.0's
+    point."""
+    x, time, event = _correlated_pair_cohort(seed)
+    fits = []
+    for cols in ([0, 1], [1, 0]):
+        m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.24], tol=1e-8).fit(
+            x[:, cols], time, event
+        )
+        assert m.converged_
+        assert _fitted_objectives(m, x[:, cols], kind)[0] <= objective_0_11_0 + 1e-9
+        fits.append(m.coef_[np.argsort(cols)])
+    np.testing.assert_allclose(fits[0], fits[1], atol=1e-7)
+
+
+def test_single_lambda_from_zero_does_not_settle_above_0_11_0():
+    """41 subjects, three covariates correlated about 0.9, MCP at lambda = 0.24
+    from zero. The local step along the first column, to the minimizer of the
+    objective along it (-1.63 standardized), is longer than 0.11.0's
+    closed-form step (-0.78) and leads to a coordinate-wise minimum at 1.0498,
+    above 0.11.0's 0.9230: 0.11.0's descent, run beside the fit, decides."""
+    rng = np.random.default_rng(910144)
+    n, p = int(rng.integers(40, 151)), int(rng.integers(2, 7))
+    rho = rng.uniform(0.5, 0.97)
+    f = rng.normal(size=(n, 1))
+    x = np.sqrt(rho) * f + np.sqrt(1 - rho) * rng.normal(size=(n, p))
+    x = x * rng.uniform(0.5, 3, p)
+    beta = rng.uniform(-1.6, 1.6, p) * (rng.uniform(size=p) < 0.7)
+    eta = x @ beta / np.sqrt(p)
+    clocks = np.array(
+        [
+            rng.exponential(9 * np.exp(-eta)),
+            rng.exponential(14 * np.exp(0.2 * x[:, 0])),
+            rng.exponential(10, size=n),
+        ]
+    )
+    time = np.floor(clocks.min(axis=0)) + 1 if rng.uniform() < 0.5 else clocks.min(axis=0)
+    event = np.array([1, 2, 0])[clocks.argmin(axis=0)]
+    x = x[:, ::-1]
+    m = PenalizedFineGrayRegression(penalty="mcp", lambdas=[0.24], tol=1e-8).fit(x, time, event)
+    assert m.converged_
+    assert _fitted_objectives(m, x, "mcp")[0] <= 0.922964717116181 + 1e-9
+
+
+def test_mcp_path_does_not_stay_in_a_basin_above_0_11_0():
+    """Pre-release check, round 3: on the bundled 17-column pbc (cause 2), MCP
+    on 0.11.0's grid. The fit at the first lambda found a lower point than
+    0.11.0's zero and the warm starts followed that basin, which is lower down
+    to the 18th lambda and higher than the one 0.11.0's steps follow at the
+    19th and 20th (1.8063880 and 1.7963578 against 1.8059500 and 1.7951506).
+    0.11.0's path now runs beside the fit, and a fit above it is refitted
+    from its point."""
+    path = Path(__file__).parents[1] / "validation" / "data" / "pbc.parquet"
+    if not path.exists():
+        pytest.skip("validation data not available")
+    pytest.importorskip("pyarrow")
+    data = pd.read_parquet(path)
+    x = data.drop(columns=["time", "event"]).to_numpy(dtype=float)
+    grid = np.exp(np.linspace(np.log(0.30145043062685056), np.log(0.30145043062685056e-3), 100))
+    m = PenalizedFineGrayRegression(penalty="mcp", cause=2, lambdas=grid[:20]).fit(
+        x, data["time"].to_numpy(dtype=float), data["event"].to_numpy(dtype=int)
+    )
+    assert m.converged_path_.all()
+    objective = _fitted_objectives(m, x, "mcp")
+    assert objective[18] <= 1.8059499671417147 + 1e-9
+    assert objective[19] <= 1.7951506386514413 + 1e-9
+
+
+@pytest.mark.parametrize("kind, gamma", [("mcp", None), ("mcp", 8.0), ("scad", 8.0)])
+def test_path_does_not_repeat_the_whole_coordinate_search(monkeypatch, kind, gamma):
+    """Review: the whole-coordinate search kept taking moves within a piece of
+    the penalty that only refined a coefficient (85x 0.11.0's time on 400 x 60;
+    59, 34, 28 moves here). They are left to the local steps; counts, not times."""
+    import comprisk.penalized_fine_gray as pfg
+
+    rng = np.random.default_rng(0)
+    n, p = 200, 30
+    x = np.sqrt(0.65) * rng.normal(size=(n, p)) + np.sqrt(0.35) * rng.normal(size=(n, 1))
+    clocks = np.stack(
+        [
+            rng.exponential(9, size=n),
+            rng.exponential(8 * np.exp(-0.47 * x[:, 0] + 0.35 * x[:, 1])),
+            rng.exponential(11 * np.exp(-0.5 * x[:, 2])),
+        ]
+    )
+    calls = {"scans": 0, "moves": 0}
+    escape = pfg._escape_step
+
+    def counted(*args):
+        move = escape(*args)
+        calls["scans"] += 1
+        calls["moves"] += move is not None
+        return move
+
+    monkeypatch.setattr(pfg, "_escape_step", counted)
+    m = PenalizedFineGrayRegression(penalty=kind, gamma=gamma, n_lambda=10).fit(
+        x, clocks.min(axis=0), clocks.argmin(axis=0)
+    )
+    assert m.converged_path_.all()
+    # one search per converged solve (at most two per lambda) and one per move
+    assert calls["moves"] <= 2 and calls["scans"] <= 2 * 10 + calls["moves"]
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+@pytest.mark.parametrize("lam, expected", [(0.03, np.log(38 / np.sqrt(2))), (0.30, 0.0)])
+def test_low_curvature_far_minimizer_is_located_on_the_true_objective(kind, lam, expected):
+    """Pre-release check of the round-3 fix (rare-coordinate.py): x = 1 for two of
+    40 subjects, the first two subjects are target events. The surrogate's far
+    candidate (about 13) overshoots the true minimizer log(38 / sqrt 2) = 3.291
+    and loses to zero, so ranking surrogate candidates stopped at 0. Locating the
+    candidate on the penalized objective itself finds 3.291."""
+    n = 40
+    x = np.zeros(n)
+    x[[0, -1]] = 1.0
+    time = np.arange(1.0, n + 1)
+    event = np.array([1, 1] + [2] * (n - 2))
+    gamma = _PROX[kind][1]
+
+    def objective(b):
+        # risk sets: {two with x = 1, 38 with x = 0}, then {one with x = 1, 38 with x = 0}
+        loss = (np.logaddexp(np.log(2) + b, np.log(38)) - b + np.logaddexp(b, np.log(38))) / n
+        return loss + _penalty_value(abs(b), lam, gamma, kind)
+
+    m = PenalizedFineGrayRegression(penalty=kind, standardize=False, lambdas=[lam], tol=1e-9).fit(
+        x[:, None], time, event
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_[0], expected, atol=1e-6)
+    assert objective(m.coef_[0]) <= min(objective(0.0), objective(np.log(38 / np.sqrt(2)))) + 1e-12
+
+
+@pytest.mark.parametrize("kind, lam", [("mcp", 0.202), ("scad", 0.147)])
+def test_low_curvature_search_does_not_depend_on_surrogate_candidates(kind, lam):
+    """Pre-release check (single-candidate.py): 200 subjects, one 0/1 covariate,
+    54 target events at a shared time. The working curvature (0.269) is below the
+    bound and the surrogate has zero as its only local minimizer, yet the true
+    objective is lower at the unpenalized optimum log(53 / 3). The search runs
+    whenever the curvature is below the bound."""
+    from comprisk.penalized_fine_gray import _Penalty
+
+    n = 200
+    x = np.r_[np.ones(150), np.zeros(50)]
+    event = np.full(n, 2)
+    event[:53] = 1
+    event[150] = 1
+    time = np.where(event == 1, 1.0, 2.0)
+    sd = x.std()
+    gamma = _PROX[kind][1]
+    q, y = x.mean(), 53 / 54
+    z = 54 / n * (y - q) / sd  # surrogate at zero, standardized scale
+    v = 54 / n * (1 - 1 / n)
+    pen = _Penalty(kind, 1.0, gamma)
+    # Below the bound; and |z| <= lambda with z / v inside the penalty's curved
+    # range, so zero is the surrogate's only local minimizer.
+    assert pen.low_curvature(0.0, v) and abs(z) <= lam and abs(z) / v <= gamma * lam
+    b = np.log(53 / 3)
+    gain = 54 / n * (y * np.log(y / q) + (1 - y) * np.log((1 - y) / (1 - q)))
+    assert gain - pen.value(sd * b, lam, 0.0) > 0.003  # 0 is not the minimizer
+    m = PenalizedFineGrayRegression(penalty=kind, lambdas=[lam], tol=1e-9).fit(
+        x[:, None], time, event
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_[0], b, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+@pytest.mark.parametrize("unit", [1.0, 1e-3])
+def test_flat_tail_search_does_not_depend_on_the_units_of_x(kind, unit):
+    """Pre-release check: with the group coded 0/0.001 and standardize=False the
+    minimizer is 2871.68 on the coefficient scale, and an absolute cap on the
+    tail search (1000) stopped short of it while reporting convergence. The
+    search is bounded in units of the linear predictor, so both codings give
+    the group log-hazard difference log(53 / 3)."""
+    n = 200
+    x = np.r_[np.ones(150), np.zeros(50)] * unit
+    event = np.full(n, 2)
+    event[:53] = 1
+    event[150] = 1
+    time = np.where(event == 1, 1.0, 2.0)
+    m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.05], standardize=False, tol=1e-9).fit(
+        x[:, None], time, event
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_[0] * unit, np.log(53 / 3), rtol=1e-9)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_low_curvature_step_is_the_minimum_along_the_coordinate(kind):
+    """Below the curvature bound the search along a coordinate (``search=True``,
+    the step a fit takes once its local steps have converged) finds the minimum
+    of the penalized objective along it, checked against a dense grid at random
+    points of pbc and several lambdas (including the concave middle piece of
+    the penalty, which a search from the endpoints alone can miss)."""
+    from comprisk.penalized_fine_gray import _coordinate_step, _Line, _Penalty
+
+    cols = ["age", "edema", "bili", "albumin", "protime", "stage"]
+    data = pd.read_csv(FIXTURES_DIR / "cmprsk_pbc_data.csv")
+    x = data[cols].to_numpy(dtype=float)
+    x = (x - x.mean(0)) / x.std(0)
+    time = data["time"].to_numpy(dtype=float)
+    event = data["event"].to_numpy(dtype=int)
+    n = len(time)
+    cg, et, g_e, g_s = ipcw(time, event)
+    along = risk_sets(time, event, cg, et, g_e, g_s).along
+    pen = _Penalty(kind, 1.0, _PROX[kind][1])
+    rng = np.random.default_rng(0)
+    grid = np.linspace(-3.0, 3.0, 1201)
+    checked = 0
+    for lam in (0.05, 0.2, 0.28):
+        for _ in range(3):
+            beta = rng.normal(scale=0.4, size=x.shape[1]) * (rng.random(x.shape[1]) < 0.5)
+            eta = x @ beta
+            st, w, _, _ = _psh_working(eta, risk_sets(time, event, cg, et, g_e, g_s))
+            for j in range(x.shape[1]):
+                xj = x[:, j]
+                v = float(w @ (xj * xj)) / n
+                if not pen.low_curvature(0.0, v):
+                    continue
+                u = float(xj @ st) / n + v * beta[j]
+
+                def at(b, xj=xj, eta=eta, bj=beta[j]):
+                    return along(eta + (b - bj) * xj, xj)
+
+                step = _coordinate_step(
+                    pen, u, lam, 0.0, v, beta[j], lambda at=at: _Line(at), search=True
+                )[0]
+                f_step = at(step)[0] + pen.value(step, lam, 0.0)
+                f_grid = min(at(b)[0] + pen.value(b, lam, 0.0) for b in grid)
+                assert f_step <= f_grid + 1e-9
+                checked += 1
+    assert checked >= 10
+
+
+def test_partial_likelihood_along_a_coordinate():
+    """The O(n) line evaluation equals _psh_working's loss and gradient, and its
+    second derivative the numerical one, with two censoring strata."""
+
+    rng = np.random.default_rng(3)
+    n = 120
+    x = rng.normal(size=(n, 2))
+    time = rng.integers(1, 30, n).astype(float)  # ties
+    event = rng.integers(0, 3, n)
+    cg, et, g_e, g_s = ipcw(time, event, rng.integers(0, 2, n))
+    along = risk_sets(time, event, cg, et, g_e, g_s).along
+    eta = x @ np.array([0.4, -0.3])
+    xj = x[:, 1]
+    st, _, loglik, _ = _psh_working(eta, risk_sets(time, event, cg, et, g_e, g_s))
+    loss, grad, curv = along(eta, xj)
+    assert loss == pytest.approx(-loglik / n, rel=1e-12)
+    assert grad == pytest.approx(-float(xj @ st) / n, rel=1e-10)
+    h = 1e-5
+    numeric = (along(eta + h * xj, xj)[1] - along(eta - h * xj, xj)[1]) / (2 * h)
+    assert curv == pytest.approx(numeric, rel=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_mcp_scad_path_is_stationary(kind):
+    """Every converged MCP/SCAD solution on the pbc path satisfies the first-order
+    conditions of the penalized objective, so keeping the current value when no
+    candidate lowers the objective does not stop the solver early."""
+    cols = ["age", "edema", "bili", "albumin", "protime", "stage"]
+    data = pd.read_csv(FIXTURES_DIR / "cmprsk_pbc_data.csv")
+    x = data[cols].to_numpy(dtype=float)
+    x = (x - x.mean(0)) / x.std(0)
+    time = data["time"].to_numpy(dtype=float)
+    event = data["event"].to_numpy(dtype=int)
+    n = len(time)
+    m = PenalizedFineGrayRegression(penalty=kind, standardize=False, max_iter=20000, tol=1e-10).fit(
+        x, time=time, event=event
+    )
+    assert m.converged_path_.all()
+    cg, et, g_e, g_s = ipcw(time, event)
+    gamma = _PROX[kind][1]
+    for li, lam in enumerate(m.lambdas_):
+        b = m.coef_path_[:, li]
+        st = _psh_working(x @ b, risk_sets(time, event, cg, et, g_e, g_s))[0]
+        grad = x.T @ st / n
+        nz = b != 0.0
+        t = np.abs(b[nz])
+        if kind == "mcp":
+            dp = np.maximum(lam - t / gamma, 0.0)
+        else:
+            dp = np.where(t <= lam, lam, np.maximum(gamma * lam - t, 0.0) / (gamma - 1.0))
+        np.testing.assert_allclose(grad[nz], dp * np.sign(b[nz]), atol=1e-7)
+        assert np.all(np.abs(grad[~nz]) <= lam + 1e-9)
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +591,8 @@ def test_kkt_conditions_at_lasso_solution():
     beta = m.coef_path_[:, li]
 
     n = x.shape[0]
-    cengroup = np.zeros(n, dtype=np.int64)
-    et = _build_event_time_grid(time, event, 1)
-    g_e = _km_censoring_left_limit(time, event, cengroup, et)
-    g_s = _km_censoring_left_limit(time, event, cengroup, time)[:, 0]
-    st, _w, _ll, _ls = _psh_working(x @ beta, time, event, cengroup, 1, 1, et, g_e, g_s)
+    cengroup, et, g_e, g_s = ipcw(time, event)
+    st, _w, _ll, _ls = _psh_working(x @ beta, risk_sets(time, event, cengroup, et, g_e, g_s))
     grad = (x.T @ st) / n  # gradient of the (1/n)-scaled partial log-likelihood
 
     active = np.abs(beta) > 1e-8
@@ -242,7 +673,6 @@ def _mcp_pen_val(beta: float, lam: float, gamma: float) -> float:
 
 
 def _penalised_objective(beta_vec, x_std, time, event, lam, penalty, gamma):
-    from comprisk.fine_gray import _build_event_time_grid, _km_censoring_left_limit
     from comprisk.penalized_fine_gray import _psh_working
 
     n = len(time)
@@ -251,7 +681,7 @@ def _penalised_objective(beta_vec, x_std, time, event, lam, penalty, gamma):
     cg = np.zeros(n, dtype=np.int64)
     g_evt = _km_censoring_left_limit(time, event, cg, event_times)
     g_subj = _km_censoring_left_limit(time, event, cg, time)[:, 0]
-    res = _psh_working(eta, time, event, cg, 1, 1, event_times, g_evt, g_subj)
+    res = _psh_working(eta, risk_sets(time, event, cg, event_times, g_evt, g_subj))
     pen = _scad_pen_val if penalty == "scad" else _mcp_pen_val
     return -float(res[2]) / n + sum(pen(b, lam, gamma) for b in beta_vec)
 
@@ -328,10 +758,82 @@ def test_cv_selects_lambda_and_orders_min_within_1se():
     assert m.coef_[0] > 0 and m.coef_[1] < 0
 
 
+def _brute_force_fg_loglik(time, event, x, beta):
+    """Weighted Fine-Gray log partial likelihood by direct risk-set sums.
+
+    One censoring stratum, distinct times, cause 1. The censoring survival is
+    the Kaplan-Meier estimate from these data, evaluated just before a time.
+    """
+
+    def g_before(at):
+        cens = time[(event == 0) & (time < at)]
+        return np.prod([1.0 - 1.0 / np.sum(time >= c) for c in cens])
+
+    eta = x @ beta
+    total = 0.0
+    for i in np.flatnonzero(event == 1):
+        w = (time >= time[i]).astype(float)
+        for j in np.flatnonzero((time < time[i]) & (event == 2)):
+            w[j] = g_before(time[i]) / g_before(time[j])
+        total += eta[i] - np.log(w @ np.exp(eta))
+    return total
+
+
+def test_cv_deviance_is_verweij_van_houwelingen():
+    """pyOpenSci #340, round 3: fold k scores b_{-k} by l(b_{-k}) - l_{-k}(b_{-k})
+    (Verweij & van Houwelingen 1993), not by its events' terms on the full risk
+    sets. On the reviewer's fixture the two pick lambda 0.30 and 0.10."""
+    time = np.arange(1.0, 11.0)
+    event = np.array([1, 2, 0, 1, 0, 1, 2, 1, 0, 1])
+    x = np.array(
+        [[2, 0], [-1, 2], [0, -1], [1, -1], [-2, 0], [0, 1], [2, -2], [-1, 1], [0, 2], [1, 0]],
+        dtype=float,
+    )
+    grid = np.array([0.3, 0.1, 0.02])
+    settings = dict(
+        penalty="elasticnet", l1_ratio=0.4, standardize=False, lambdas=grid, max_iter=5000, tol=1e-9
+    )
+    m = PenalizedFineGrayRegression(**settings, cv=3, cv_random_state=11).fit(
+        x, time=time, event=event
+    )
+    # The package's fold assignment.
+    fold = np.tile(np.arange(3), 4)[:10]
+    np.random.default_rng(11).shuffle(fold)
+    expected = np.zeros(grid.size)
+    for k in range(3):
+        train = fold != k
+        fit = PenalizedFineGrayRegression(**settings).fit(
+            x[train], time=time[train], event=event[train]
+        )
+        for li, beta in enumerate(fit.coef_path_.T):
+            full = _brute_force_fg_loglik(time, event, x, beta)
+            minus_k = _brute_force_fg_loglik(time[train], event[train], x[train], beta)
+            expected[li] += -2.0 * (full - minus_k)
+    np.testing.assert_allclose(m.cv_deviance_, expected, rtol=1e-10)
+    # The reviewer's independent computation.
+    np.testing.assert_allclose(m.cv_deviance_, [24.434000, 25.214200, 25.478588], atol=1e-6)
+    assert m.lambda_min_ == 0.3
+
+
 def test_cv_requires_integer_at_least_two():
     x, time, event = _toy_cr(n=120)
     with pytest.raises(ValueError, match="cv must be"):
         PenalizedFineGrayRegression(cv=1).fit(x, time=time, event=event)
+
+
+def test_cv_cannot_exceed_number_of_subjects():
+    """pyOpenSci #340 review: with more folds than subjects the empty folds
+    scored 0 and counted as valid, which changed cv_deviance_se_."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(10, 2))
+    time = np.arange(1.0, 11.0)
+    event = np.array([1, 0, 2, 1, 0, 1, 2, 0, 1, 0])
+    with pytest.raises(ValueError, match="exceeds the number of subjects"):
+        PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=11).fit(X, time, event)
+    est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=10, cv_random_state=0).fit(
+        X, time, event
+    )
+    assert est.cv_n_valid_folds_ == 10  # one subject per fold; every training part has events
 
 
 def test_parallel_cv_matches_serial():
@@ -472,7 +974,7 @@ def test_no_cause_events_raises():
 
 def test_mismatched_lengths_raise():
     x, time, event = _toy_cr(n=120)
-    with pytest.raises(ValueError, match="time/event length"):
+    with pytest.raises(ValueError, match="length"):
         PenalizedFineGrayRegression().fit(x, time=time[:-1], event=event)
 
 
@@ -554,30 +1056,53 @@ def test_elastic_net_standard_errors_are_continuous_in_the_mixing_parameter():
     np.testing.assert_allclose(near.se_, ridge.se_, rtol=1e-4)
 
 
-def test_cv_with_no_valid_fold_raises():
-    """One cause-1 event: no fold has events on both sides, so no lambda can be selected."""
+def test_cv_fold_without_held_out_events_is_scored():
+    """pyOpenSci #340: one cause-1 event and two folds. 0.11.0 raised because no
+    fold had events on both sides. Under Verweij & van Houwelingen the fold
+    without the event is scored (its training part has it); the fold holding
+    the event cannot be fitted without it and is skipped."""
     rng = np.random.default_rng(0)
     X = rng.normal(size=(10, 2))
     time = np.arange(1.0, 11.0)
     event = np.zeros(10, dtype=int)
     event[3], event[6] = 1, 2
-    est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1, 0.02], cv=2, cv_random_state=0)
+    with pytest.warns(UserWarning, match="1 of 2 cross-validation folds.*one remaining fold"):
+        est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1, 0.02], cv=2, cv_random_state=0).fit(
+            X, time, event
+        )
+    assert est.cv_n_valid_folds_ == 1
+    assert np.all(np.isfinite(est.cv_deviance_))
+    assert np.all(np.isnan(est.cv_deviance_se_)) and est.lambda_1se_ is None
+
+
+def test_cv_with_no_valid_fold_raises(monkeypatch):
+    """When no fold can be scored, fit raises rather than pick a lambda."""
+    X, time, event = _cr_data(n=60, seed=1)
+    nan = np.full(2, np.nan)
+    monkeypatch.setattr(
+        PenalizedFineGrayRegression,
+        "_cross_validate",
+        lambda self, *a: (nan, nan, 3, 0, 0, 0, 2),
+    )
+    est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=3, cv_random_state=0)
     with pytest.raises(ValueError, match="could not score any lambda"):
         est.fit(X, time, event)
 
 
-def test_cv_skips_invalid_folds_and_reports_them():
-    """Two cause-1 events over three folds: at most two folds are valid, the
-    deviance sums over the valid ones only, and the count is reported."""
+def test_cv_skips_only_folds_without_training_events():
+    """All cause-1 events in one fold: that fold cannot be fitted without them and
+    is skipped. The other two have no held-out events and are still scored."""
     X, time, event = _cr_data(n=60, seed=1)
-    keep = np.flatnonzero(event == 1)[:2]
+    k = 3
+    fold_of = np.tile(np.arange(k), 60 // k + 1)[:60]  # the package's assignment
+    np.random.default_rng(0).shuffle(fold_of)
     event = np.where(event == 1, 0, event)
-    event[keep] = 1
+    event[np.flatnonzero(fold_of == 0)[:4]] = 1
     with pytest.warns(UserWarning, match="1 of 3 cross-validation folds"):
-        est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=3, cv_random_state=0).fit(
+        est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=k, cv_random_state=0).fit(
             X, time, event
         )
-    assert est.cv_n_valid_folds_ == 2  # the fold holding neither event is skipped
+    assert est.cv_n_valid_folds_ == 2
     assert np.all(np.isfinite(est.cv_deviance_)) and np.all(np.isfinite(est.cv_deviance_se_))
 
 
@@ -654,3 +1179,948 @@ def test_unpenalized_fit_keeps_every_coefficient_in_the_sandwich(penalty):
     ).fit(X, time, event)
     fg = FineGrayRegression().fit(X, time, event)
     np.testing.assert_allclose(m.se_, fg.se_, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Separation: MCP/SCAD with no finite minimizer (pyOpenSci #340 follow-up)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_mcp_scad_separation_is_not_reported_as_converged(kind):
+    """x = 1 for four subjects who all have the target event: on the flat tail of
+    the penalty the partial likelihood keeps improving as the coefficient grows,
+    so there is no finite minimizer. The fit used to stop at 18.87 with a zero
+    standard error and converged_ True."""
+    x, time, event = separation_data()
+    x = x[:, None]
+    with pytest.warns(ConvergenceWarning, match="no finite minimizer"):
+        m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.04], max_iter=30).fit(
+            x, time, event
+        )
+    assert not m.converged_ and not m.converged_path_[0]
+    assert np.isnan(m.se_).all()
+    # The L1 penalty grows without bound, so LASSO still has a finite minimizer.
+    lasso = PenalizedFineGrayRegression(penalty="lasso", lambdas=[0.04]).fit(x, time, event)
+    assert lasso.converged_ and np.all(np.isfinite(lasso.se_)) and np.all(lasso.se_ > 0)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_separation_with_a_large_lambda_selects_zero(kind):
+    """Under the same separation a large enough lambda makes zero the minimizer:
+    the tail's limiting objective (loss limit plus the flat penalty) is higher."""
+    x, time, event = separation_data()
+    x = x[:, None]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m = PenalizedFineGrayRegression(penalty=kind, lambdas=[5.0]).fit(x, time, event)
+    assert m.converged_ and m.coef_[0] == 0.0
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_separation_with_a_ridge_part_has_a_finite_minimizer(kind):
+    """With l1_ratio < 1 the ridge part grows on the tail, so the coefficient is
+    finite, converged, and has a standard error."""
+    x, time, event = separation_data()
+    x = x[:, None]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m = PenalizedFineGrayRegression(penalty=kind, l1_ratio=0.5, lambdas=[0.04]).fit(
+            x, time, event
+        )
+    assert m.converged_ and 0.0 < m.coef_[0] < 10.0
+    assert np.isfinite(m.se_[0]) and m.se_[0] > 0.0
+
+
+def test_separation_limit_of_the_partial_likelihood():
+    """tail_limit recognizes separation from the risk sets (each event subject has
+    the largest covariate in its risk set, some risk set a smaller one) and
+    returns the loss's limit, which the loss approaches from above."""
+
+    x, time, event = separation_data()
+    n = len(time)
+    cg, et, g_e, g_s = ipcw(time, event)
+    along = risk_sets(time, event, cg, et, g_e, g_s).along
+    eta = np.zeros(n)
+    limit = along.tail_limit(eta, x, 1.0)
+    assert along.tail_limit(eta, x, -1.0) is None  # the other way the loss grows
+    losses = [along(eta + t * x, x)[0] for t in (1.0, 5.0, 20.0)]
+    assert losses[0] > losses[1] > losses[2] >= limit
+    # events 1-4 at times 1-4: risk sets {4 - k + 1 ones, 8 zeros} ... limit = sum log(#ones)
+    expected = -sum(-np.log(4 - k) for k in range(4)) / n
+    assert limit == pytest.approx(expected, rel=1e-12)
+
+
+def _separated_group_data():
+    # An example: 12 of 80 subjects form a group with target
+    # events or censoring only, so the group effect has no finite estimate.
+    rng = np.random.default_rng(3)
+    n = 80
+    time = np.arange(1.0, n + 1)
+    rng.shuffle(time)
+    grp = (np.arange(n) < 12).astype(float)
+    event = np.where(rng.uniform(size=n) < 0.5, 2, 0)
+    event[grp == 1] = np.where(rng.uniform(size=12) < 0.5, 1, 0)
+    return np.c_[grp, rng.normal(size=n)], time, event
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_mcp_scad_separation_on_the_automatic_path(kind):
+    """Default settings used to report coef 37.6 with SE 3.3e7 and every lambda
+    converged. The working curvature of the coordinate descent does not see the
+    likelihood flatten, so a closed-form step onto the flat tail of a separated
+    coordinate is checked on the partial likelihood itself."""
+    X, time, event = _separated_group_data()
+    with pytest.warns(ConvergenceWarning, match="no finite minimizer"):
+        m = PenalizedFineGrayRegression(penalty=kind).fit(X, time=time, event=event)
+    bad = ~m.converged_path_
+    assert bad.any()
+    assert np.isnan(m.se_path_[:, bad]).all() and np.isnan(m.bic_path_[bad]).all()
+    assert m.converged_ and not bad[m.lambda_index_]  # BIC selects a finite estimate
+    assert np.all(np.abs(m.coef_) < 10.0)
+    # Cross-validation does not score training fits without a finite estimate.
+    # Here one fold is separated at every lambda, so no lambda can be scored on
+    # all folds, and fit says so (the fold is not dropped: which folds rank the
+    # lambdas must not depend on the grid).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        with pytest.raises(ValueError, match="no finite estimate \\(separation"):
+            PenalizedFineGrayRegression(penalty=kind, cv=3, cv_random_state=0).fit(
+                X, time=time, event=event
+            )
+
+
+def test_cv_error_names_separation_in_a_fold():
+    """In one fold of the 40-subject example the only remaining x = 1 subject is a
+    target event, so every SCAD training fit is separated. That fold is not
+    dropped (an earlier candidate of this release skipped it, which made the
+    valid folds depend on the grid), so no lambda can be scored, and the error
+    names separation, not missing events or max_iter."""
+    n = 40
+    x = np.zeros(n)
+    x[[0, -1]] = 1.0
+    time = np.arange(1.0, n + 1)
+    event = np.array([1, 1] + [2] * (n - 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        with pytest.raises(ValueError, match="no finite estimate \\(separation") as err:
+            PenalizedFineGrayRegression(
+                penalty="scad", standardize=False, cv=5, cv_random_state=0, n_lambda=30
+            ).fit(x[:, None], time, event)
+    assert "max_iter" not in str(err.value) and "have no cause" not in str(err.value)
+
+
+# ---------------------------------------------------------------------------
+# Risk-set sums offset by the risk-set members only (pyOpenSci #340 follow-up)
+# ---------------------------------------------------------------------------
+
+
+def test_subject_outside_every_risk_set_does_not_underflow_the_sums():
+    """A subject censored before the first target event enters no risk set, so its
+    linear predictor cannot change the partial likelihood. Offsetting the sums by
+    the largest linear predictor overall underflowed them when that subject's was
+    large (covariate 1000), and the CV scores became NaN."""
+    rng = np.random.default_rng(4)
+    n = 18
+    x = rng.normal(size=(n, 2))
+    time = np.arange(1.0, n + 1)
+    event = np.array([0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 2])
+    cg, et, g_e, g_s = ipcw(time, event)
+    eta = x @ np.array([0.3, -0.2])
+    reference = _psh_working(eta, risk_sets(time, event, cg, et, g_e, g_s))
+    eta[0] = 1000.0 * 0.3  # subject 0 is censored at time 1, before any target event
+    shifted = _psh_working(eta, risk_sets(time, event, cg, et, g_e, g_s))
+    assert shifted is not None
+    assert shifted[2] == pytest.approx(reference[2], rel=1e-12)
+    np.testing.assert_allclose(shifted[0][1:], reference[0][1:], rtol=1e-10, atol=1e-14)
+
+    x[0, 0] = 1000.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        m = PenalizedFineGrayRegression(
+            penalty="lasso",
+            lambdas=[0.3, 0.1, 0.03, 0.01],
+            cv=3,
+            cv_random_state=0,
+            standardize=False,
+        ).fit(x, time, event)
+    assert m.cv_n_valid_folds_ == 3 and np.all(np.isfinite(m.cv_deviance_))
+    assert m.converged_path_.all()
+
+
+def _outside_subject_data(value):
+    # Subject 0 is censored at time 1, before the first target event, so it
+    # enters no risk set and its covariate cannot change the partial likelihood.
+    rng = np.random.default_rng(4)
+    n = 18
+    x = rng.normal(size=(n, 2))
+    x[0, 0] = value
+    time = np.arange(1.0, n + 1)
+    event = np.array([0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 2])
+    return x, time, event
+
+
+_CONVEX = [("lasso", {}), ("elasticnet", {"l1_ratio": 0.5}), ("ridge", {})]
+
+
+@pytest.mark.parametrize("kind, kw", _CONVEX)
+def test_subject_outside_every_risk_set_does_not_move_the_path(kind, kw):
+    """The columns were centred at their mean over all subjects. With subject 0's
+    covariate at 1000 the centre was far from every risk set, the quadratic
+    approximation stepped far off, and the LASSO deviance rose from 34 to 92
+    with converged_path_ False from the second lambda. The centre is now the
+    mean over the subjects that enter a risk set."""
+    fits = [
+        PenalizedFineGrayRegression(
+            penalty=kind, lambdas=[0.3, 0.1, 0.03, 0.01], standardize=False, **kw
+        ).fit(*_outside_subject_data(v))
+        for v in (0.0, 1000.0)
+    ]
+    a, b = fits
+    assert a.converged_path_.all() and b.converged_path_.all()
+    np.testing.assert_array_equal(a.n_iter_path_, b.n_iter_path_)
+    np.testing.assert_allclose(b.coef_path_, a.coef_path_, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(b.deviance_path_, a.deviance_path_, rtol=1e-12)
+
+
+@pytest.mark.parametrize("kind, kw", _CONVEX)
+def test_path_descends_with_standardization(kind, kw):
+    """With standardization subject 0 changes the column scale, so the penalty
+    and the path differ from the covariate at 0. Each lambda still ends at a
+    penalized objective no higher than at zero or at its warm start."""
+    from comprisk.penalized_fine_gray import _Penalty
+
+    x, time, event = _outside_subject_data(1000.0)
+    m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.3, 0.1, 0.03, 0.01], **kw).fit(
+        x, time, event
+    )
+    n = len(time)
+    alpha = 0.0 if kind == "ridge" else kw.get("l1_ratio", 1.0)
+    pen = _Penalty("lasso", alpha, np.nan)
+    b_std = m.coef_path_ * x.std(axis=0)[:, None]
+
+    def objective(dev, b, lam):
+        return dev / (2 * n) + sum(pen.value(c, lam * alpha, lam * (1 - alpha)) for c in b)
+
+    assert m.converged_path_.all()
+    for k, lam in enumerate(m.lambdas_):
+        final = objective(m.deviance_path_[k], b_std[:, k], lam)
+        assert final <= objective(m.null_deviance_, np.zeros(2), lam) + 1e-12
+        if k:
+            warm = objective(m.deviance_path_[k - 1], b_std[:, k - 1], lam)
+            assert final <= warm + 1e-12
+
+
+@pytest.mark.parametrize("kind, kw", _CONVEX)
+def test_a_sweep_that_raises_the_objective_is_redone_exactly(kind, kw, monkeypatch):
+    """With the old centre (over all subjects) the closed-form sweep raises the
+    penalized objective. Such a sweep is undone and the lambda continues with
+    exact minimization along each coordinate, so the path still converges to
+    the one with the covariate at 0."""
+    from dataclasses import replace
+
+    import comprisk.penalized_fine_gray as pfg
+    from comprisk._risk_sets import _shift_centre
+
+    plain = pfg._standardize
+
+    def over_everyone(x, scale_columns, ctx):
+        everyone = np.ones(x.shape[0], dtype=bool)
+        return plain(
+            x, scale_columns, replace(ctx, members=everyone, centre=_shift_centre(x, everyone))
+        )
+
+    monkeypatch.setattr(pfg, "_standardize", over_everyone)
+    est = dict(penalty=kind, lambdas=[0.3, 0.1, 0.03, 0.01], standardize=False, **kw)
+    a = PenalizedFineGrayRegression(**est).fit(*_outside_subject_data(0.0))
+    b = PenalizedFineGrayRegression(**est).fit(*_outside_subject_data(1000.0))
+    assert b.converged_path_.all()
+    np.testing.assert_allclose(b.coef_path_, a.coef_path_, rtol=0, atol=1e-4)
+    np.testing.assert_allclose(b.deviance_path_, a.deviance_path_, rtol=1e-6)
+
+
+def test_psh_working_with_risk_sets_far_apart():
+    x, time, event = far_apart_data()
+    eta = x * np.log(4.0)
+    cg = np.zeros(len(time), dtype=np.int64)
+    res = _psh_working(
+        eta, risk_sets(time, event, cg, np.array([1.0, 2.0]), np.ones((2, 1)), np.ones(21))
+    )
+    expected = oracle_loglik(np.log(4.0), x, time, event)
+    assert res is not None and res[2] == pytest.approx(expected, rel=1e-12)  # -28.029875
+
+
+@pytest.mark.parametrize("lam, expected", [(1e-4, 1.3844782230), (0.05, 0.8824919409)])
+def test_ridge_with_risk_sets_far_apart(lam, expected):
+    """Reference values from an independent log-sum-exp computation. The single
+    offset made the sums underflow, and the diagonal working curvature (about
+    300 times the exact one here) made the steps crawl."""
+    x, time, event = far_apart_data()
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[lam], standardize=False, max_iter=1000, tol=1e-12
+    ).fit(x[:, None], time, event)
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_, [expected], atol=1e-8)
+    cif = m.predict_cumulative_incidence(np.array([[2000.0], [0.0]]), times=[0.0, 1.0, 2.0])
+    assert np.all(np.isfinite(cif)) and cif[0, 0] == 0.0 and cif[0, 2] == pytest.approx(1.0)
+
+
+def test_cv_with_risk_sets_far_apart():
+    x, time, event = far_apart_data()
+    m = PenalizedFineGrayRegression(
+        penalty="ridge",
+        lambdas=[0.05, 1e-4],
+        standardize=False,
+        max_iter=1000,
+        tol=1e-12,
+        cv=3,
+        cv_random_state=5,
+    ).fit(x[:, None], time, event)
+    np.testing.assert_allclose(m.cv_deviance_, [73.08005819, 73.01099760], atol=1e-7)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_separation_at_every_lambda(kind):
+    """With every lambda separated there is nothing finite to select: BIC and SEs
+    are NaN everywhere, lambda_ is the largest and fit says so."""
+    x, time, event = separation_data()
+    x = x[:, None]
+    with pytest.warns(ConvergenceWarning, match="at every lambda"):
+        m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.04, 0.03, 0.02]).fit(
+            x, time, event
+        )
+    assert np.isnan(m.bic_path_).all() and np.isnan(m.se_path_).all()
+    assert not m.converged_path_.any() and not m.converged_
+    assert m.lambda_ == 0.04
+
+
+# ---------------------------------------------------------------------------
+# Separation follow-ups (pyOpenSci #340 follow-up)
+# ---------------------------------------------------------------------------
+
+
+def _tied_separation_data():
+    # 50 subjects: 20 target events at time 2 (x = 1), 30 censored at 7 (x = 0).
+    event = np.r_[np.ones(20, int), np.zeros(30, int)]
+    time = np.r_[np.full(20, 2.0), np.full(30, 7.0)]
+    return event.astype(float)[:, None], time, event
+
+
+def test_mcp_zero_is_checked_against_the_separated_tail():
+    """The working curvature (0.392) is above MCP's bound, so the closed form
+    returned zero and the fit reported a converged zero, although the flat tail
+    has a lower objective (limit 1.5358 < 1.5648 at zero)."""
+    x, time, event = _tied_separation_data()
+    with pytest.warns(ConvergenceWarning, match="no finite minimizer"):
+        m = PenalizedFineGrayRegression(penalty="mcp", lambdas=[0.5], tol=1e-9).fit(x, time, event)
+    assert not m.converged_ and np.isnan(m.se_[0])
+    # The automatic path starts where zero is the minimizer: the tail limit
+    # (q log(d) + gamma lambda^2 / 2) is not below the objective at zero.
+    with pytest.warns(ConvergenceWarning):
+        auto = PenalizedFineGrayRegression(penalty="mcp", n_lambda=6, tol=1e-9).fit(x, time, event)
+    lam_max = auto.lambdas_[0]
+    assert auto.converged_path_[0] and auto.coef_path_[0, 0] == 0.0
+    loss0 = -20 / 50 * (0.0 - np.log(50.0))  # every risk set is everyone, eta = 0
+    tail = 20 / 50 * np.log(20.0) + 2.7 * lam_max**2 / 2
+    assert tail >= loss0 - 1e-12
+    assert auto.lambda_ == lam_max
+
+
+def test_cv_does_not_select_a_lambda_without_a_finite_full_data_estimate():
+    """Both training folds fit 0.36, but the full-data fit there has no finite
+    minimizer: cross-validation used to select it."""
+    fold = np.tile([0, 1], 10)
+    np.random.default_rng(71).shuffle(fold)
+    event = np.zeros(20, dtype=int)
+    event[np.flatnonzero(fold == 0)[:1]] = 1
+    event[np.flatnonzero(fold == 1)[:7]] = 1
+    x = (1.75 * event)[:, None]
+    with pytest.warns(ConvergenceWarning):
+        m = PenalizedFineGrayRegression(
+            penalty="scad",
+            standardize=False,
+            lambdas=[1.6, 0.36, 0.004],
+            tol=1e-8,
+            cv=2,
+            cv_random_state=71,
+        ).fit(x, np.ones(20), event)
+    assert m.converged_path_.tolist() == [True, False, False]
+    assert np.isfinite(m.cv_deviance_[1])  # the fold score is kept as a diagnostic
+    assert m.cv_deviance_[1] < m.cv_deviance_[0]
+    assert m.lambda_min_ == m.lambda_1se_ == m.lambda_ == 1.6 and m.converged_
+
+
+def _joint_separation_data(seed=42):
+    # An example: target events are the subjects with the largest
+    # z1 - z2, but neither z1 nor z2 alone separates them.
+    rng = np.random.default_rng(seed)
+    n, k = 50, 15
+    z1, z2 = rng.normal(size=n) * 2, rng.normal(size=n) * 2
+    order = np.argsort(-(z1 - z2))
+    time, event = np.empty(n), np.empty(n, int)
+    time[order[:k]] = np.arange(1, k + 1)
+    event[order[:k]] = 1
+    rest = order[k:]
+    time[rest] = rng.integers(3, 25, rest.size)
+    event[rest] = rng.choice([0, 2], rest.size)
+    return np.column_stack([z1, z2]), time, event, rng.integers(0, 2, n)
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_joint_separation_is_detected_along_the_fitted_direction(kind):
+    """Coefficients of about +-275 used to be selected by BIC with converged_
+    True; the check along X @ coef flags those lambdas."""
+    X, time, event, cg = _joint_separation_data()
+    with pytest.warns(ConvergenceWarning, match="no finite minimizer"):
+        m = PenalizedFineGrayRegression(penalty=kind, n_lambda=20).fit(X, time, event, cengroup=cg)
+    bad = ~m.converged_path_
+    assert bad.any() and np.isnan(m.bic_path_[bad]).all()
+    assert m.converged_ and np.all(np.abs(m.coef_) < 10.0)
+
+
+def test_joint_separation_fit_is_reproducible():
+    """Pins a joint-separation path (another seed of the example above): the
+    fitted-direction check runs on every sweep after _CHECK_AFTER, and checking
+    less often changed the coefficients, standard errors and BIC at this
+    lambda. It reaches max_iter there, so it is kept in the path for diagnosis
+    but not selected (lambda = 0.0196 was BIC's choice until 0.12.0; since the
+    steps inside MCP's flat tail are closed-form again, that lambda is found
+    separated and three smaller ones reach max_iter; the last but two is pinned)."""
+    X, time, event, cg = _joint_separation_data(seed=37)
+    with (
+        pytest.warns(ConvergenceWarning, match="no finite minimizer"),
+        pytest.warns(ConvergenceWarning, match="did not converge"),
+    ):
+        m = PenalizedFineGrayRegression(penalty="mcp", n_lambda=20).fit(X, time, event, cengroup=cg)
+    at = np.flatnonzero(np.isclose(m.lambdas_, 0.000741665475261548, rtol=1e-12, atol=0.0))
+    assert at.size == 1 and not m.converged_path_[at[0]] and m.n_iter_path_[at[0]] == 1000
+    np.testing.assert_allclose(
+        m.coef_path_[:, at[0]], [14.443234337946887, -14.336528839443634], rtol=1e-9
+    )
+    np.testing.assert_allclose(
+        m.se_path_[:, at[0]], [8.325506039488229, 8.296401127862044], rtol=1e-9
+    )
+    np.testing.assert_allclose(m.bic_path_[at], [15.229087051899725], rtol=1e-9)
+    assert m.lambda_ != m.lambdas_[at[0]] and m.converged_
+
+
+@pytest.mark.parametrize("cv", [None, 3])
+def test_selection_considers_only_converged_fits(cv):
+    """On the seed-37 joint-separation data the lambdas that are neither
+    converged nor flagged depend on the column order (0.0196 and 0.249 reach
+    max_iter in one order each), and BIC selected them. Selection now considers
+    only converged fits: both orders select 0.358442, with zero coefficients,
+    by BIC; 3-fold CV raises in both orders, for the same reason."""
+    X, time, event, cg = _joint_separation_data(seed=37)
+    if cv is not None:
+        # One 3-fold training part is separated at every lambda, so CV can
+        # score none (that fold is not dropped, or the grid would decide the
+        # folds): both column orders raise, with the same reason.
+        msgs = []
+        for cols in ([0, 1], [1, 0]):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ConvergenceWarning)
+                with pytest.raises(ValueError, match="separation in that fold") as err:
+                    PenalizedFineGrayRegression(
+                        penalty="mcp", n_lambda=20, cv=cv, cv_random_state=1
+                    ).fit(X[:, cols], time, event, cengroup=cg)
+            msgs.append(str(err.value))
+        assert msgs[0] == msgs[1]
+        return
+    fits = []
+    for cols in ([0, 1], [1, 0]):
+        with pytest.warns(ConvergenceWarning, match="not selected"):
+            m = PenalizedFineGrayRegression(
+                penalty="mcp", n_lambda=20, cv=cv, cv_random_state=1
+            ).fit(X[:, cols], time, event, cengroup=cg)
+        assert m.converged_ and m.converged_path_[m.lambda_index_]
+        fits.append(m)
+    a, b = fits
+    assert a.lambda_ == b.lambda_ == pytest.approx(0.3584417502296225, rel=1e-12)
+    assert np.all(a.coef_ == 0.0) and np.all(b.coef_ == 0.0)
+    np.testing.assert_array_equal(a.converged_path_, b.converged_path_)
+    if cv is not None:
+        assert a.lambda_min_ == b.lambda_min_ == a.lambda_
+
+
+def test_no_converged_lambda_warns_to_increase_max_iter():
+    """With no converged lambda there is nothing to select: lambda_ is the
+    largest, converged_ is False and the warning says to increase max_iter. A
+    single lambda keeps the usual warning."""
+    x, time, event = _toy_cr(n=200, seed=7)
+    with pytest.warns(
+        ConvergenceWarning,
+        match="converged at no lambda.*reached max_iter=1: increase it and refit",
+    ):
+        m = PenalizedFineGrayRegression(lambdas=[0.01, 0.001], max_iter=1).fit(x, time, event)
+    assert not m.converged_ and m.lambda_index_ == 0
+    with pytest.warns(ConvergenceWarning, match="did not converge in 1 iterations"):
+        one = PenalizedFineGrayRegression(lambdas=[0.001], max_iter=1).fit(x, time, event)
+    assert not one.converged_
+
+
+def _order_case(kind):
+    # An example: x0 is largest for every target event's subject (a
+    # coefficient on its own has no finite minimizer), x1 is not, and at the
+    # small lambda a finite point with x1 alone beats every divergent sequence.
+    if kind == "mcp":
+        n, top, failures, lam = 80, 48, 24, 0.285
+        x = np.column_stack(
+            [
+                np.r_[np.full(top, 2.35), np.zeros(n - top)],
+                np.r_[np.zeros(top), np.full(30, -200.0), 1.0, 1.0],
+            ]
+        )
+        flat = 2.7 * lam**2 / 2
+        lambdas, expected = [110.0, lam], 0.02410752
+    else:
+        n, top, failures, lam = 200, 188, 64, 0.089
+        x = np.column_stack(
+            [
+                np.r_[np.full(top, 4.6), np.zeros(n - top)],
+                np.r_[np.zeros(top), np.full(10, -2000.0), 0.01, 0.01],
+            ]
+        )
+        flat = (3.7 + 1.0) * lam**2 / 2
+        lambdas, expected = [1000.0, lam], 0.00296782
+    event = np.r_[np.ones(failures, dtype=int), np.zeros(n - failures, dtype=int)]
+    time = np.where(event == 1, 2.0, 4.0)
+    # every target event at one time with everyone at risk, x0 largest for the
+    # top subjects only: the loss tends to (failures / n) log(top) as b0 -> inf
+    bound = failures / n * np.log(top) + flat
+    return x, time, event, lam, lambdas, expected, bound
+
+
+@pytest.mark.parametrize("kind", ["mcp", "scad"])
+def test_separated_coordinate_mid_sweep_does_not_decide_the_fit(kind):
+    """With x0 updated first its flat tail beats zero while x1 is still zero, and
+    the whole lambda used to be reported as having no finite minimizer (NaN SE
+    and BIC, not selected). Reversing the columns gave a converged fit. The
+    check is now made at the fitted point, where x1 has moved."""
+    x, time, event, lam, lambdas, expected, bound = _order_case(kind)
+    fits = []
+    for cols in ([0, 1], [1, 0]):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            m = PenalizedFineGrayRegression(
+                penalty=kind, standardize=False, lambdas=lambdas, tol=1e-10, max_iter=2000
+            ).fit(x[:, cols], time, event)
+        assert m.converged_path_.all() and m.lambda_ == lam
+        assert np.all(np.isfinite(m.bic_path_))
+        coef = m.coef_[np.argsort(cols)]
+        np.testing.assert_allclose(coef, [0.0, expected], atol=1e-7)
+        assert m.se_[np.argsort(cols)][1] > 0.0
+        fits.append((coef, m.bic_path_))
+    np.testing.assert_allclose(fits[0][0], fits[1][0], rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(fits[0][1], fits[1][1], rtol=1e-12)
+    # the fit is below every divergent sequence: a finite minimizer exists
+    n, failures = len(time), int(event.sum())
+    eta = x @ fits[0][0]
+    loss = failures / n * (np.logaddexp.reduce(eta) - eta[0])
+    b = fits[0][0][1]  # below lambda: MCP's lam b - b^2 / (2 gamma), SCAD's linear piece
+    penalty = lam * b - b * b / (2 * 2.7) if kind == "mcp" else lam * b
+    assert b < lam and loss + penalty < bound
+
+
+def test_extreme_baseline_does_not_raise_on_overflow():
+    """A risk set of subjects with very negative linear predictors makes the
+    ordinary-scale baseline hazard overflow; the fit and predictions keep the
+    log scale and do not raise under np.errstate(over="raise")."""
+    rng = np.random.default_rng(32741)
+    xs, ts, es, gs = [], [], [], []
+    for block, level in enumerate([1120.0, -130.0, -1360.0]):
+        for g in range(2):
+            t = np.repeat(np.arange(1.0, 10.0), 4)
+            e = np.tile([1, 1, 0, 2], 9)
+            xs.extend(level + rng.normal(0.0, 0.55, t.size) + 0.55 * (e == 1))
+            ts.extend(20 * block + t)
+            es.extend(e)
+            gs.extend(np.full(t.size, 2 * block + g))
+    x, time, event, cg = np.array(xs)[:, None], np.array(ts), np.array(es), np.array(gs)
+    rows = np.array([[1120.0], [-1360.0]])
+    with np.errstate(over="raise"):
+        fg = FineGrayRegression(gtol=1e-8, max_iter=100).fit(x, time, event, cengroup=cg)
+        pfg = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.003], standardize=False).fit(
+            x, time, event, cengroup=cg
+        )
+        assert np.isinf(fg._state.baseline_hazard_increments).any()  # the extreme case
+        for model in (fg, pfg):
+            cif = model.predict_cumulative_incidence(rows, times=[0.0, 5.0, 59.0])
+            assert np.all((cif >= 0.0) & (cif <= 1.0)) and cif[0, 0] == 0.0
+    assert fg.converged_ and fg.coef_[0] == pytest.approx(0.89338943, abs=1e-6)
+
+
+@pytest.mark.parametrize("offset", [-600.0, -300.0])
+def test_prediction_where_only_the_product_overflows(offset):
+    """The cumulative baseline hazard (log about 658) and exp(x'b) for a new
+    subject (log about 110) are each finite, but their product overflows: the
+    prediction takes the log path and does not raise."""
+    x, time, event = two_group_data()
+    x = x[:, None] + offset
+    with np.errstate(over="raise"):
+        for model in fg_and_ridge():
+            model.fit(x, time, event)
+            high = model.predict_cumulative_incidence(np.array([[100.0]]), times=[1.0])
+            low = model.predict_cumulative_incidence(np.array([[offset]]), times=[1.0])
+            assert high[0, 0] == 1.0
+            # x = offset: log Lambda_0(1) + eta = log(5/20) at beta = log 3, ridge close to it
+            assert low[0, 0] == pytest.approx(0.2212, abs=2e-3)
+    np.testing.assert_allclose(model.coef_, [np.log(3.0)], atol=2e-3)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["fine_gray", "ridge"])
+def test_prediction_of_a_row_does_not_depend_on_the_batch(index):
+    """A small cumulative hazard keeps its precision (-expm1), and the choice
+    between the direct product and the log path is made entry by entry: x = -40
+    alone used to give 0 and 2.06e-20 next to x = 1000."""
+    x, time, event = two_group_data()
+    m = fg_and_ridge()[index].fit(x[:, None], time, event)
+    alone = m.predict_cumulative_incidence(np.array([[-40.0]]), times=[1.0])
+    batch = m.predict_cumulative_incidence(np.array([[-40.0], [1000.0]]), times=[1.0])
+    np.testing.assert_array_equal(alone[0], batch[0])
+    expected = np.exp(m._state.baseline_log_cum_hazard[0] - 40.0 * m.coef_[0])  # about 2e-20
+    assert alone[0, 0] == pytest.approx(expected, rel=1e-12) and batch[1, 0] == 1.0
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["fine_gray", "ridge"])
+def test_fit_and_prediction_do_not_depend_on_a_shift_of_x(index):
+    """The partial likelihood does not change when x is shifted; the baseline
+    hazard scales by exp(-b * shift). Shifts of +645, +700 and -700 used to
+    overflow or divide by zero while building the baseline."""
+    x, time, event = two_group_data()
+    rows = np.array([[0.0], [1.0], [-40.0]])
+    ref = fg_and_ridge()[index].fit(x[:, None], time, event)
+    ref_cif = ref.predict_cumulative_incidence(rows, times=[0.5, 1.0, 2.0])
+    for shift in (645.0, 700.0, -700.0):
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            m = fg_and_ridge()[index].fit((x + shift)[:, None], time, event)
+            cif = m.predict_cumulative_incidence(rows + shift, times=[0.5, 1.0, 2.0])
+        np.testing.assert_allclose(m.coef_, ref.coef_, rtol=1e-10)
+        np.testing.assert_allclose(cif, ref_cif, rtol=1e-9, atol=1e-12)
+
+
+def test_cv_warns_when_a_valid_fold_cannot_score_some_lambdas():
+    """Every full-data SCAD fit converges and both folds are valid, but one
+    fold's training fit has no finite estimate below the largest lambda
+    (separation there). Those lambdas have no CV deviance; this was silent."""
+    rng = np.random.default_rng(207)
+    n = 30
+    X = rng.normal(size=(n, 2))
+    time = rng.exponential(1, n).round(2) + 0.01
+    event = rng.choice([0, 1, 2], n, p=[0.3, 0.5, 0.2])
+    X[np.argsort(time)[: n // 3], 0] += 3  # early subjects have high x: near separation
+    est = PenalizedFineGrayRegression(
+        penalty="scad", lambdas=[0.3, 0.1, 0.03, 0.01, 0.003], cv=2, cv_random_state=207
+    )
+    with pytest.warns(UserWarning, match="at 4 of 5 lambdas the training fit of a valid fold"):
+        est.fit(X, time, event)
+    assert est.converged_path_.all() and est.cv_n_valid_folds_ == 2
+    assert np.isfinite(est.cv_deviance_[0]) and np.isnan(est.cv_deviance_[1:]).all()
+    assert est.lambda_min_ == 0.3
+
+
+def test_a_competing_subject_with_zero_weight_does_not_move_the_centre():
+    """A censoring stratum ends before the first target event, so its
+    competing-event subject has IPCW weight 0 in every risk set. It still
+    counted towards the centre; with its covariate at 1e10 the ridge
+    coefficient converged to -0.0141 instead of -0.0380."""
+    rng = np.random.default_rng(11)
+    n = 40
+    x = rng.normal(size=(n, 1))
+    time = np.round(rng.uniform(2.0, 10.0, n), 1)
+    event = rng.choice([0, 1, 1, 2], n)
+    g = np.zeros(n, dtype=int)
+    time[:2], event[:2], g[:2] = (0.5, 0.8), (2, 0), 1
+    est = dict(penalty="ridge", lambdas=[0.05], standardize=False)
+    ref = PenalizedFineGrayRegression(**est).fit(x, time, event, cengroup=g)
+    x[0, 0] = 1e10
+    m = PenalizedFineGrayRegression(**est).fit(x, time, event, cengroup=g)
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_, ref.coef_, rtol=1e-8)
+
+
+@pytest.mark.parametrize("penalty", ["ridge", "lasso", "elasticnet"])
+def test_separation_at_lambda_zero_is_not_selected(penalty):
+    """At lambda = 0 there is no penalty, and every target event's subject has
+    the largest covariate in its risk set: the likelihood keeps improving as
+    the coefficient grows. Ridge, lasso and elastic net selected lambda = 0
+    by BIC and CV with converged_ True, a coefficient of 12.8 and an SE of
+    2.6e7, without a warning (MCP/SCAD found it)."""
+    x = np.array([2, 2, 2, 2, -1, -1, -1, -1, -1.0])[:, None]
+    time = [1, 2, 2, 4, 5, 6, 7, 8, 8]
+    event = [1, 1, 0, 1, 2, 0, 2, 0, 0]
+    kw = dict(penalty=penalty, lambdas=[0.08, 0.0], standardize=False, max_iter=500, tol=1e-9)
+    for cv in (None, 3):
+        with pytest.warns(ConvergenceWarning, match="no finite minimizer"):
+            m = PenalizedFineGrayRegression(**kw, cv=cv, cv_random_state=16).fit(x, time, event)
+        assert m.lambda_ == 0.08 and m.converged_
+        assert not m.converged_path_[1] and np.isnan(m.bic_path_[1])
+        assert np.isnan(m.se_path_[:, 1]).all()
+
+
+def test_cv_and_predictions_do_not_depend_on_a_covariate_shift():
+    """Shifting the covariates by constants (exactly, so X + c - c == X) does
+    not change the model. Cross-validation scored and predict_cumulative_incidence
+    used X @ coef_ on the scale of X, so a shift of (2**42, -2**43) moved the
+    selected lambda from 0.048 to 0.105 and one of (2**49, -2**50) a CIF from
+    0.2913 to 0.3240. Both now use X minus the centre of columns far from zero."""
+    rng = np.random.default_rng(65537)
+    time = np.r_[0.0, 0.0, np.repeat(np.arange(1.0, 15.0), 5), 0.0, 0.0, 2.0, 3.0]
+    event = np.r_[1, 0, np.tile([1, 2, 1, 0, 0], 14), 2, 0, 0, 2]
+    group = np.r_[7, 7, np.tile([10, 10, 7, 7, 7], 14), 91, 91, 91, 91]
+    main = rng.integers(-6, 7, (70, 2)).astype(float) / 4
+    main[event[2:72] == 1] += [1.5, -0.75]
+    main[event[2:72] == 2, 1] -= 0.5
+    x = np.vstack(
+        ([2.75, -0.5], [-1.0, 1.25], main, [[0.25, -0.75], [-0.5, 0.5], [1.5, 0.0], [0.0, 0.75]])
+    )
+    kw = dict(penalty="ridge", standardize=False, tol=1e-10, max_iter=300)
+    shift = np.array([2.0**42, -(2.0**43)])
+    ref = PenalizedFineGrayRegression(
+        **kw, lambdas=[0.5, 0.19, 0.105, 0.048, 0.025], cv=4, cv_random_state=26
+    )
+    m = clone(ref).fit(x + shift, time, event, cengroup=group)
+    ref.fit(x, time, event, cengroup=group)
+    np.testing.assert_allclose(m.cv_deviance_, ref.cv_deviance_, rtol=1e-12)
+    assert m.lambda_min_ == ref.lambda_min_ == 0.048
+    x[0, 0] = 3e6
+    shift = np.array([2.0**49, -(2.0**50)])
+    q = np.array([[0.0, 0.0], [1.5, -0.75], [-1.0, 2.0]])
+    times = [0.5, 3.0, 8.0, 13.0]
+    ref = PenalizedFineGrayRegression(**kw, lambdas=[0.075]).fit(x, time, event, cengroup=group)
+    m = PenalizedFineGrayRegression(**kw, lambdas=[0.075]).fit(
+        x + shift, time, event, cengroup=group
+    )
+    np.testing.assert_allclose(
+        pickle.loads(pickle.dumps(m)).predict_cumulative_incidence(q + shift, times),
+        ref.predict_cumulative_incidence(q, times),
+        rtol=1e-10,
+    )
+
+
+def test_a_failed_refit_leaves_the_earlier_fit():
+    """When cross-validation can score no lambda, fit raises. It had already
+    set coef_path_, the CV results and the other path attributes, so they
+    came from the failed fit while coef_ and converged_ were the earlier
+    fit's."""
+    x = np.array([0.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0])[:, None]
+    t = np.arange(7.0)
+    e = np.r_[1, np.zeros(6, dtype=int)]
+    m = PenalizedFineGrayRegression(penalty="lasso", lambdas=[0.01], standardize=False)
+    rng = np.random.default_rng(3)
+    m.fit(rng.normal(size=(30, 1)), rng.exponential(1.0, 30), rng.choice([0, 1, 2], 30))
+    before = {k: np.copy(v) for k, v in vars(m).items() if k.endswith("_")}
+    m.set_params(lambdas=[0.01, 0.004], max_iter=1, tol=1e-10, cv=7, cv_random_state=13)
+    with pytest.raises(ValueError, match="could not score any lambda"):
+        m.fit(x, t, e)
+    after = {k: v for k, v in vars(m).items() if k.endswith("_")}
+    assert before.keys() == after.keys()
+    for k, v in before.items():
+        np.testing.assert_array_equal(after[k], v, err_msg=k)
+
+
+def test_standardization_does_not_depend_on_a_covariate_shift():
+    """standardize=True took the mean and standard deviation of X itself. A
+    0/(1/512) column shifted by 2**42 (exactly) changed its standard deviation
+    from 0.4496 to 0.5303 spacings, and so the ridge coefficient and CV
+    deviance. Columns far from zero now have their median subtracted first."""
+    rng = np.random.default_rng(2871)
+    z = rng.binomial(1, 0.28, 96).astype(float)
+    event = rng.choice([0, 1, 2], z.size, p=[0.2, 0.6, 0.2])
+    time = np.round(rng.exponential(np.exp(-z)), 1)
+    x = z[:, None] / 512
+    kw = dict(penalty="ridge", lambdas=[0.08], cv=4, cv_random_state=16, tol=1e-10, max_iter=500)
+    shift = 2.0**42
+    assert np.array_equal((x + shift) - shift, x)
+    ref = PenalizedFineGrayRegression(**kw).fit(x, time, event)
+    m = PenalizedFineGrayRegression(**kw).fit(x + shift, time, event)
+    np.testing.assert_allclose(m.coef_, ref.coef_, rtol=1e-12)
+    np.testing.assert_allclose(m.cv_deviance_, ref.cv_deviance_, rtol=1e-12)
+    q = np.array([[0.0], [1 / 512]])
+    np.testing.assert_allclose(
+        m.predict_cumulative_incidence(q + shift, [0.1, 0.6, 2.0]),
+        ref.predict_cumulative_incidence(q, [0.1, 0.6, 2.0]),
+        rtol=1e-12,
+    )
+
+
+def test_a_refit_failing_on_a_warning_or_error_leaves_the_earlier_fit():
+    """A refit that raised in cross-validation still replaced
+    feature_names_in_, and one whose ConvergenceWarning was turned into an
+    error left new coefficients with the old baseline (old CIF moved by 0.45).
+    All fitted attributes, names included, are now set after the warnings."""
+    rng = np.random.default_rng(48613)
+    x = pd.DataFrame(rng.normal(size=(60, 1)), columns=["original"])
+    t = rng.exponential(1.0, 60)
+    e = np.resize([0, 1, 2, 1], 60)
+
+    def state(m):
+        return {k: pickle.dumps(v) for k, v in vars(m).items() if k.endswith("_") or k == "_state"}
+
+    m = PenalizedFineGrayRegression(penalty="lasso", lambdas=[0.01], standardize=False)
+    before = state(m.fit(x, t, e))
+    m.set_params(lambdas=[0.01, 0.004], max_iter=1, tol=1e-10, cv=7, cv_random_state=13)
+    new_x = pd.DataFrame({"replacement": [0.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0]})
+    with pytest.raises(ValueError, match="could not score any lambda"):
+        m.fit(new_x, np.arange(7.0), [1, 0, 0, 0, 0, 0, 0])
+    assert state(m) == before
+
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[0.08, 0.0], standardize=False, tol=1e-9, max_iter=500
+    ).fit(x.to_numpy(), t, e)
+    before = state(m)
+    xs = np.array([2.0, 2.0, 2.0, 2.0, -1.0, -1.0, -1.0, -1.0, -1.0])[:, None]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        with pytest.raises(ConvergenceWarning):
+            m.fit(xs, [1, 2, 2, 4, 5, 6, 7, 8, 8], [1, 1, 0, 1, 2, 0, 2, 0, 0])
+    assert state(m) == before
+
+
+def test_one_far_subject_does_not_switch_off_the_centring():
+    """A subject censored before any event, at x = 2**57, inflated the column
+    variance, so after an exact shift of 2**51 the column was not centred:
+    CV selected 0.15 instead of 0.03 and a CIF moved from 0.1798 to 0.2000,
+    all with converged_ True. FineGrayRegression and CauseSpecificCox lost
+    convergence on the same data. The centring test now also uses the median
+    absolute deviation, which one far value cannot move."""
+    from comprisk import CauseSpecificCox
+
+    x = np.array([2.0**57, 3, -4, -2, 4, 2, -4, 1, 0, 0])[:, None]
+    t = [0, 1, 1, 2, 3, 3, 3, 4, 5, 6]
+    e = [0, 1, 2, 0, 1, 0, 2, 1, 0, 1]
+    kw = dict(penalty="ridge", standardize=False, tol=1e-9, max_iter=600)
+    shift = 2.0**51
+    assert np.array_equal((x + shift) - shift, x)
+    fits = []
+    for s in (0.0, shift):
+        cv = PenalizedFineGrayRegression(**kw, lambdas=[0.15, 0.03, 0.007], cv=3, cv_random_state=5)
+        fixed = PenalizedFineGrayRegression(**kw, lambdas=[0.01])
+        fits.append(
+            (
+                cv.fit(x + s, t, e),
+                fixed.fit(x + s, t, e).predict_cumulative_incidence([[s]], [4]).item(),
+                FineGrayRegression().fit(x + s, t, e),
+                CauseSpecificCox().fit(x + s, t, e),
+            )
+        )
+    (cv0, cif0, fg0, cs0), (cv1, cif1, fg1, cs1) = fits
+    assert cv1.converged_ and cv1.lambda_ == cv0.lambda_ == 0.03
+    np.testing.assert_allclose(cv1.cv_deviance_, cv0.cv_deviance_, rtol=1e-10)
+    np.testing.assert_allclose(cif1, cif0, rtol=1e-10)
+    for a, b in ((fg0, fg1), (cs0, cs1)):
+        assert b.converged_
+        np.testing.assert_allclose(b.coef_, a.coef_, rtol=1e-8)
+
+
+def test_subjects_outside_every_risk_set_do_not_move_the_centre():
+    """Twelve subjects censored at time 0 enter no risk set. With their
+    covariates at 2**57 + 32 j, the median-absolute-deviation test centred the
+    column near them, the other subjects' integer differences vanished in the
+    subtraction, FineGrayRegression and CauseSpecificCox reported a singular
+    information matrix and ridge returned coefficient 0 (CIF 0.379 for 0.189)
+    with converged_ True. The centre now comes from subjects in a risk set."""
+    from comprisk import CauseSpecificCox
+
+    main = np.array([3.0, -4.0, -2.0, 4.0, 2.0, -4.0, 1.0, 0.0, 0.0])
+    t = np.r_[np.zeros(12), [1, 1, 2, 3, 3, 3, 4, 5, 6]]
+    e = np.r_[np.zeros(12, int), [1, 2, 0, 1, 0, 2, 1, 0, 1]]
+    results = []
+    for extra in (np.zeros(12), 2.0**57 + 32.0 * np.arange(12)):
+        x = np.r_[extra, main][:, None]
+        pf = PenalizedFineGrayRegression(
+            penalty="ridge", lambdas=[0.01], standardize=False, max_iter=600, tol=1e-9
+        ).fit(x, t, e)
+        results.append(
+            (
+                FineGrayRegression().fit(x, t, e).coef_,
+                CauseSpecificCox().fit(x, t, e).coef_,
+                pf.coef_,
+                pf.predict_cumulative_incidence([[0.0]], [4]).item(),
+            )
+        )
+    for a, b in zip(*results, strict=True):
+        np.testing.assert_allclose(b, a, rtol=1e-8)
+
+
+@pytest.mark.parametrize("robust_se", [True, False])
+def test_subjects_outside_every_risk_set_do_not_move_the_stable_sums(robust_se):
+    """The stable risk-set sums and the robust-SE residuals took their
+    reference from every subject. With a target event at x = 1e5 (which forces
+    the stable sums) and 26 subjects censored before any event at 2**57 + 32 j,
+    FG and Cox reported a singular information matrix and ridge returned
+    beta 148.5 with CIF 3e-65. Their reference now comes from subjects in a
+    risk set, as for the centring."""
+    from comprisk import CauseSpecificCox
+
+    x0 = np.r_[100_000.0, np.ones(8), np.zeros(2), np.ones(2), np.zeros(8)]
+    t = np.r_[np.zeros(26), 1.0, np.repeat([2.0, 3.0], 10)]
+    e = np.r_[np.zeros(26, int), 1, np.ones(10, int), np.zeros(10, int)]
+    results = []
+    for extra in (np.zeros(26), 2.0**57 + 32.0 * np.arange(26)):
+        x = np.r_[extra, x0][:, None]
+        fg = FineGrayRegression(robust_se=robust_se, max_iter=200).fit(x, t, e)
+        cs = CauseSpecificCox(max_iter=200).fit(x, t, e)
+        pf = PenalizedFineGrayRegression(
+            penalty="ridge", lambdas=[0.01], max_iter=500, standardize=False
+        ).fit(x, t, e)
+        assert fg.converged_ and cs.converged_ and pf.converged_
+        results.append(
+            (
+                fg.coef_,
+                fg.se_,
+                cs.coef_,
+                cs.se_,
+                pf.coef_,
+                pf.predict_cumulative_incidence([[0.5]], [2]),
+            )
+        )
+    for a, b in zip(*results, strict=True):
+        np.testing.assert_allclose(b, a, rtol=1e-8)
+
+
+def test_cv_with_two_valid_folds_warns_that_the_se_rests_on_two_values():
+    """One target event and cv=3: the fold holding it has no training events
+    and is skipped; the CV standard error then comes from two folds."""
+    rng = np.random.default_rng(4)
+    n = 30
+    X = rng.normal(size=(n, 2))
+    time = rng.uniform(1, 10, n)
+    event = rng.choice([0, 2], size=n)
+    event[0] = 1
+    est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=3, cv_random_state=0)
+    with pytest.warns(UserWarning, match="rests on two values"):
+        est.fit(X, time, event)
+    assert est.cv_n_valid_folds_ == 2
+
+
+def test_closed_form_zero_above_the_bound_is_checked_on_the_objective():
+    """Pre-release check: one binary covariate (90 of 100 exposed), 39 exposed and
+    1 unexposed target events on day 1. Above the curvature bound the closed
+    form returned 0, a stationary point of the quadratic approximation, while
+    the unpenalized estimate log(13/3) on the penalty's flat part has a lower
+    objective (cmprsk::crr gives the same estimate)."""
+    x = np.repeat([1.0, 0.0], [90, 10])
+    t = np.full(x.size, 2.0)
+    e = np.resize([0, 2], x.size)
+    rows = np.r_[np.arange(39), 90]
+    t[rows], e[rows] = 1.0, 1
+    m = PenalizedFineGrayRegression(penalty="mcp", lambdas=[0.101], tol=1e-10).fit(x[:, None], t, e)
+    assert m.converged_path_[0]
+    assert m.coef_[0] == pytest.approx(np.log(13 / 3), rel=1e-6)
+
+
+def test_nonzero_closed_form_point_is_checked_before_convergence():
+    """Pre-release check: 24 of 35 exposed, 13 exposed and 1 unexposed target
+    events on day 2. The closed-form steps settled at 0.0195 (a stationary
+    point of the local model, also in 0.11.0) while the unpenalized estimate
+    1.785 on MCP's flat part has a lower objective; convergence now needs an
+    exact sweep that moves no coefficient by more than tol."""
+    x = np.repeat([1.0, 0.0], [24, 11])[:, None]
+    t = np.full(35, 4.0)
+    e = np.resize([2, 0], 35)
+    rows = np.r_[np.arange(13), 24]
+    t[rows], e[rows] = 2.0, 1
+    m = PenalizedFineGrayRegression(penalty="mcp", lambdas=[0.209], tol=1e-9).fit(x, t, e)
+    assert m.converged_path_[0]
+    assert m.coef_[0] == pytest.approx(np.log(13 * 11 / 24), rel=1e-6)

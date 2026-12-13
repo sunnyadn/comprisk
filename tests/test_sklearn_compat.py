@@ -437,7 +437,11 @@ def test_penalized_cv_warns_once_not_per_fold():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         est.fit(X, time, event)
-    assert sum(issubclass(w.category, ConvergenceWarning) for w in caught) == 1
+    # one warning about the folds (not one per fold), one about the full-data path
+    conv = [str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning)]
+    assert sum("training fit of a valid fold" in m for m in conv) == 1
+    assert sum("converged at no lambda" in m for m in conv) == 1
+    assert len(conv) == 2
 
 
 @pytest.mark.parametrize(
@@ -483,3 +487,152 @@ def test_regression_score_respects_cencode():
     a = FineGrayRegression().fit(X, time, event).score(X, time, event)
     b = FineGrayRegression(cencode=9).fit(X, time, recoded).score(X, time, recoded)
     assert a == pytest.approx(b, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        FineGrayRegression,
+        CauseSpecificCox,
+        lambda: PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.075], standardize=False),
+    ],
+)
+def test_score_does_not_depend_on_a_covariate_shift(make):
+    """score ranked X @ coef_ on the scale of X. After an exact shift of
+    (2**49, -2**50) two rows with distinct risks rounded to a tie, so the
+    C-index of a concordant pair fell from 1.0 to 0.5. Columns of X far from
+    zero now have their median subtracted before ranking."""
+    X, time, event = _toy_cr(n=150, p=2, seed=5)
+    X = np.round(X * 4) / 4
+    shift = np.array([2.0**49, -(2.0**50)])
+    a, b = make().fit(X, time, event), make().fit(X + shift, time, event)
+    grid = np.array([(i / 4, j / 4) for i in range(-12, 13) for j in range(-12, 13)])
+    order = np.argsort(a.predict(grid))
+    lp = a.predict(grid[order])
+    shifted = b.predict(grid[order] + shift)
+    j = np.flatnonzero((np.diff(lp) > 0) & (np.diff(shifted) <= 0))[0]
+    pair = grid[order[j : j + 2]][::-1]  # higher risk first: it has the event
+    assert np.array_equal((pair + shift) - shift, pair)
+    assert a.score(pair, [2.0, 5.0], [1, 0]) == 1.0
+    assert b.score(pair + shift, [2.0, 5.0], [1, 0]) == 1.0
+    # A third row censored at time 0 forms no comparable pair, so it must not
+    # change the score, whether its covariates are missing or far away.
+    for extra in ([np.nan, np.nan], [2.0**47, 2.0**47]):
+        rows = np.vstack([pair, extra]) + shift
+        assert b.score(rows, [2.0, 5.0, 0.0], [1, 0, 0]) == 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert b.score(pair[:0], [], []) == 0.5
+
+
+@pytest.mark.parametrize("cls", [FineGrayRegression, CauseSpecificCox])
+def test_failed_refit_leaves_earlier_fit(cls):
+    """A refit that raised replaced feature_names_in_ first, and one whose
+    ConvergenceWarning was turned into an error left new coefficients behind."""
+    import pickle
+
+    X, time, event = _toy_cr(n=80, p=2, seed=3)
+    m = cls().fit(pd.DataFrame(X, columns=["a", "b"]), time, event)
+
+    def state():
+        return {k: pickle.dumps(v) for k, v in vars(m).items() if k.endswith("_") or k == "_state"}
+
+    before = state()
+    with pytest.raises(ValueError):
+        m.fit(pd.DataFrame(X, columns=["c", "d"]), time, np.zeros_like(event))
+    assert state() == before
+    m.set_params(max_iter=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        with pytest.raises(ConvergenceWarning):
+            m.fit(pd.DataFrame(X * 3, columns=["c", "d"]), time, event)
+    assert state() == before
+
+
+def test_score_keeps_equal_risks_tied():
+    """Two rows with exactly equal risks (coefficients equal, covariates
+    swapped) form the only comparable pair, so C is 0.5. Subtracting the column
+    medians rounded them apart once a third, unpaired row moved the medians,
+    and C became 1.0. Near-equal risks are now ordered by the exact dot product."""
+    rng = np.random.default_rng(1)
+    v = rng.integers(-2, 3, (35, 2))
+    x = np.stack([v, v[:, ::-1]], axis=1).reshape(-1, 2).astype(float)
+    t = np.repeat(rng.integers(1, 9, len(v)), 2).astype(float)
+    e = np.repeat(rng.choice([0, 1, 2], len(v)), 2)
+    m = FineGrayRegression().fit(x, t, e)
+    assert m.coef_[0] == m.coef_[1] != 0
+    q = np.array([[0.0, 1.0], [1.0, 0.0], [0.1, 0.2]])
+    assert m.score(q[:2], [1.0, 4.0], [1, 0]) == 0.5
+    assert m.score(q, [1.0, 4.0, 0.0], [1, 0, 0]) == 0.5
+
+
+def test_score_orders_rows_floating_point_cannot_separate():
+    """Rows with different rounding-error bounds: a wide interval can cover
+    several rows while two neighbouring narrow ones do not overlap. Splitting
+    groups between neighbours ordered a row whose first and third terms cancel
+    exactly below one with a quarter of its risk (C 0, exact 1). Ranks must
+    equal the ranks of the exact dot products, also for finite rows whose
+    floating-point sums overflow."""
+    from fractions import Fraction
+
+    from comprisk._sklearn_compat import _exact_linear_ranks
+
+    def exact_ranks(q, beta):
+        vals = [
+            sum(Fraction(float(a)) * Fraction(float(v)) for a, v in zip(r, beta, strict=True))
+            for r in q
+        ]
+        order = {v: i for i, v in enumerate(sorted(set(vals)))}
+        return np.asarray([order[v] for v in vals], dtype=float)
+
+    rng = np.random.default_rng(613)
+    x = rng.normal(size=(90, 3))
+    t = rng.integers(1, 18, 90).astype(float)
+    e = np.resize([1, 2, 1, 0, 2], 90)
+    m = FineGrayRegression().fit(x, t, e)
+    b = m.coef_
+    for scale in (1.0, 2.0**48):
+        for k in range(-70, -42):
+            h = np.copysign(2.0**k * scale, b[1])
+            q = np.array(
+                [[scale * b[2], h, -scale * b[0]], [0.0, h / 4, 0.0], [0.0, h / 2, 0.0]]
+                + [[0.0, 0.0, 0.0]] * 4
+            )
+            np.testing.assert_array_equal(m._concordance_risk(q), exact_ranks(q, b))
+    q = np.array([[1.7e308], [1.6e308]])
+    np.testing.assert_array_equal(_exact_linear_ranks(q, np.array([0.5])), [1.0, 0.0])
+
+
+def test_score_keeps_infinite_and_missing_rows_as_predict_does():
+    """Rows with an infinite covariate keep their infinite risk (ordered above
+    or below every finite row, as before); rows with a missing one stay NaN."""
+    from comprisk.metrics import concordance_index_cr
+
+    X, time, event = _toy_cr(n=150, p=2, seed=5)
+    m = FineGrayRegression().fit(X, time, event)
+    q = np.array([[np.inf, 0.0], [0.0, 0.0], [-np.inf, 0.0], [np.nan, 1.0], [0.5, 0.5]])
+    t, e = np.array([1.0, 2.0, 3.0, 4.0, 5.0]), np.array([1, 1, 1, 1, 0])
+    ranks = m._concordance_risk(q)
+    assert np.isnan(ranks[3]) and np.isinf(ranks[0]) and np.isinf(ranks[2])
+    assert m.score(q, t, e) == concordance_index_cr(e, t, m.predict(q))
+
+
+def test_score_and_predict_agree_on_a_zero_coefficient_column():
+    """A missing or infinite value in a column whose coefficient is 0 makes
+    ``predict`` NaN (0 * inf and 0 * NaN are NaN); ``score`` leaves that row
+    out with a warning instead of ranking it (pre-release check)."""
+    from comprisk.metrics import concordance_index_cr
+
+    X, time, event = _toy_cr(n=150, p=2, seed=5)
+    m = FineGrayRegression().fit(X, time, event)
+    m.coef_ = np.array([m.coef_[0], 0.0])
+    q = np.array([[1.0, np.inf], [0.0, np.nan], [2.0, 0.0], [-1.0, 0.0]])
+    with np.errstate(invalid="ignore"):
+        pred = m.predict(q)
+    assert np.isnan(pred[:2]).all() and np.isfinite(pred[2:]).all()
+    risk = m._concordance_risk(q)
+    assert np.isnan(risk[:2]).all() and np.isfinite(risk[2:]).all()
+    t, e = [1.0, 2.0, 3.0, 4.0], [1, 1, 1, 0]
+    with pytest.warns(UserWarning, match="2 of 4 rows have no defined risk"):
+        s = m.score(q, t, e)
+    assert s == concordance_index_cr(np.array(e[2:]), np.array(t[2:]), pred[2:])

@@ -5,9 +5,8 @@ concordance index of Wolbers et al. (2014). Every C-index in the package uses
 the same estimator: `concordance_index_cr` (unweighted), `concordance_index_uno_cr`
 (weighted), `concordance_index_ci` and `concordance_index_delta_ci` (with
 intervals), `score` on every estimator, `oob_score`, and OOB permutation
-importance. The one exception is the deprecated `weights=` argument of
-`concordance_index_uno_cr`, which keeps the 0.10 calculation until its removal
-in 0.12.0.
+importance. The `weights=` argument of `concordance_index_uno_cr`, which kept
+the 0.10 calculation, and `compute_uno_weights` were removed in 0.12.0.
 
 ## Definition
 

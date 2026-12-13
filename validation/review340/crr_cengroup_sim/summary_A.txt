@@ -1,0 +1,18 @@
+design A: 2000 replicates with all fits converged
+check: max |beta crr(cengroup) - beta comprisk| = 1.5543122344752192e-15
+
+coefficient x1 (true +0.50)
+  method                             mean b   emp SD  mean SE   SE/SD  95% cov
+  crr, cengroup (stratum-restricted)   0.5056   0.0744   0.0727 0.977±0.016 0.946±0.005
+  comprisk, cengroup (all events)    0.5056   0.0744   0.0726 0.976±0.016 0.946±0.005
+  crr, no cengroup (misspecified G)   0.4645   0.0734   0.0718 0.979±0.016 0.907±0.006
+  paired SE difference crr(cengroup) vs comprisk: mean +0.0458%, SD 0.1494%, range [-0.870%, +0.634%]
+  replicates where the two intervals disagree on coverage: 0 of 2000
+
+coefficient x2 (true -0.50)
+  method                             mean b   emp SD  mean SE   SE/SD  95% cov
+  crr, cengroup (stratum-restricted)  -0.5028   0.0790   0.0794 1.005±0.016 0.948±0.005
+  comprisk, cengroup (all events)   -0.5028   0.0790   0.0794 1.005±0.016 0.948±0.005
+  crr, no cengroup (misspecified G)  -0.5116   0.0787   0.0790 1.004±0.016 0.951±0.005
+  paired SE difference crr(cengroup) vs comprisk: mean +0.0098%, SD 0.0794%, range [-0.370%, +0.567%]
+  replicates where the two intervals disagree on coverage: 0 of 2000

@@ -98,8 +98,8 @@ the function's docstring.
   "On the C-statistics for evaluating overall adequacy of risk
   prediction procedures with censored survival data." *Statistics in
   Medicine* 30(10): 1105–1117.
-  → IPCW C-statistic principle. The per-subject weight `1/G(t^-)^2` is used
-    only by the deprecated `compute_uno_weights` / `weights=` path.
+  → IPCW C-statistic principle. The per-subject weight `1/G(t^-)^2` was used
+    only by `compute_uno_weights` / `weights=`, removed in 0.12.0.
 
 * **Wolbers, M., Blanche, P., Koller, M.T., Witteman, J.C.M., Gerds, T.A.**
   (2014). "Concordance for prognostic models with competing risks."
@@ -121,12 +121,6 @@ the function's docstring.
   linear estimators evaluated on the same subjects under the same IPCW
   weights. No additional method is introduced.
 
-* **Cole, S.R. & Hernán, M.A.** (2008). "Constructing inverse probability
-  weights for marginal structural models." *American Journal of
-  Epidemiology* 168(6): 656–664.
-  → ESS-truncation principle used by `_choose_gmin_auto` (the
-    `gmin='auto'` lower-clip selection).
-
 ### Implementation choices not from a publication
 
 * The "events-first" tie convention in the KM-of-censoring (events of
@@ -134,15 +128,6 @@ the function's docstring.
   `event == 0` is censoring) is the de-facto standard in the R `survival`
   and `prodlim` packages, but is rarely spelled out in published papers.
   Annotated inline in `_km_censoring_cr`.
-
-* The symmetric `sqrt(w_i) * sqrt(w_j)` weighting of case-vs-competing
-  pairs in the deprecated `weights=` path of `concordance_index_uno_cr`
-  was an implementation choice rather than a published formula. The
-  default path uses the Wolbers et al. (2014) weights instead.
-
-* The time-tie tolerance `_EPS_T = 1e-9` is an empirically chosen
-  IEEE-754 double-comparison threshold, defensible across the range
-  `1e-12..1e-6`. Annotated inline.
 
 ---
 

@@ -37,7 +37,22 @@ persist via pickle instead.
 Standard pickling works as always and remains the right choice for
 sklearn-ecosystem plumbing (`joblib` caching, `GridSearchCV`, model
 registries that expect pickles). Old pickles from earlier comprisk versions
-load unchanged.
+load unchanged. The reverse is not checked: a pickle written by a newer
+comprisk can load in an older one without an error and predict differently
+(a Fine-Gray model fitted by 0.12.0 on covariates far from zero predicts 0 or
+NaN cumulative incidence in 0.11.0). `.crm` files carry a format version,
+and an older comprisk refuses one it cannot read (0.11.0 refuses every
+Fine-Gray model fitted by 0.12.0), so use `.crm` to move models between
+comprisk versions.
+
+Models saved by 0.11.0 load in 0.12.0 and predict exactly as they did in
+0.11.0, errors included, and nothing warns on load. A `FineGrayRegression`,
+`PenalizedFineGrayRegression` or `CauseSpecificCox` model fitted by 0.11.0
+on a covariate far from zero relative to its spread can carry coefficients
+or standard errors off by several percent, and a Fine-Gray model can predict
+NaN cumulative incidence while reporting `converged_` True (see the 0.12.0
+changelog).
+Refit such models with 0.12.0.
 
 ## Sizes
 

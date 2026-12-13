@@ -1,13 +1,11 @@
 """Concordance-style metrics for competing-risks survival models.
 
-This module provides three public functions:
+This module provides two public functions:
 
 * :func:`concordance_index_cr` - cause-specific concordance for competing
   risks (Wolbers et al. 2014), unweighted.
 * :func:`concordance_index_uno_cr` - the same concordance weighted by the
   inverse probability of censoring (Wolbers et al. 2014, eq. 3.4).
-* :func:`compute_uno_weights` - deprecated per-subject IPCW weights for the
-  deprecated ``weights=`` argument; removed in 0.12.0.
 
 References
 ----------
@@ -19,33 +17,22 @@ Uno, H., Cai, T., Pencina, M.J., D'Agostino, R.B., Wei, L.J. (2011).
 "On the C-statistics for evaluating overall adequacy of risk prediction
 procedures with censored survival data."
 *Statistics in Medicine* 30(10): 1105-1117.
-
-Cole, S.R., Hernan, M.A. (2008). "Constructing inverse probability
-weights for marginal structural models."
-*American Journal of Epidemiology* 168(6): 656-664.
 """
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import NamedTuple
 
 import numpy as np
 from numba import njit
 
+from comprisk._validation import check_time_event
+
 __all__ = [
-    "compute_uno_weights",
     "concordance_index_cr",
     "concordance_index_uno_cr",
 ]
-
-
-# Tolerance used for time-tie and estimate-tie detection in the Uno IPCW
-# concordance. Implementation choice: any value in the range 1e-12..1e-6
-# would be defensible for IEEE-754 double comparisons; 1e-9 was chosen
-# empirically. Not from any specific publication.
-_EPS_T = 1e-9
 
 
 def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
@@ -78,7 +65,9 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
     -------
     float
         The cause-specific concordance index. Rows with a NaN estimate are
-        dropped. Returns ``0.5`` when there are no usable pairs, and also
+        dropped. ``time`` and ``event`` are checked as everywhere else: a NaN
+        in either raises ``ValueError``. Returns ``0.5`` when there are no
+        usable pairs, and also
         warns when there are no events of ``cause`` (however the causes are
         numbered).
 
@@ -98,8 +87,7 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
     event = np.asarray(event)
     time = np.asarray(time, dtype=float)
     estimate = np.asarray(estimate, dtype=float)
-    n = len(event)
-    if n == 0:
+    if event.shape == time.shape == estimate.shape == (0,):
         return 0.5
 
     c = _wolbers_cindex(time, event, estimate, cause, ipcw=False)
@@ -162,155 +150,6 @@ def _ghat_minus(t_unique: np.ndarray, G: np.ndarray, query: np.ndarray) -> np.nd
     return out
 
 
-def _choose_gmin_auto(g_event: np.ndarray, ess_frac: float, ess_min: int, eps: float) -> float:
-    """ESS-truncation lower clip for the IPCW G distribution.
-
-    Operates on the event-only G values: chooses the smallest sorted
-    ``g_sorted[k]`` at which the upper-tail effective sample size
-    ``(Σ w)^2 / Σ w^2`` (with ``w = 1 / max(g, eps)^2``) reaches the
-    target ``max(ess_min, ceil(ess_frac * d))``.
-    """
-    g = g_event[np.isfinite(g_event)]
-    d = g.size
-    if d <= 1:
-        return 0.0
-    if g.min() >= 1.0 - 1e-12:
-        return 0.0
-
-    g_sorted = np.sort(g)
-    w_desc = 1.0 / np.maximum(g_sorted, eps) ** 2
-
-    ess_target = max(ess_min, math.ceil(ess_frac * d))
-    ess_target = min(ess_target, d)
-
-    cum_w = np.concatenate(([0.0], np.cumsum(w_desc)))
-    cum_w2 = np.concatenate(([0.0], np.cumsum(w_desc * w_desc)))
-
-    # Search k = 0 ... d - ess_target inclusive: the upper-tail set
-    # g_sorted[k:] has size d - k >= ess_target.
-    for k in range(0, d - ess_target + 1):
-        sum_w = cum_w[d] - cum_w[k]
-        sum_w2 = cum_w2[d] - cum_w2[k]
-        if sum_w2 > 0:
-            ess_k = (sum_w * sum_w) / sum_w2
-            if math.isfinite(ess_k) and ess_k >= ess_target:
-                return float(g_sorted[k])
-    # Fall-through: pick the boundary k.
-    return float(g_sorted[d - ess_target])
-
-
-def compute_uno_weights(
-    time,
-    event,
-    *,
-    gmin: float | str = "auto",
-    ess_frac: float = 0.20,
-    ess_min: int = 20,
-    eps: float = 1e-12,
-    eps_keep: float | None = None,
-) -> np.ndarray:
-    """Per-observation IPCW weights using the KM censoring estimator (deprecated).
-
-    Deprecated with ``concordance_index_uno_cr(weights=)``, the only place
-    these weights were used; both will be removed in 0.12.0.
-
-    For each subject ``i`` the weight is ``1 / G(time[i]^-)^2`` (Uno,
-    2011) where ``G`` is the Kaplan-Meier estimate of the censoring
-    distribution: only ``event == 0`` is censoring, and events of any cause
-    are observed outcomes (events-first tie convention). The weights do not
-    depend on how the causes are numbered. Subjects whose left-limit ``G`` falls
-    below the chosen lower clip ``gmin`` keep the data row alive with a
-    tiny ``eps_keep`` weight rather than being silently dropped.
-
-    Parameters
-    ----------
-    time : array-like of float
-        Observed time per subject.
-    event : array-like of int
-        Event/cause code per subject. ``0`` denotes censoring.
-    gmin : float | {"auto", "none"}, default "auto"
-        Lower clip for the censoring survivor. ``"none"`` disables
-        gating; ``"auto"`` chooses an ESS-stable clip from the event-only
-        ``G`` distribution (Cole & Hernán, 2008). A non-finite or
-        negative numeric value is treated as ``0.0``.
-    ess_frac : float, default 0.20
-        Effective-sample-size fraction target for ``gmin="auto"``.
-    ess_min : int, default 20
-        Effective-sample-size minimum target for ``gmin="auto"``.
-    eps : float, default 1e-12
-        Floor used when squaring ``G`` to avoid division by zero.
-    eps_keep : float, optional
-        Weight assigned to gated-out rows. Defaults to
-        ``np.finfo(np.float64).eps``.
-
-    Returns
-    -------
-    np.ndarray
-        ``float64`` array of length ``n``.
-
-    Examples
-    --------
-    >>> import warnings
-    >>> import numpy as np
-    >>> rng = np.random.default_rng(0)
-    >>> time = rng.exponential(1.0, 200)
-    >>> event = rng.integers(0, 3, 200)  # 0 = censored, 1 and 2 = competing causes
-    >>> from comprisk import compute_uno_weights
-    >>> with warnings.catch_warnings(record=True) as caught:
-    ...     w = compute_uno_weights(time, event)
-    >>> caught[0].category.__name__, w.shape
-    ('FutureWarning', (200,))
-    """
-    warnings.warn(
-        "compute_uno_weights is deprecated and will be removed in 0.12.0: "
-        "concordance_index_uno_cr computes its own censoring weights.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    time = np.asarray(time, dtype=float)
-    event = np.asarray(event)
-    n = time.size
-    if n == 0:
-        return np.zeros(0, dtype=np.float64)
-
-    eps_keep = float(np.finfo(np.float64).eps) if eps_keep is None else float(eps_keep)
-
-    event_f = np.asarray(event, dtype=float)
-    miss = np.isnan(time) | np.isnan(event_f)
-
-    # KM survivor of censoring + left-limit at each subject's time.
-    t_unique, G_at = _km_censoring_cr(time, event)
-    G_left = _ghat_minus(t_unique, G_at, time)
-    G_gate = np.where(miss, np.nan, G_left)
-
-    # Decide gmin.
-    if isinstance(gmin, str):
-        if gmin == "none":
-            gmin_used = 0.0
-        elif gmin == "auto":
-            mask_ev = (event != 0) & ~miss
-            G_event = G_gate[mask_ev]
-            gmin_used = _choose_gmin_auto(G_event, ess_frac, ess_min, eps)
-        else:
-            raise ValueError(f"unknown gmin={gmin!r}; expected float, 'auto', or 'none'")
-    else:
-        gmin_used = float(gmin)
-        if not math.isfinite(gmin_used) or gmin_used < 0:
-            gmin_used = 0.0
-
-    w = np.zeros(n, dtype=np.float64)
-    valid = ~np.isnan(G_gate)
-    keep = valid & (G_gate >= gmin_used)
-    drop = valid & ~keep
-
-    if keep.any():
-        Gsafe = np.maximum(G_gate[keep], eps)
-        w[keep] = 1.0 / (Gsafe * Gsafe)
-    if drop.any():
-        w[drop] = eps_keep
-    return w
-
-
 # ---------------------------------------------------------------------------
 # Uno IPCW cause-specific concordance
 # ---------------------------------------------------------------------------
@@ -322,26 +161,21 @@ def concordance_index_uno_cr(
     estimate,
     *,
     cause: int,
-    weights: np.ndarray | None = None,
     tau: float | None = None,
 ) -> float:
     """Cause-specific IPCW concordance index for competing risks.
 
-    With ``weights=None`` (the default) this is the estimator of Wolbers et
-    al. (2014), eq. 3.4: the pairs of :func:`concordance_index_cr` weighted by
-    the inverse Kaplan-Meier probability of remaining uncensored, where only
-    ``event == 0`` is censoring and competing events are observed events. It
+    The estimator of Wolbers et al. (2014), eq. 3.4: the pairs of
+    :func:`concordance_index_cr` weighted by the inverse Kaplan-Meier
+    probability of remaining uncensored, where only ``event == 0`` is
+    censoring and competing events are observed events. It computes these
+    censoring weights itself from ``time`` and ``event``. It
     matches ``pec::cindex(..., cause=, cens.model="marginal")``. ``tau``
     restricts the cases to ``time <= tau``; comparators are not restricted.
     Cases whose censoring survival is 0 have no finite weight and are left
-    out with a warning. Rows with a NaN estimate, time or event are dropped.
-
-    Passing ``weights`` (per-subject IPCW weights such as
-    :func:`compute_uno_weights` returns) is deprecated. The given weights are
-    still used, with the earlier per-subject weighting: each case gets weight
-    ``w_i`` and each competing comparator ``sqrt(w_i w_j)``, and two cases at
-    the same time count as half a pair. It differs from the default only in
-    those details and emits a ``FutureWarning``; it will be removed in 0.12.0.
+    out with a warning. Rows with a NaN estimate are dropped. ``time`` and
+    ``event`` are checked as everywhere else: a NaN in either raises
+    ``ValueError``.
 
     Parameters
     ----------
@@ -350,11 +184,8 @@ def concordance_index_uno_cr(
         for the cause of interest.
     cause : int
         Cause of interest (keyword-only).
-    weights : np.ndarray, optional
-        Per-subject IPCW weights for the earlier weighting. ``None`` (default)
-        computes the Wolbers weights from ``time`` and ``event``.
     tau : float, optional
-        Truncation time for the cases (``weights=None`` only).
+        Truncation time for the cases.
 
     Returns
     -------
@@ -374,132 +205,7 @@ def concordance_index_uno_cr(
     >>> 0.0 <= c <= 1.0
     True
     """
-    if weights is None:
-        return _wolbers_cindex(time, event, estimate, cause, tau=tau, ipcw=True)
-    if tau is not None:
-        raise ValueError("tau applies only with weights=None")
-    warnings.warn(
-        "concordance_index_uno_cr(weights=...) is deprecated and will be removed in 0.12.0; "
-        "the given weights are used with the earlier per-subject weighting. Omit "
-        "weights for the Wolbers et al. (2014) estimator, which computes its own "
-        "censoring weights.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    event = np.asarray(event)
-    time = np.asarray(time, dtype=float)
-    estimate = np.asarray(estimate, dtype=float)
-    weights = np.asarray(weights, dtype=float)
-
-    keep_mask = (
-        (weights != 0)
-        & ~np.isnan(time)
-        & ~np.isnan(estimate)
-        & ~np.isnan(np.asarray(event, dtype=float))
-    )
-    t = time[keep_mask]
-    e = event[keep_mask]
-    p = estimate[keep_mask]
-    w = weights[keep_mask]
-    n = t.size
-    if n < 2:
-        return float("nan")
-
-    w1 = np.sqrt(w)
-    is_case = e == cause
-    is_cens = e == 0
-    is_comp = (e > 0) & (e != cause)
-
-    case_indices = np.flatnonzero(is_case)
-    comp_indices = np.flatnonzero(is_comp)
-
-    numer = 0.0
-    denom = 0.0
-
-    # ---- Branch A: case (i) vs comparator (j: t[j] > t[i] OR (t[j] == t[i]
-    # AND j is censored)). Self is excluded automatically (case has e!=0,
-    # so it is not in is_cens; the strict t[j] > t[i] handles the rest).
-    for i in case_indices:
-        ti = t[i]
-        pi = p[i]
-        wi = w[i]
-        mask_j = (t > ti) | ((t == ti) & is_cens)
-        if not mask_j.any():
-            continue
-        n_pairs = int(mask_j.sum())
-        denom += 2.0 * wi * n_pairs
-        p_j = p[mask_j]
-        less = int((p_j < pi).sum())
-        eq = int((p_j == pi).sum())
-        numer += 2.0 * wi * less + wi * eq
-
-    # ---- Branch B: tied case-times.
-    if case_indices.size >= 2:
-        order = np.argsort(t[case_indices], kind="stable")
-        sorted_case = case_indices[order]
-        sorted_t = t[sorted_case]
-        d_total = sorted_case.size
-        i_grp = 0
-        while i_grp < d_total:
-            j_grp = i_grp
-            while j_grp + 1 < d_total and abs(sorted_t[j_grp + 1] - sorted_t[i_grp]) <= _EPS_T:
-                j_grp += 1
-            d = j_grp - i_grp + 1
-            if d >= 2:
-                grp = sorted_case[i_grp : j_grp + 1]
-                w_grp = w[grp]
-                p_grp = p[grp]
-                sumW = float(w_grp.sum())
-
-                # Tie mass: sum over rank-tied subgroups (within this
-                # equal-time group) of (c - 1) * Σw over the subgroup.
-                p_order = np.argsort(p_grp, kind="stable")
-                sorted_p = p_grp[p_order]
-                tieMass = 0.0
-                k = 0
-                while k < d:
-                    L = k
-                    while d > L + 1 and abs(sorted_p[L + 1] - sorted_p[L]) <= _EPS_T:
-                        L += 1
-                    c = L - k + 1
-                    if c >= 2:
-                        rank_w_sum = float(w_grp[p_order[k : L + 1]].sum())
-                        tieMass += (c - 1) * rank_w_sum
-                    k = L + 1
-
-                denomTie = (d - 1) * sumW
-                denom += denomTie
-                numer += 0.5 * denomTie + 0.5 * tieMass
-            i_grp = j_grp + 1
-
-    # ---- Branch C: case (i) vs competing (j: time[j] <= time[i]).
-    # Pair contribution multiplies BOTH endpoints by sqrt(w) — i.e. the
-    # pair weight is sqrt(w_i) * sqrt(w_j), giving a symmetric form in i
-    # and j. This differs from Branch A (asymmetric, weighted by w_i
-    # alone) and is the convention used by the reference implementation
-    # we benchmark against. The form is a natural extension of Uno
-    # (2011) IPCW to the Wolbers (2009) competing-pair structure but
-    # the specific sqrt-sqrt symmetrisation is an implementation choice
-    # rather than a directly-cited published formula.
-    if comp_indices.size > 0:
-        t_comp = t[comp_indices]
-        p_comp = p[comp_indices]
-        w1_comp = w1[comp_indices]
-        for i in case_indices:
-            mask = t_comp <= t[i]
-            if not mask.any():
-                continue
-            wj1 = w1_comp[mask]
-            p_j = p_comp[mask]
-            wi1 = w1[i]
-            denom += 2.0 * wi1 * float(wj1.sum())
-            less_term = float((wj1 * (p_j < p[i])).sum())
-            eq_term = float((wj1 * (p_j == p[i])).sum())
-            numer += 2.0 * wi1 * less_term + wi1 * eq_term
-
-    if denom <= 0:
-        return float("nan")
-    return float(numer / denom)
+    return _wolbers_cindex(time, event, estimate, cause, tau=tau, ipcw=True)
 
 
 # ---------------------------------------------------------------------------
@@ -661,18 +367,24 @@ class _WolbersSetup(NamedTuple):
     w_c: np.ndarray  # 1 / G(T-): B pairs, on the case and on the competing comparator
 
 
+def _check_one_estimate_per_subject(shape: tuple, n: int) -> None:
+    """Raise unless an estimate of ``shape`` has one value for each of ``n`` subjects."""
+    if shape != (n,):
+        raise ValueError(
+            f"estimate must be 1-D with one value per subject; got shape {shape} for {n} subjects"
+        )
+
+
 def _wolbers_setup(time, event, estimate, cause, tau, ipcw) -> _WolbersSetup:
-    """Drop rows with a NaN estimate, time or event, then build the censoring weights,
-    score ranks and time order. No case is usable when fewer than two rows remain."""
-    time = np.asarray(time, dtype=np.float64)
-    event = np.asarray(event)
+    """Validate ``time`` and ``event`` (a NaN raises, as in every other entry point),
+    drop rows with a NaN estimate, then build the censoring weights, score ranks
+    and time order. No case is usable when fewer than two rows remain."""
+    time, event = check_time_event(time, event)
     est = np.asarray(estimate, dtype=np.float64)
-    keep = ~np.isnan(est) & ~np.isnan(time)
-    if event.dtype.kind == "f":  # only float codes can be missing
-        keep &= ~np.isnan(event)
-    # Integer codes stay integers: a round trip through float64 would merge
-    # codes above 2**53.
-    t, e, est = time[keep], event[keep].astype(np.int64), est[keep]
+    _check_one_estimate_per_subject(est.shape, time.shape[0])
+    keep = ~np.isnan(est)
+    t, e = time[keep], event[keep]
+    est = est[keep]
     if ipcw:
         tu, G = _km_censoring_cr(t, e)
         gm = _ghat_minus(tu, G, t)
@@ -722,7 +434,8 @@ def _wolbers_cindex(
     ``event == 0`` is censoring: ``1 / (G(T_i-) G(T_i))`` for the first kind of
     pair and ``1 / (G(T_i-) G(T_j-))`` for the second. Matches
     ``pec::cindex(..., cause=, cens.model="marginal")``. Rows with a NaN
-    estimate are dropped. Returns NaN when no pair is usable.
+    estimate are dropped (a NaN time or event raises). Returns NaN when no
+    pair is usable.
     """
     s = _wolbers_setup(time, event, estimate, cause, tau, ipcw)
     if not s.is_case.any():

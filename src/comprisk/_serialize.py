@@ -11,7 +11,15 @@ import numpy as np
 
 from comprisk._tree_flat import FlatTree
 
-FORMAT_VERSION = 1
+# The newest format this version reads. The version is set by how the model
+# predicts, not by its data: a FineGrayRegression fitted by this version
+# predicts from its log baseline, which 0.11.0 ignores (it would read such a
+# file and predict differently), so it is written as version 2, which 0.11.0
+# refuses, or as version 3 when the log baseline is kept as offset and
+# remainder (linear predictors too large for one float), which readers that
+# would predict from the rounded log baseline refuse. A model loaded from a
+# 0.11.0 file still predicts as 0.11.0 did and is written as version 1.
+FORMAT_VERSION = 3
 _TREE_STATE_VERSION = 2  # the FlatTree.__getstate__ layout this container encodes
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)  # fixed timestamp -> deterministic bytes
 
@@ -56,6 +64,28 @@ _FG_STATE_ARRAY_FIELDS = (
     "G_at_event_times",
     "baseline_times",
     "baseline_hazard_increments",
+    "baseline_log_cum_hazard",
+    "x_centre",
+    "baseline_log_cum_hazard_offset",
+    "baseline_log_cum_hazard_rel",
+    "baseline_offset_x",
+    "baseline_offset_at",
+    "var_information",
+    "var_score_factor",
+    "var_shift",
+)
+# Fields a file written by an earlier version, or a fit that centred nothing
+# or kept no offset and remainder, may not have (None on load).
+_FG_STATE_OPTIONAL = (
+    "baseline_log_cum_hazard",
+    "x_centre",
+    "baseline_log_cum_hazard_offset",
+    "baseline_log_cum_hazard_rel",
+    "baseline_offset_x",
+    "baseline_offset_at",
+    "var_information",
+    "var_score_factor",
+    "var_shift",
 )
 
 
@@ -103,9 +133,9 @@ def _jsonable_params(estimator) -> dict:
     return {k: (v.tolist() if isinstance(v, np.ndarray) else _py(v)) for k, v in params.items()}
 
 
-def _base_meta(estimator, cls: str, scalar_attrs: tuple[str, ...]) -> dict:
+def _base_meta(estimator, cls: str, scalar_attrs: tuple[str, ...], version: int = 1) -> dict:
     return {
-        "format_version": FORMAT_VERSION,
+        "format_version": version,
         "comprisk_version": _comprisk_version(),
         "class": cls,
         "params": _jsonable_params(estimator),
@@ -246,11 +276,18 @@ def _save_fine_gray(model, zf: zipfile.ZipFile) -> None:
     from sklearn.utils.validation import check_is_fitted
 
     check_is_fitted(model, "coef_")
-    _write_meta(zf, _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS))
+    state = model._state
+    if state.prediction == "0.11.0":
+        version = 1
+    else:
+        version = 3 if state.baseline_log_cum_hazard_offset is not None else 2
+    _write_meta(zf, _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS, version))
     for attr in _FG_ARRAY_ATTRS:
         _write_array(zf, attr, np.asarray(getattr(model, attr)))
     for field in _FG_STATE_ARRAY_FIELDS:
-        _write_array(zf, f"state_{field}", getattr(model._state, field))
+        value = getattr(model._state, field, None)
+        if value is not None:
+            _write_array(zf, f"state_{field}", value)
 
 
 def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
@@ -263,9 +300,16 @@ def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
         model.feature_names_in_ = np.asarray(meta["feature_names_in"], dtype=object)
     for attr in _FG_ARRAY_ATTRS:
         setattr(model, attr, _read_array(zf, attr))
-    model._state = _FGState(
-        **{field: _read_array(zf, f"state_{field}") for field in _FG_STATE_ARRAY_FIELDS}
-    )
+    present = set(zf.namelist())
+    arrays = {
+        field: _read_optional(zf, f"state_{field}", present)
+        if field in _FG_STATE_OPTIONAL
+        else _read_array(zf, f"state_{field}")
+        for field in _FG_STATE_ARRAY_FIELDS
+    }
+    # An archive written by 0.11.0 has no log baseline: it predicts as 0.11.0 did.
+    legacy = arrays["baseline_log_cum_hazard"] is None
+    model._state = _FGState(**arrays, prediction="0.11.0" if legacy else "log")
     return model
 
 

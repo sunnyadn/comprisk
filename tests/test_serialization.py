@@ -274,7 +274,9 @@ def test_fg_state_fields_match_dataclass() -> None:
     from comprisk._serialize import _FG_STATE_ARRAY_FIELDS
     from comprisk.fine_gray import _FGState
 
-    assert tuple(f.name for f in dataclasses.fields(_FGState)) == _FG_STATE_ARRAY_FIELDS
+    # ``prediction`` is not an array: the loader sets it from the archive.
+    fields = tuple(f.name for f in dataclasses.fields(_FGState) if f.name != "prediction")
+    assert fields == _FG_STATE_ARRAY_FIELDS
 
 
 def test_tree_without_leaf_n_falls_back_to_first_at_risk(tmp_path) -> None:

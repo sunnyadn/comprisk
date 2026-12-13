@@ -38,6 +38,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import chi2
 
+from comprisk._validation import check_time_event
+
 __all__ = ["GrayTestResult", "gray_test"]
 
 
@@ -87,7 +89,7 @@ def _coerce_inputs(
     event), the integer group index ``group_idx in {0, ..., K-1}``, and
     ``K``.
     """
-    time = np.asarray(time, dtype=np.float64).ravel()
+    time = np.asarray(time).ravel()
     event = np.asarray(event).ravel()
     group = np.asarray(group).ravel()
     if not (time.size == event.size == group.size):
@@ -95,6 +97,7 @@ def _coerce_inputs(
             "time, event, and group must have the same length; "
             f"got {time.size}, {event.size}, {group.size}"
         )
+    time, event = check_time_event(time, event)
     if time.size == 0:
         raise ValueError("inputs are empty")
 
@@ -200,7 +203,8 @@ def gray_test(
     ------
     ValueError
         If inputs have inconsistent lengths, are empty, or fewer than
-        2 distinct groups are present.
+        2 distinct groups are present; if a time is negative or not finite;
+        or if an event code is negative or not a whole number.
 
     References
     ----------

@@ -25,7 +25,12 @@ from comprisk._sklearn_compat import (
 )
 from comprisk._time_grid import coarsen_time_grid, fit_time_grid
 from comprisk._tree import build_tree, predict_tree, predict_tree_chf
-from comprisk._validation import check_inputs, record_feature_names, validate_predict_X
+from comprisk._validation import (
+    check_inputs,
+    check_time_event,
+    record_feature_names,
+    validate_predict_X,
+)
 from comprisk.metrics import concordance_index_cr
 
 DEFAULT_SPLIT_NTIME = 10
@@ -1027,6 +1032,7 @@ class CompetingRiskForest(BaseEstimator):
                 "y_eval must be a structured array with 'time' and 'event' fields; "
                 "see CompetingRiskForest.compute_importance docstring."
             )
+        check_time_event(y_arr["time"], y_arr["event"])
         feature_names = self._importance_feature_names()
         df = _compute_importance_impl(
             self,

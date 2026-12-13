@@ -626,3 +626,21 @@ def test_score_cr_brier_at_the_last_time_when_nobody_is_still_followed():
     res = score_cr({"m": pred}, time, event, np.array([5.0]))
     assert np.isfinite(res.brier["Brier"].iloc[0])
     assert np.isfinite(res.auc["AUC"].iloc[0])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_eval_times_are_rejected(bad):
+    """A constructed case: one NaN horizon gave a Brier score of 0.0 and
+    calibration rows at a NaN horizon. A non-finite horizon now raises in
+    both entry points."""
+    rng = np.random.default_rng(2)
+    n = 40
+    time = rng.exponential(2.0, n)
+    event = rng.choice([0, 1, 2], n)
+    probs = rng.uniform(0, 1, (n, 1))
+    for call in (
+        lambda: score_cr({"M": probs}, time, event, [bad], metrics=("brier",)),
+        lambda: calibration_cr({"M": probs}, time, event, [bad]),
+    ):
+        with pytest.raises(ValueError, match="eval_times must be finite"):
+            call()

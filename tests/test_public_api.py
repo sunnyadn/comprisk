@@ -15,7 +15,6 @@ EXPECTED_PUBLIC = {
     "Surv",
     "__version__",
     "calibration_cr",
-    "compute_uno_weights",
     "concordance_index_ci",
     "concordance_index_cr",
     "concordance_index_delta_ci",

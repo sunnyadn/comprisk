@@ -1,43 +1,34 @@
-"""Deprecated paths must be gone by the version their warning names.
-
-This test fails as soon as the package version reaches the removal version
-while the deprecated code is still there, so a release cannot ship it by
-accident.
-"""
+"""The APIs deprecated in 0.11.0 were removed in 0.12.0 and must stay gone."""
 
 from __future__ import annotations
 
-import inspect
-
+import numpy as np
 import pytest
-from packaging.version import Version
 
 import comprisk
-from comprisk import _concordance_ci, metrics
-
-REMOVE_IN = Version("0.12.0")
+from comprisk import metrics
 
 
-@pytest.mark.parametrize(
-    "what, still_there",
-    [
-        ("compute_uno_weights", lambda: hasattr(metrics, "compute_uno_weights")),
-        (
-            "concordance_index_uno_cr(weights=)",
-            lambda: "weights" in inspect.signature(metrics.concordance_index_uno_cr).parameters,
-        ),
-        (
-            "gmin / weight kwargs of concordance_index_ci and concordance_index_delta_ci",
-            lambda: any(
-                "gmin" in inspect.signature(f).parameters
-                for f in (
-                    _concordance_ci.concordance_index_ci,
-                    _concordance_ci.concordance_index_delta_ci,
-                )
-            ),
-        ),
-    ],
-)
-def test_deprecated_paths_removed_on_schedule(what, still_there):
-    if Version(comprisk.__version__).release >= REMOVE_IN.release:
-        assert not still_there(), f"{what} was scheduled for removal in {REMOVE_IN}"
+def test_compute_uno_weights_is_gone():
+    assert not hasattr(comprisk, "compute_uno_weights")
+    assert not hasattr(metrics, "compute_uno_weights")
+
+
+def _data():
+    rng = np.random.default_rng(0)
+    return rng.integers(0, 3, 50), rng.exponential(size=50), rng.normal(size=50)
+
+
+def test_uno_cr_weights_argument_is_gone():
+    e, t, r = _data()
+    with pytest.raises(TypeError, match="weights"):
+        comprisk.concordance_index_uno_cr(e, t, r, cause=1, weights=np.ones(50))
+
+
+@pytest.mark.parametrize("kwarg", ["gmin", "ess_frac", "ess_min", "eps", "eps_keep"])
+def test_ci_truncation_arguments_are_gone(kwarg):
+    e, t, r = _data()
+    with pytest.raises(TypeError, match=kwarg):
+        comprisk.concordance_index_ci(e, t, r, cause=1, **{kwarg: 0.1})
+    with pytest.raises(TypeError, match=kwarg):
+        comprisk.concordance_index_delta_ci(e, t, r, -r, cause=1, **{kwarg: 0.1})

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import numbers
 import warnings
 
 import numpy as np
-from sklearn.exceptions import ConvergenceWarning
 
 
 def extract_feature_names(X):
@@ -93,25 +94,106 @@ def check_time(time) -> np.ndarray:
     return time
 
 
-def check_event_codes(event) -> np.ndarray:
-    """Return ``event`` as int64, rejecting non-integer codes.
+def check_event_codes(event, cencode: int = 0) -> np.ndarray:
+    """Return ``event`` as int64, rejecting non-integer and negative codes.
 
-    Float arrays are accepted only when every value is a whole number, so a
-    time array passed where the events go (``fit(X, event, time)``) fails
-    here instead of being truncated to integer codes.
+    Float arrays are accepted only when every value is a whole number (``1.0``
+    is cause 1, ``1.5`` is an error), so a time array passed where the events
+    go (``fit(X, event, time)``) fails here instead of being truncated to
+    integer codes. Boolean arrays read as 0/1. Codes must be non-negative,
+    except the censoring code ``cencode`` when an estimator lets the user
+    choose a negative one. An object array of numbers (from ``df.to_numpy()``
+    on a frame of mixed types) is checked element by element, the same way.
     """
     event_raw = np.asarray(event)
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
+    if event_raw.dtype.kind == "O" and all(
+        isinstance(v, (numbers.Integral, np.bool_, float, np.floating)) for v in event_raw
+    ):
+        # numbers held as objects (``df.to_numpy()`` on a frame of mixed
+        # types): each checked and converted on its own, so an integer code is
+        # kept exactly (a common dtype could round 2**53 + 1 to a float)
+        event_raw = _object_codes(event_raw)
     if np.issubdtype(event_raw.dtype, np.floating):
+        if not np.all(np.isfinite(event_raw)):
+            raise ValueError("event codes must be finite; got NaN or inf")
         if not np.all(event_raw == np.floor(event_raw)):
             raise ValueError(
                 "event values must be integer-valued; "
-                "were time and event swapped? The order is fit(X, time, event)"
+                "were time and event passed in each other's place?"
             )
-    elif not np.issubdtype(event_raw.dtype, np.integer):
+    elif event_raw.dtype.kind not in "biu":  # bool, signed or unsigned integer
         raise ValueError(f"event must be integer-typed; got dtype={event_raw.dtype}")
-    return event_raw.astype(np.int64)
+    check_int64_range(event_raw)
+    event_int = event_raw.astype(np.int64)
+    if np.any((event_int < 0) & (event_int != cencode)):
+        raise ValueError(
+            "event codes must be non-negative integers "
+            f"({cencode} = censored, positive integers = causes)"
+        )
+    return event_int
+
+
+def _object_codes(event_raw: np.ndarray) -> np.ndarray:
+    """int64 codes from an object array of Python or NumPy integers, bools and
+    floats, each checked as :func:`check_event_codes` checks an array:
+    integers exactly, floats only when finite and whole. Other numbers
+    (``Fraction``, ``Decimal``) are rejected by the caller, since converting
+    them to float can round them to a whole number."""
+    out = []
+    for v in event_raw:
+        if isinstance(v, (numbers.Integral, np.bool_)):
+            code = int(v)
+        else:
+            f = float(v)
+            if not math.isfinite(f):
+                raise ValueError("event codes must be finite; got NaN or inf")
+            if f != math.floor(f):
+                raise ValueError(
+                    "event values must be integer-valued; "
+                    "were time and event passed in each other's place?"
+                )
+            code = int(f)
+        if not -(2**63) <= code < 2**63:
+            raise ValueError("event codes must fit in a 64-bit signed integer")
+        out.append(code)
+    return np.array(out, dtype=np.int64)
+
+
+def check_int64_range(event_raw: np.ndarray) -> None:
+    """Raise unless every code of an integer, bool or (finite) float array fits int64.
+
+    Checked before casting, which would otherwise wrap or saturate silently
+    (a uint64 code above 2**63 - 1 becomes negative, a float 1e300 an
+    arbitrary integer).
+    """
+    kind = event_raw.dtype.kind
+    if kind == "u" and event_raw.size and event_raw.max() > np.iinfo(np.int64).max:
+        bad = True
+    elif kind == "f":
+        bad = bool(np.any((event_raw < -(2.0**63)) | (event_raw >= 2.0**63)))
+    else:
+        bad = False
+    if bad:
+        raise ValueError("event codes must fit in a 64-bit signed integer")
+
+
+def check_time_event(time, event, cencode: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Validate a ``(time, event)`` pair; every public entry point that takes one calls this.
+
+    ``time`` must be 1-D, finite and non-negative (:func:`check_time`),
+    ``event`` 1-D with integer-valued, non-negative codes
+    (:func:`check_event_codes`; ``cencode`` may be negative), and both the
+    same length. Returns ``time`` as float64 and ``event`` as int64.
+    """
+    time = check_time(time)
+    event = check_event_codes(event, cencode)
+    if time.shape[0] != event.shape[0]:
+        raise ValueError(
+            f"time and event must have the same length; got {time.shape[0]} and {event.shape[0]}"
+        )
+    return time, event
 
 
 def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.ndarray, int]:
@@ -119,7 +201,8 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     censoring is 0.
 
     ``cencode`` and 0 swap places, so a raw 0 reads as a competing cause, and
-    a cause of interest coded 0 becomes ``cencode``. Every estimator that
+    a cause of interest coded 0 becomes ``cencode`` (a negative ``cencode`` is
+    replaced there by a positive code no other event uses). Every estimator that
     accepts ``cencode`` recodes the events and the cause together through this
     function.
     """
@@ -128,8 +211,16 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     event = np.asarray(event)
     if cencode == 0:
         return event, cause
-    swapped = np.where(event == cencode, 0, np.where(event == 0, cencode, event))
-    return swapped, cencode if cause == 0 else cause
+    # A negative cencode would make the recoded 0 negative, which the internal
+    # coding does not allow. Use the smallest positive code not otherwise in
+    # use (one of 1..k+2 for k distinct labels), which cannot overflow.
+    if cencode > 0:
+        zero_to = cencode
+    else:
+        used = np.union1d(event, [cause, cencode])
+        zero_to = int(np.setdiff1d(np.arange(1, used.size + 2), used)[0])
+    swapped = np.where(event == cencode, 0, np.where(event == 0, zero_to, event))
+    return swapped, zero_to if cause == 0 else cause
 
 
 def check_inputs(X, time, event):
@@ -154,8 +245,7 @@ def check_inputs(X, time, event):
     n_causes : int
     """
     X = np.asarray(X, dtype=np.float64)
-    time = check_time(time)
-    event = check_event_codes(event)
+    time, event = check_time_event(time, event)
 
     if X.ndim != 2:
         raise ValueError(f"X must be 2-D; got ndim={X.ndim}")
@@ -169,8 +259,6 @@ def check_inputs(X, time, event):
 
     if not np.all(np.isfinite(X)):
         raise ValueError("X contains non-finite values (NaN or inf)")
-    if np.any(event < 0):
-        raise ValueError("event codes must be non-negative integers (0=censored)")
 
     causes_present = {int(c) for c in event[event > 0]}
     if not causes_present:
@@ -184,14 +272,3 @@ def check_inputs(X, time, event):
         )
 
     return X, time, event, n_causes
-
-
-def warn_if_not_converged(estimator) -> None:
-    """Warn when a fitted estimator's ``converged_`` is False."""
-    if not estimator.converged_:
-        warnings.warn(
-            f"{type(estimator).__name__} did not converge in {estimator.max_iter} "
-            "iterations; increase max_iter. converged_ is False.",
-            ConvergenceWarning,
-            stacklevel=3,
-        )
