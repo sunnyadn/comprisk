@@ -20,7 +20,7 @@ from comprisk.metrics import (
 )
 from comprisk.penalized_fine_gray import PenalizedFineGrayRegression
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "CauseSpecificCox",
