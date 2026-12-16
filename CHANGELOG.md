@@ -213,6 +213,9 @@ argument now raises `TypeError`.
   wins, the fit checks the competing values at higher precision. If the
   choice is still uncertain, the fit warns, sets `selection_resolved_` to
   `False` and uses the largest value in `lambda_candidates_` for prediction.
+  Checking the solution now groups risk contributions by event time.
+  These fits can still be slower than in 0.11.0, especially when closely
+  spaced penalties require high-precision arithmetic.
 - MCP and SCAD: the objective is not convex, so which coordinate-wise
   minimum the descent reaches depends on its steps. Local steps alone still
   end above 0.11.0 on some correlated designs: a step to the minimizer along
@@ -935,20 +938,8 @@ argument now raises `TypeError`.
   where the working curvature is too small; too large only slows the steps,
   so it is checked once a `lambda` takes more than 10 sweeps and before
   convergence is accepted. On the bundled data they agree within 30% and
-  the fits do not change. LASSO, ridge and elastic-net paths are slower
-  than in 0.11.0, from this check (every sweep after the 10th) and the check
-  of each converged `lambda` in the original risk sets (above). Default
-  100-`lambda` paths on one laptop core with single-threaded BLAS, 0.11.0 to
-  this release (median of 7 and 3 runs): the `cmprsk` example's 6-column
-  pbc LASSO 0.060 s to
-  0.110 s (1.8 times), ridge 0.043 s to 0.069 s (1.6), elastic net
-  (`l1_ratio=0.5`) 0.060 s to 0.101 s (1.7); 400 subjects with 60 covariates
-  sharing a factor 2.6 s to 5.1 s (LASSO, 1.9-2.0), 1.0 s to 1.7 s (ridge,
-  1.7) and 2.6 s to 5.2 s (elastic net, 2.0). These are the paths run: our
-  pre-release checks on other correlated cohorts measured 2.4 (LASSO) and 2.3
-  (ridge) times. On
-  data with extreme covariate values the check can change LASSO, ridge and
-  elastic-net fits too, towards the exact optimum.
+  the fits do not change. These checks add work on LASSO
+  and elastic-net paths and can change the fit on extreme covariates.
 - Covariates far larger than their differences gave wrong fits reported as
   converged. In a 10-subject example two subjects with `x = far`
   form the first risk set and the others have `x` of 0 or 1; the coefficient

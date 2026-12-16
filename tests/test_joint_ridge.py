@@ -290,3 +290,45 @@ def test_regularized_step_and_influence_match_svd():
     # An ill-conditioned problem still uses the augmented QR factor.
     _, chol = jr._newton_step(root, 1e-8, g)
     assert chol is None
+
+
+@pytest.mark.parametrize("stratified", [False, True])
+def test_grouped_ridge_score_matches_explicit_risk_sets(stratified):
+    """Include censorings at 0, ties, and a stratum that leaves follow-up early."""
+    from comprisk import _joint_ridge as jr
+
+    rng = np.random.default_rng(94)
+    n = 617
+    x = rng.normal(size=(n, 3))
+    group = np.arange(n) % 4 if stratified else np.zeros(n, dtype=int)
+    time = rng.integers(0, 11 + group * 3, size=n)
+    event = rng.integers(0, 3, size=n)
+    event[group == 1] = 0
+    event[group == 2] = 2
+    _, ctx = Pfg(penalty="ridge")._prepare(x, time, event, group)
+    risk = np.exp(x[:, 0].astype(np.longdouble))
+    expected = -ctx.is_cause.astype(np.longdouble)
+    for cases, idx, weights in jr._active_weights(ctx):
+        v = risk[idx] * np.array([float(w) for w in weights])
+        expected[idx] += len(cases) * v / v.sum()
+    actual, _ = jr._grouped_score(ctx, risk)
+    np.testing.assert_allclose(actual, expected, rtol=5e-14, atol=5e-15)
+
+
+def test_ridge_many_ties_rechecks_a_small_effect_without_decimal(monkeypatch):
+    """An ordinary large fit with a small slope must not expand all risk sets."""
+    from comprisk import _joint_ridge as jr
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unnecessary decimal solve")
+
+    monkeypatch.setattr(jr.Ridge, "precise", unexpected)
+    monkeypatch.setattr(jr.Ridge, "mixed", unexpected)
+    event = np.tile([1, 1, 2, 0], 1024)
+    x = np.tile([1.0, -1.0, 1.0, -1.0], 1024)
+    x[event == 1] += 2e-6
+    model = Pfg(penalty="ridge", lambdas=[1.0], n_jobs=1)
+    model.fit(np.c_[x, np.ones(len(x))], np.ones(len(x)), event)
+    assert model.converged_
+    # At zero the score per row is 5e-7, the penalized curvature is 1.5.
+    np.testing.assert_allclose(model.coef_, [5e-7 / 1.5, 0.0], rtol=1e-7)

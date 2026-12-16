@@ -82,6 +82,52 @@ def _active_weights(ctx):
         yield cases, active, weights[active]
 
 
+def _grouped_score(ctx, risk):
+    """Negative score in eta, using the same event boundaries as the fit.
+
+    Sum contiguous blocks between event times before the cumulative sums.
+    Rebuild censoring jumps from integer counts in the residual's precision.
+    This avoids both a subject-by-event scan and rounding 1 - d/n near zero.
+    """
+    index = ctx.along
+    dtype = risk.dtype
+
+    def prefix(values, ends):
+        # Each end is exclusive. A repeated boundary contributes no new mass.
+        if not len(ends):
+            return np.empty(0, dtype=dtype)
+        bounds, inverse = np.unique(ends, return_inverse=True)
+        starts = np.r_[0, bounds[:-1]]
+        sums = np.fromiter((values[i:j].sum() for i, j in zip(starts, bounds, strict=True)), dtype)
+        return np.cumsum(sums)[inverse]
+
+    total = prefix(risk[index.order[::-1]], ctx.n - index.idx_e[::-1])[::-1]
+    pieces = []
+    depth = len(total) + len(index.competing)
+    for k, idx, ie, valid, _, _, _ in index.competing:
+        group = ctx.cg_index == k
+        times, bins, counts = np.unique(ctx.time[group], return_inverse=True, return_counts=True)
+        bins = bins.ravel()
+        cens = np.bincount(bins[ctx.event[group] == 0], minlength=len(times))
+        remain = np.cumsum(counts[::-1])[::-1]
+        survival = np.empty(len(times) + 1, dtype=dtype)
+        survival[0] = 1
+        survival[1:] = np.cumprod((remain - cens).astype(dtype) / remain)
+        survival[-1] = 0  # No follow-up beyond the stratum's last time.
+        ge = survival[np.searchsorted(times, ctx.event_times)]
+        past = risk[idx] / survival[np.searchsorted(times, ctx.time[idx])]
+        total[valid] += ge[valid] * prefix(past, ie + 1)
+        pieces.append((idx, past, ge))
+        depth = max(depth, len(times) + len(total) + len(index.competing))
+
+    step = index.d_e / total
+    g = risk * np.r_[0, np.cumsum(step)][index.n_le] - ctx.is_cause
+    for idx, past, ge in pieces:
+        tail = np.r_[np.cumsum((ge * step)[::-1])[::-1], 0]
+        g[idx] += past * tail[index.n_le[idx]]
+    return g, depth
+
+
 @dataclass
 class Fit:
     """One path point and its pre-rounding score uncertainty."""
@@ -223,39 +269,38 @@ class Ridge:
         )
 
     def _extended_residual(self, b, lam):
-        """Check the actual returned coefficients in extended precision on modest scales."""
+        """Recheck the rounded coefficients by grouped sums on moderate scales."""
         f = np.longdouble
         eps = np.finfo(f).eps
-        if eps >= EPS or self.n > 512 or not self.keep.all() or self.p > 512:
+        if self.p > 512:
             return np.inf
-        raw = self.x.astype(f)
+        raw = self.x[:, self.keep].astype(f, order="F")
         raw -= raw[self.anchor].copy()
-        scale = np.std(raw, axis=0) if self.std else np.ones(self.p, dtype=f)
+        scale = np.std(raw, axis=0) if self.std else np.ones(len(b), dtype=f)
         if not np.all((scale > 1e-8) & (scale < 1e8)):
             return np.inf
         z = raw / scale
-        t = (b / self.scale).astype(f) * scale
+        t = (b / self.scale[self.keep]).astype(f) * scale
         eta = z @ t
         if not np.isfinite(eta).all() or np.max(abs(eta)) > 40 or np.max(abs(z)) > 100:
             return np.inf
         risk = np.exp(eta)
-        g = -self.ctx.is_cause.astype(f)
-        for cases, idx, weights in _active_weights(self.ctx):
-            a = np.array([f(w.numerator) / f(w.denominator) for w in weights])
-            if not np.all((a > 0) & (a <= 1)):
-                return np.inf
-            v = risk[idx] * a
-            g[idx] += v * (len(cases) / v.sum())
+        g, depth = _grouped_score(self.ctx, risk)
+        # Contiguous column sums and within-time totals use NumPy's partial
+        # pairwise reduction. The remaining scans run over distinct times.
+        depth += 8 * self.n.bit_length() + 32
         r = self.n * f(lam)
-        grad = g @ z + r * t
+        grad = (z * g[:, None]).sum(axis=0) + r * t
         bound = (
             eps
             * 16
-            * (self.n + self.p + self.count + 10)
+            * (depth + self.p + 10)
             * (1 + np.max(abs(z) @ abs(t)))
             * (self.count * np.ptp(z, axis=0) + r * abs(t))
         )
-        return float(np.sqrt(np.sum((abs(grad) + bound) ** 2)) / r * np.max(self.scale / scale))
+        return float(
+            np.sqrt(np.sum((abs(grad) + bound) ** 2)) / r * np.max(self.scale[self.keep] / scale)
+        )
 
     def _factor_sd(self, root, lam, b, chol=None):
         """Return sandwich errors, independent of the coefficient stopping test."""
@@ -332,7 +377,7 @@ class Ridge:
                         distance = min(distance, (norm(g) + norm(allowance)) / local)
                 # Recheck the returned point before paying for a new solve.
                 limit = min(1e-8 * (1 + norm(b)), np.min(abs(b)) * min(1e-5, self.tol))
-                recheck = chol is not None and change <= 2e-13
+                recheck = change <= 2e-13
                 if recheck and distance >= limit:
                     distance = min(distance, self._extended_residual(b, lam))
                 if not (distance < limit and change <= 2e-13):
