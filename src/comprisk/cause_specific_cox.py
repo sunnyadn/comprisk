@@ -244,9 +244,8 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
             inv_info = (inv_info + inv_info.T) / 2
         se, inv_info = _in_unit_of_x(inv_info, shift)
 
-        # The null likelihood does not depend on X; zeros keep its unused
-        # score and information finite in any unit of X.
-        nll0, _, _ = _negative_log_pl(np.zeros_like(beta), np.zeros_like(X_fit), ctx)
+        # No covariates are needed for the null likelihood.
+        nll0, _, _ = _negative_log_pl(np.empty(0), X_fit[:, :0], ctx)
         converged = _diagnose_fit(
             self, X_fit, beta, ctx, nll, converged, singular=singular, short=short
         )

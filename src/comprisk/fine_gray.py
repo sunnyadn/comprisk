@@ -247,79 +247,13 @@ def _negative_log_pl(
     linear predictor among the risk-set members (``ctx.members``,
     :func:`_relative_risk`).
     """
-    time, event, cengroup_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
-    event_times, G_at_event_times, G_at_subject_times = ctx.event_times, ctx.g_e, ctx.g_s
-    _, p = X.shape
+    time, event, cause = ctx.time, ctx.event, ctx.cause
+    event_times = ctx.event_times
+    index = ctx.along
+    p = X.shape[1]
     n_e = event_times.shape[0]
-    ncg = G_at_event_times.shape[1]
-
     eta = X @ beta
-    r, eta_max = _relative_risk(eta, ctx.members)
-
-    # ------ Stream 1: standard at-risk set {i: time_i >= t_e} ------
-    # Sort subjects by descending time so reverse-cumsum gives Σ over
-    # {i: time_i >= threshold}. We need values at each event time;
-    # use searchsorted on ascending unique times.
-    order_asc = np.argsort(time, kind="stable")
-    t_asc = time[order_asc]
-    r_asc = r[order_asc]
-    Xr_asc = X[order_asc] * r_asc[:, None]  # (n, p)
-
-    # Σ over {i: t_i >= t_e} via right-cumulative sum.
-    # We DON'T materialise the (n, p, p) Hessian tensor — it's 2GB at
-    # n=75k p=58. Instead use the algebraic identity
-    #     Σ_e (d_e/S0_e) S2[e]
-    #   = Σ_i r_i x_i x_i^T * Σ_{e: t_e ≤ t_i} (d_e / S0_e)
-    # for the Stream-1 contribution to the info matrix, and an analogous
-    # suffix-cumsum trick per cengroup for Stream 2 (see info block below).
-    r_rev = np.cumsum(r_asc[::-1])[::-1]
-    Xr_rev = np.cumsum(Xr_asc[::-1], axis=0)[::-1]
-
-    idx_e_in_asc = np.searchsorted(t_asc, event_times, side="left")
-    pad_zeros_r = np.zeros(1, dtype=r_rev.dtype)
-    pad_zeros_X = np.zeros((1, p), dtype=Xr_rev.dtype)
-    r_rev_p = np.concatenate([r_rev, pad_zeros_r])
-    Xr_rev_p = np.concatenate([Xr_rev, pad_zeros_X], axis=0)
-    S0_normal = r_rev_p[idx_e_in_asc]  # (n_e,)
-    S1_normal = Xr_rev_p[idx_e_in_asc]  # (n_e, p)
-
-    # ------ Stream 2: competing-event subjects at t_j < t_e ------
-    # Per cengroup k:
-    #   define c_j = r_j / G_k(t_j-) for j in cengroup k with event==competing
-    #   then S0_comp(t_e | k) = G_k(t_e-) * Σ_{j: t_j < t_e} c_j
-    is_competing = _is_competing(event, cause)
-    S0_comp = np.zeros(n_e, dtype=np.float64)
-    S1_comp = np.zeros((n_e, p), dtype=np.float64)
-
-    # For the info matrix we need per-cengroup IPCW-weighted X subsets +
-    # a suffix-cumsum of G_k(t_e-) * d_e/S0_e (computed once S0 is known).
-    # Cache the Stream-2 inputs we need post-loop.
-    stream2_state: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
-    for k in range(ncg):
-        mask = is_competing & (cengroup_index == k)
-        if not np.any(mask):
-            continue
-        t_j = time[mask]
-        r_j = r[mask]
-        X_j = X[mask]
-        G_at_t_j = G_at_subject_times[mask]
-        G_safe = np.where(G_at_t_j > 0, G_at_t_j, np.nan)
-        c_scalar = r_j / G_safe  # (n_comp_k,)
-        c_vec = X_j * c_scalar[:, None]  # (n_comp_k, p)
-        order_j = np.argsort(t_j, kind="stable")
-        tj_sorted = t_j[order_j]
-        cs_scalar = np.cumsum(c_scalar[order_j])
-        cs_vec = np.cumsum(c_vec[order_j], axis=0)
-        idx_e_in_j = np.searchsorted(tj_sorted, event_times, side="left") - 1
-        valid = idx_e_in_j >= 0
-        Ge = G_at_event_times[:, k]  # (n_e,)
-        if np.any(valid):
-            S0_comp[valid] += Ge[valid] * cs_scalar[idx_e_in_j[valid]]
-            S1_comp[valid] += Ge[valid, None] * cs_vec[idx_e_in_j[valid]]
-        stream2_state.append((mask, c_scalar, X_j, k))
-
-    S0 = S0_normal + S0_comp
-    S1 = S1_normal + S1_comp
+    r, eta_max, S0 = index.offset_sums(eta)
 
     def stable():
         # Per-risk-set scaling and centred moments (_stable_risk_sets).
@@ -335,19 +269,26 @@ def _negative_log_pl(
         return stable()  # linear predictors too far apart for one offset
 
     log_S0 = np.log(S0)
-    s1_over_s0 = S1 / S0[:, None]  # (n_e, p)
+    # Accumulate in time order using one scratch array. On a subset's
+    # grid a boundary can come after the last subject.
+    order = index.order[::-1]
+    work = X[order] * r[order, None]
+    np.cumsum(work, axis=0, out=work)
+    S1 = np.zeros((n_e, p))
+    present = index.idx_e < len(order)
+    S1[present] = work[::-1][index.idx_e[present]]
+    del work
+    for _, idx, ie, valid, ge, _, g_safe in index.competing:
+        work = X[idx] * (r[idx] / g_safe)[:, None]
+        np.cumsum(work, axis=0, out=work)
+        S1[valid] += ge[:, None] * work[ie]
+    s1_over_s0 = S1 / S0[:, None]
 
-    # Cause-of-interest event counts and Σ x_event per t_e
-    is_cause = event == cause
-    if not np.any(is_cause):
+    if not index.cause_idx.size:
         return np.inf, np.zeros(p), np.eye(p)
-    t_e_per_event = time[is_cause]
-    X_e_per_event = X[is_cause]
-    eta_e_per_event = eta[is_cause] - eta_max
-
-    # Map each event to its event_times index.
-    eidx = np.searchsorted(event_times, t_e_per_event)
-    d_e = np.bincount(eidx, minlength=n_e).astype(np.float64)
+    X_e_per_event = X[index.cause_idx]
+    eta_e_per_event = eta[index.cause_idx] - eta_max
+    eidx, d_e = index.eidx, index.d_e
     sumX_e = np.zeros((n_e, p), dtype=np.float64)
     for j in range(p):
         sumX_e[:, j] = np.bincount(eidx, weights=X_e_per_event[:, j], minlength=n_e)
@@ -367,15 +308,13 @@ def _negative_log_pl(
     # — both expressed as a single weighted X.T @ diag(w) @ X.
     weight_per_e = d_e / S0
     cum_w = np.concatenate([[0.0], np.cumsum(weight_per_e)])
-    idx_t_in_e = np.searchsorted(event_times, time, side="right")
-    w_subj_stream1 = r * cum_w[idx_t_in_e]
+    w_subj_stream1 = r * cum_w[index.n_le]
     info = (X.T * w_subj_stream1) @ X
-    for mask, c_scalar, X_j, k in stream2_state:
-        Ge = G_at_event_times[:, k]
-        Gw = Ge * weight_per_e
+    for k, idx, _, _, _, _, g_safe in index.competing:
+        Gw = ctx.g_e[:, k] * weight_per_e
         suffix_Gw = np.concatenate([np.cumsum(Gw[::-1])[::-1], [0.0]])
-        fe = idx_t_in_e[mask]
-        w_subj_stream2 = c_scalar * suffix_Gw[fe]
+        w_subj_stream2 = (r[idx] / g_safe) * suffix_Gw[index.n_le[idx]]
+        X_j = X[idx]
         info += (X_j.T * w_subj_stream2) @ X_j
     second = np.diag(info).copy()
     info -= (s1_over_s0.T * d_e) @ s1_over_s0
@@ -1452,7 +1391,9 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         target event time enters the censoring term, although the weight at
         that time (``G`` just before it) does not see it. Moving it to just
         after that time can still change the size of the Kaplan-Meier step, and
-        so later weights, the coefficients and both standard errors, slightly.
+        so later weights, the coefficients and both standard errors.
+        The robust standard error can change even if the coefficient stays
+        fixed, especially in small samples with many ties.
         This tie convention is ``crr``'s. It is not the exact derivative of the
         left-limit weights with respect to the subjects (on heavily tied data
         the two standard errors differ slightly, in the third significant digit
@@ -1696,9 +1637,8 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             info = np.ldexp(info, -(shift[:, None] + shift[None, :]))
 
         # Null log-likelihood at beta = 0 for likelihood-ratio tests.
-        # The null likelihood does not depend on X; zeros keep its unused
-        # score and information finite in any unit of X.
-        nll0, _, _ = _negative_log_pl(np.zeros_like(beta), np.zeros_like(X_fit), ctx)
+        # No covariates are needed for the null likelihood.
+        nll0, _, _ = _negative_log_pl(np.empty(0), X_fit[:, :0], ctx)
 
         # Breslow-type baseline subdistribution hazard, used by
         # predict_cumulative_incidence below.

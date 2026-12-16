@@ -616,12 +616,11 @@ def _stable_risk_sets(
     The rows are the within-part updates and the between-part differences
     of means, each scaled by the square root of its weight.
     """
-    time, event, cengroup_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
-    event_times, G_e, G_s = ctx.event_times, ctx.g_e, ctx.g_s
+    index = ctx.along
+    G_e, G_s = ctx.g_e, ctx.g_s
     n, p = X.shape
-    n_e = event_times.shape[0]
-    order = np.argsort(time, kind="stable")
-    idx_e = np.searchsorted(time[order], event_times, side="left")
+    n_e = ctx.event_times.shape[0]
+    order, idx_e = index.order, index.idx_e
     # The parts of each risk set: the at-risk subjects (a suffix in time,
     # added latest first) and each stratum's competing-event subjects before
     # it (a prefix). Per part: rows in the order they are added, their linear
@@ -630,14 +629,14 @@ def _stable_risk_sets(
     rows1 = order[::-1]
     parts = [(rows1, eta[rows1], np.zeros(n), (n - idx_e)[::-1], np.arange(n_e)[::-1],
               np.zeros(n_e))]  # fmt: skip
-    is_comp = _is_competing(event, cause)
     with np.errstate(divide="ignore"):
         log_gs = np.log(G_s)
         log_ge_all = np.log(G_e)
     comp = []
-    for k, idx in _competing_strata(is_comp, cengroup_index, G_e.shape[1], time):
+    for k, idx, boundary, valid, _, _, _ in index.competing:
         small = np.where(G_s[idx] > 0.0, -log_gs[idx], -np.inf)
-        ie = np.searchsorted(time[idx], event_times, side="left")  # #{T_j < t_e}
+        ie = np.zeros(n_e, dtype=np.int64)
+        ie[valid] = boundary + 1
         log_ge = log_ge_all[:, k]
         parts.append((idx, eta[idx], small, ie, np.arange(n_e), log_ge))
         comp.append((k, idx, eta[idx], small, log_ge))
@@ -663,8 +662,7 @@ def _stable_risk_sets(
         for top, rel in zip(tops, rels, strict=True):
             s0_rel = np.logaddexp(s0_rel, np.where(rel > -np.inf, (top - base) + rel, -np.inf))
     s0_rel[~finite] = -np.inf
-    eidx = np.searchsorted(event_times, time[event == cause])
-    d_e = np.bincount(eidx, minlength=n_e).astype(np.float64)
+    d_e = index.d_e
     # d_e >= 1 on a fit's own grid; a subset of subjects (as in
     # _PLAlong.tail_limit) can have none at some times (-inf there)
     with np.errstate(divide="ignore"):
@@ -742,7 +740,7 @@ def _stable_risk_sets(
     xbp, xbn = _log_parts(xbar)
     neg_ref = -s0_ref
     # Stream 1: subject i is at risk at every event time t_e <= T_i.
-    n_le = np.searchsorted(event_times, time, side="right")
+    n_le = index.n_le
     r1, s1 = _prefix_scan(neg_ref, np.column_stack([b1, b1[:, None] + xbp, b1[:, None] + xbn]))
     r2, s2 = _prefix_scan(neg_ref, b2, 2.0)
     lin = eta + r1[n_le]  # eta_i minus the dominant time's s0_ref
