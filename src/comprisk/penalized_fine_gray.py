@@ -2794,8 +2794,9 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         ``P(.; l)`` is the L1 penalty ``l |t|`` for ``"lasso"`` /
         ``"elasticnet"`` and the MCP or SCAD penalty with parameter ``l`` (and
         ``gamma``) for those: for MCP/SCAD, ``alpha`` scales their ``lambda``,
-        not the whole penalty. Ignored when ``penalty == "ridge"``
-        (treated as ``0``). Must be in ``(0, 1]`` otherwise. The automatic
+        not the whole penalty. Ignored for ``"ridge"`` (fixed at ``0``) and
+        ``"lasso"`` (fixed at ``1``). Use ``"elasticnet"`` to mix L1 and L2.
+        Must be in ``(0, 1]`` otherwise. The automatic
         grid starts at the smallest ``lambda`` that sets every coefficient to
         zero, computed with ``alpha`` at least ``0.001`` (as glmnet does), so
         with ``l1_ratio`` below ``0.001`` the first ``lambda`` can leave

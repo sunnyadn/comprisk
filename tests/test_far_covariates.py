@@ -2536,3 +2536,19 @@ def test_baseline_preserves_contrasts_far_from_the_median(penalty):
     # The last jump is 3 / (2 + 2 exp(beta)). The first is negligible here.
     pred = m.predict_cumulative_incidence([[0], [1]], times=[2])
     np.testing.assert_allclose(pred[:, 0], -np.expm1([-0.5, -1.0]), rtol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0**-53, -1.0])
+def test_censoring_correction_preserves_other_subjects_contrasts(scale):
+    # At time 4 the competing event has weight 2/3. Writing p = 1/(2+sqrt(1.5)),
+    # information is 2p and the adjusted scores are p*(0,-1,2/9,-1/9,8/9)
+    # in original units. The first event contributes negligibly.
+    x = scale * np.array([2000.0, 2, -(2**53), 1, 0])[:, None]
+    fit = FineGrayRegression(robust_se=True, max_iter=100, gtol=1e-9).fit(
+        x, [1, 2, 3, 4, 5], [1, 2, 0, 1, 0]
+    )
+    assert fit.converged_
+    assert fit.coef_[0] * scale == pytest.approx(np.log(1.5) / 2)
+    assert fit.se_[0] * abs(scale) == pytest.approx(np.sqrt(25 / 54))
+    assert fit.var_[0, 0] * scale**2 == pytest.approx(25 / 54)
+    assert fit.contrast_var([scale]) == pytest.approx(25 / 54)

@@ -672,31 +672,31 @@ def _stable_score_residuals(eta, X, ctx: RiskSetContext):
     of exactly zero rather than a difference of two terms of the size of its
     covariates.
     """
-    U = _stable_residuals_in_frame(eta, X, ctx)
-    if U is None:
+    time, event, cg_index, event_times = ctx.time, ctx.event, ctx.cg_index, ctx.event_times
+    is_cause = event == ctx.cause
+
+    def fixed_weight_scores(x, sums):
+        scores = sums.drag_x - sums.drag[:, None] * x
+        scores[is_cause] += _event_residuals(x, time, is_cause, event_times, sums)
+        return scores
+
+    st = _stable_risk_sets(eta, X, ctx)
+    if st.empty:
         return None
+    U = fixed_weight_scores(X, st)
     todo = np.abs(eta) > _FRAME_SPAN
     while todo.any():
         first = np.flatnonzero(todo)[np.argmin(eta[todo])]
         c = float(eta[first]) + _FRAME_SPAN
         rows = todo & (eta <= c + _FRAME_SPAN)
-        Uc = _stable_residuals_in_frame(eta - c, X - X[first], ctx)
-        U[rows] = Uc[rows]
+        shifted = X - X[first]
+        local = _stable_risk_sets(eta - c, shifted, ctx)
+        U[rows] = fixed_weight_scores(shifted, local)[rows]
         todo &= ~rows
-    return U
 
-
-def _stable_residuals_in_frame(eta, X, ctx: RiskSetContext):
-    """:func:`_stable_score_residuals` at one shift of ``eta``."""
-    time, event, cg_index, cause, event_times = (
-        ctx.time, ctx.event, ctx.cg_index, ctx.cause, ctx.event_times,
-    )  # fmt: skip
-    st = _stable_risk_sets(eta, X, ctx)
-    if st.empty:
-        return None
-    is_cause = event == cause
-    U = st.drag_x - st.drag[:, None] * X
-    U[is_cause] += _event_residuals(X, time, is_cause, event_times, st)
+    # Estimating G adds a common risk-set correction. It depends on contrasts
+    # between other subjects, which a shift by one extreme covariate can erase
+    # (e.g. 0 and 1 both round to 2**53). Compute it once in the shared frame.
     xbp, xbn = _log_parts(st.xbar)
     p = X.shape[1]
     for k, idx, big, small, log_ge in st.comp:
