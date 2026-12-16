@@ -2881,7 +2881,10 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         ``lambda -> 0`` they equal ``FineGrayRegression``'s model-based
         standard errors (``robust_se=False``, its default).
     lambda_ : float
-        Selected penalty value. Selection by BIC or cross-validation only
+        Penalty used for prediction. If a ridge fit converged but
+        ``selection_resolved_`` is False, this is the largest value in
+        ``lambda_candidates_``. Do not report it as a unique minimum.
+        Selection by BIC or cross-validation only
         considers ``lambda`` values whose full-data fit converged
         (``converged_path_`` True). The others stay in the path attributes for
         diagnosis. If none converged, ``lambda_`` is the largest, ``coef_`` its
@@ -2930,12 +2933,13 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         can depend on the column order.
     lambda_min_ : float or None
         CV-deviance-minimizing ``lambda`` (only when ``cv`` is set), among the
-        ``lambda`` values whose full-data fit converged (None if there is
-        none).
+        ``lambda`` values whose full-data fit converged. None if no fit
+        converged or if ridge selection is unresolved.
     lambda_1se_ : float or None
         Largest ``lambda`` within one SE of the CV minimum, among the same
-        ``lambda`` values. ``None`` when only one fold is valid, so no standard
-        error exists. ``cv_deviance_`` still reports every ``lambda``.
+        ``lambda`` values. None if ``lambda_min_`` is None. Also None if only
+        one fold is valid because the standard error is then undefined.
+        ``cv_deviance_`` still reports every ``lambda``.
     cv_deviance_ : ndarray or None
         CV deviance per ``lambda``: ``-2`` times the cross-validated partial
         likelihood, summed over the valid folds. NaN for a ``lambda`` that a
@@ -3506,16 +3510,17 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                 elif n_valid > 1:
                     within = conv_flags & np.isfinite(cvm) & (cvm <= cvm[i_min] + cvse[i_min])
                     lambda_1se = float(lambdas[within].max())
-        if candidates and not resolved:
-            warnings.warn(
-                "Ridge selection is uncertain. Using the largest remaining candidate for prediction. See lambda_candidates_.",
-                ConvergenceWarning,
-                stacklevel=2,
-            )
         # Nothing converged to select: report the largest lambda.
         sel = int(np.argmax(lambdas)) if i_min is None else i_min
         converged = bool(conv_flags[sel])
         lam = float(lambdas[sel])
+        if candidates and not resolved:
+            warnings.warn(
+                f"Ridge selection is uncertain. Using lambda={lam} for prediction. "
+                "See lambda_candidates_ for all remaining values.",
+                ConvergenceWarning,
+                stacklevel=2,
+            )
         unconverged = ~conv_flags & ~diverged
         why_unconverged = _why_unconverged(path["status"], self.max_iter)
         coef = coef_path[:, sel].copy()

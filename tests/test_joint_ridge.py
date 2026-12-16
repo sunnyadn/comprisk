@@ -156,11 +156,12 @@ def test_wide_weak_contrast_preserved(width):
 
 
 def test_all_constant_cv_has_no_unique_choice():
-    with pytest.warns(ConvergenceWarning, match="selection is uncertain"):
+    with pytest.warns(ConvergenceWarning, match=r"lambda=1\.0 for prediction.*lambda_candidates_"):
         model = Pfg(penalty="ridge", lambdas=[1.0, 0.01], cv=2, cv_random_state=38).fit(
             np.ones((16, 2)), np.ones(16), np.ones(16, int)
         )
     assert model.converged_ and not model.selection_resolved_
+    assert model.lambda_ == 1.0
     assert model.lambda_min_ is None and model.lambda_1se_ is None
     np.testing.assert_array_equal(model.lambda_candidates_, [1.0, 0.01])
     np.testing.assert_array_equal(model.coef_path_, 0.0)
