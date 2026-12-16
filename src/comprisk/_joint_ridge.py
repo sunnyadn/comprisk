@@ -143,18 +143,25 @@ class Fit:
     dev_error: float | Decimal
 
 
+def _gram(root):
+    """Bound the reduction depth on tall factors without storing every block."""
+    if len(root) <= 1024:
+        return root.T @ root
+    mid = len(root) // 2
+    return _gram(root[:mid]) + _gram(root[mid:])
+
+
 def _newton_step(root, ridge, gradient):
     """Solve the regularized system. Keep the Cholesky factor for inference."""
     p = root.shape[1]
     # The condition number is at most 1 + ||root||_F**2 / ridge.
     # Avoid forming the normal equations when this bound is large.
     if (
-        p >= 16
-        and max(root.shape) <= 1024
+        16 <= p <= 1024
         and 0 < ridge < np.inf
         and np.linalg.norm(root) <= np.sqrt(5000) * np.sqrt(ridge)
     ):
-        h = root.T @ root
+        h = _gram(root)
         h.flat[:: p + 1] += ridge
         if np.isfinite(h).all():
             chol = cho_factor(h, check_finite=False)
@@ -268,19 +275,28 @@ class Ridge:
             eta, self.ctx.is_cause, self.eidx
         )
 
-    def _extended_residual(self, b, lam):
-        """Recheck the rounded coefficients by grouped sums on moderate scales."""
+    @cached_property
+    def _extended_design(self):
+        """All penalties in a path use the same centring and scales."""
         f = np.longdouble
-        eps = np.finfo(f).eps
         if self.p > 512:
-            return np.inf
+            return None
         raw = self.x[:, self.keep].astype(f, order="F")
         with np.errstate(over="ignore", invalid="ignore"):
             raw -= raw[self.anchor].copy()
-            scale = np.std(raw, axis=0) if self.std else np.ones(len(b), dtype=f)
+            scale = np.std(raw, axis=0) if self.std else np.ones(raw.shape[1], dtype=f)
         if not np.all((scale > 1e-8) & (scale < 1e8)):
+            return None
+        raw /= scale
+        return raw, scale
+
+    def _extended_residual(self, b, lam):
+        """Recheck the rounded coefficients by grouped sums on moderate scales."""
+        if self._extended_design is None:
             return np.inf
-        z = raw / scale
+        f = np.longdouble
+        eps = np.finfo(f).eps
+        z, scale = self._extended_design
         t = (b / self.scale[self.keep]).astype(f) * scale
         eta = z @ t
         if not np.isfinite(eta).all() or np.max(abs(eta)) > 40 or np.max(abs(z)) > 100:

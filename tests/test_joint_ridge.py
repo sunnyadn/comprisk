@@ -269,21 +269,22 @@ def test_ridge_wide_duplicate_columns_match_the_small_problem():
     )
 
 
-def test_regularized_step_and_influence_match_svd():
+@pytest.mark.parametrize("n", [32, 4097])
+def test_regularized_step_and_influence_match_svd(n):
     """Check both the Newton step and the influence on a rank-deficient design."""
     from comprisk import _joint_ridge as jr
 
     rng = np.random.default_rng(23)
-    root = rng.normal(size=(32, 16))
+    root = rng.normal(size=(n, 16))
     root[:, -1] = root[:, 0]
     g = rng.normal(size=16)
-    ridge = 8.0
+    ridge = n / 4
     step, chol = jr._newton_step(root, ridge, g)
     assert chol is not None
     _, s, v = np.linalg.svd(root, full_matrices=False)
     inv = (v.T / (s**2 + ridge)) @ v
     np.testing.assert_allclose(step, inv @ g, atol=1e-13)
-    x, ctx = Pfg(penalty="ridge")._prepare(root, np.ones(32), np.ones(32, int), None)
+    x, ctx = Pfg(penalty="ridge")._prepare(root, np.ones(n), np.ones(n, int), None)
     solver = jr.Ridge(x, ctx, False, np.ones(16), 1e-8, 100, np.zeros(16, int))
     sd = solver._factor_sd(root, ridge / len(x), np.zeros(16), chol)
     np.testing.assert_allclose(sd, np.linalg.norm(root @ inv, axis=0), rtol=1e-12)
