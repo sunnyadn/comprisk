@@ -333,3 +333,20 @@ def test_ridge_many_ties_rechecks_a_small_effect_without_decimal(monkeypatch):
     assert model.converged_
     # At zero the score per row is 5e-7, the penalized curvature is 1.5.
     np.testing.assert_allclose(model.coef_, [5e-7 / 1.5, 0.0], rtol=1e-7)
+
+
+def test_residual_ignores_nonmembers_after_scaling():
+    from comprisk import _joint_ridge as jr
+
+    t = np.r_[0.0, np.ones(14)]
+    event = np.r_[np.zeros(12, int), 1, 1, 1]
+    residuals = []
+    for far in (0.0, -(2.0**57)):
+        data = np.zeros((15, 2))
+        data[0] = far
+        data[-1] = [1, 2]
+        x, ctx = Pfg(penalty="ridge")._prepare(data, t, event, None)
+        solver = jr.Ridge(x, ctx, False, np.ones(2), 1e-8, 100, np.zeros(2, int))
+        residuals.append(solver._extended_residual(np.array([0.1, 0.2]), 0.01))
+    assert np.isfinite(residuals[0])
+    assert residuals[0] == residuals[1]

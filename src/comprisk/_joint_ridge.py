@@ -287,6 +287,9 @@ class Ridge:
             scale = np.std(raw, axis=0) if self.std else np.ones(raw.shape[1], dtype=f)
         if not np.all((scale > 1e-8) & (scale < 1e8)):
             return None
+        # Standardization uses the cohort. Only risk-set members enter
+        # scores and error bounds, just as in the double-precision design.
+        raw[~self.ctx.members] = 0
         raw /= scale
         return raw, scale
 
