@@ -215,10 +215,22 @@ def _newton_raphson_fg(
         if not (np.all(np.isfinite(score)) and np.all(np.isfinite(info))):
             continue  # no evidence of convergence
         try:
-            remaining = float(np.sqrt(abs(score @ np.linalg.solve(info, score))))
+            pending = np.linalg.solve(info, score)
+            remaining = float(np.sqrt(abs(score @ pending)))
         except np.linalg.LinAlgError:
             continue
         if remaining < gtol:
+            # A tiny decrement may just be a vanishing risk weight: moving
+            # another unit in log risk can then remove most of the curvature.
+            # If pairwise risk ratios move by at most a factor of two,
+            # the weighted variance along the step cannot halve. Otherwise
+            # check directly: a distant subject may already have zero weight.
+            with np.errstate(over="ignore", invalid="ignore"):
+                span = np.ptp((X @ pending)[ctx.members])
+            if not span <= np.log(2.0):
+                _, _, ahead = _negative_log_pl(beta - pending, X, ctx)
+                if not pending @ ahead @ pending >= 0.5 * abs(score @ pending):
+                    continue
             converged = True
             break
     with np.errstate(over="ignore"):
@@ -1412,7 +1424,8 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     gtol : float, default 1e-6
         Convergence tolerance on the Newton step still to take, in standard
         errors (``sqrt(score' info^-1 score)``); it does not depend on the
-        units of the covariates.
+        units of the covariates. The fit continues if the proposed step
+        would lose more than half the curvature in its direction.
     robust_se : bool, default False
         If ``True``, ``var_`` and ``se_`` are the robust sandwich variance of
         Fine & Gray (1999), the variance ``cmprsk::crr`` reports. Each

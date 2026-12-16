@@ -2507,3 +2507,32 @@ def test_an_unconverged_lambda_with_a_finite_estimate_keeps_its_standard_error()
         m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.0], max_iter=1).fit(x, t, e)
     assert not m.converged_
     assert np.isfinite(m.coef_).all() and np.isfinite(m.se_).all()
+
+
+@pytest.mark.parametrize("power", [42, 46])
+@pytest.mark.parametrize("model", [FineGrayRegression, CauseSpecificCox])
+def test_small_newton_decrement_during_loss_of_curvature(model, power):
+    # At the solution the first event contributes -log(6), the second
+    # risk set has two ones among three cases and equal numbers at 0 and 1.
+    x = np.array([2.0**power] * 6 + [0, 1, 0, 1])[:, None]
+    opts = {"robust_se": True} if model is FineGrayRegression else {}
+    m = model(gtol=1e-6, max_iter=100, **opts).fit(
+        x, [1] * 6 + [2] * 4, [1, 0, 0, 0, 0, 0, 1, 1, 2, 1]
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_, np.log(2.0), atol=2e-6)
+    np.testing.assert_allclose(m.se_, np.sqrt(0.5 if opts else 1.5), rtol=2e-6)
+
+
+@pytest.mark.parametrize("penalty", ["mcp", "scad"])
+def test_baseline_preserves_contrasts_far_from_the_median(penalty):
+    h = 2.0**55
+    x = np.array([h] * 5 + [127 * h / 128, 0, 1, 0, 1])[:, None]
+    m = PenalizedFineGrayRegression(penalty=penalty, lambdas=[0.01], n_jobs=1).fit(
+        x, [1] * 6 + [2] * 4, [1, 0, 0, 0, 0, 0, 1, 1, 2, 1]
+    )
+    assert m.converged_
+    np.testing.assert_allclose(m.coef_, np.log(2.0), atol=1e-6)
+    # The last jump is 3 / (2 + 2 exp(beta)). The first is negligible here.
+    pred = m.predict_cumulative_incidence([[0], [1]], times=[2])
+    np.testing.assert_allclose(pred[:, 0], -np.expm1([-0.5, -1.0]), rtol=1e-6)

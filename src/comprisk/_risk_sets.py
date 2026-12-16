@@ -470,7 +470,19 @@ def _shift_centre(X: np.ndarray, members: np.ndarray) -> np.ndarray:
         # A column whose members lie at both ends of float64's range cannot
         # be shifted by their median (the difference overflows): it is fitted
         # as given, which the working units of the fit handle.
-        far &= np.all(np.isfinite(X_m - ref_x), axis=0)
+        shifted = X_m - ref_x
+        far &= np.all(np.isfinite(shifted), axis=0)
+        # A distant cluster can have its own fine structure. Subtracting
+        # the median of the larger cluster can round distinct values there
+        # together. Check adjacent contrasts only when the shift lost bits.
+        for j in np.flatnonzero(far):
+            if np.array_equal(shifted[:, j] + ref_x[j], X_m[:, j]):
+                continue
+            values = np.unique(X_m[:, j])
+            gaps = np.diff(values)
+            error = np.abs(np.diff(values - ref_x[j]) - gaps)
+            if np.any(error > np.sqrt(np.finfo(float).eps) * gaps):
+                far[j] = False
     return np.where(far, ref_x, 0.0)
 
 

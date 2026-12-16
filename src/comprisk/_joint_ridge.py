@@ -275,8 +275,9 @@ class Ridge:
         if self.p > 512:
             return np.inf
         raw = self.x[:, self.keep].astype(f, order="F")
-        raw -= raw[self.anchor].copy()
-        scale = np.std(raw, axis=0) if self.std else np.ones(len(b), dtype=f)
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw -= raw[self.anchor].copy()
+            scale = np.std(raw, axis=0) if self.std else np.ones(len(b), dtype=f)
         if not np.all((scale > 1e-8) & (scale < 1e8)):
             return np.inf
         z = raw / scale

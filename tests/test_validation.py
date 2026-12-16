@@ -438,3 +438,15 @@ def test_a_list_of_mixed_numbers_keeps_large_codes_apart():
         np.testing.assert_allclose(cif, [0.25])
     with pytest.raises(ValueError, match="integer-valued"):
         CumulativeIncidence().fit([1, 2, 3], [1, 1.5, 0])
+
+
+def test_float_censor_does_not_merge_adjacent_integer_causes():
+    from comprisk import concordance_index_cr, gray_test
+
+    c = 2**53
+    time = [1, 2, 3, 4]
+    event = [c, c + 1, 2, 0.0]
+    assert concordance_index_cr(event, time, [2, 3, 0, 1], cause=c) == pytest.approx(2 / 3)
+    group = [0, 1, 1, 0]
+    expected = gray_test(time, [1, 2, 2, 0], group)
+    assert gray_test(time, event, group, cause=c).stat == pytest.approx(expected.stat)

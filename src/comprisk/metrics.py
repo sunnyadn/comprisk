@@ -85,10 +85,9 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
     True
     """
     check_cause(cause)
-    event = np.asarray(event)
     time = np.asarray(time, dtype=float)
     estimate = np.asarray(estimate, dtype=float)
-    if event.shape == time.shape == estimate.shape == (0,):
+    if time.shape == estimate.shape == (0,) and np.shape(event) == (0,):
         return 0.5
 
     c = _wolbers_cindex(time, event, estimate, cause, ipcw=False)

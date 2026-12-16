@@ -90,7 +90,9 @@ def _coerce_inputs(
     ``K``.
     """
     time = np.asarray(time).ravel()
-    event = np.asarray(event).ravel()
+    # Keep mixed Python codes intact until check_time_event validates them.
+    dtype = object if isinstance(event, (list, tuple)) else None
+    event = np.asarray(event, dtype=dtype).ravel()
     group = np.asarray(group).ravel()
     if not (time.size == event.size == group.size):
         raise ValueError(

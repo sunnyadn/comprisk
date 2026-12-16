@@ -208,6 +208,13 @@ argument now raises `TypeError`.
   stopped at 0.0195 instead of 1.785. On the reviewer's 40-subject example
   at `lambda = 0.03` the coefficient is 0.373 instead of 0 (penalized
   objective 0.2710 instead of 0.2748 for MCP); at `lambda = 0.30` it stays 0.
+- Fine–Gray and cause-specific Cox fits check for a sharp loss of curvature
+  before accepting a small Newton decrement. A single column containing
+  0, 1 and 2^42 could give a coefficient near zero instead of log(2).
+  Centring now preserves contrasts in a second cluster far from the median,
+  so the fitted baseline can distinguish 0 from 1 even with a median near 2^55.
+- Gray's test and unweighted concordance keep distinct integer cause codes
+  above 2^53 when a Python list also contains a floating-point censoring code.
 - For positive ridge penalties, `PenalizedFineGrayRegression` now solves
   for all coefficients together. If rounding could change which penalty
   wins, the fit checks the competing values at higher precision. If the
