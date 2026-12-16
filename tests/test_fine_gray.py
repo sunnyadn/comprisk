@@ -450,12 +450,9 @@ def test_models_saved_by_0_11_0_predict_as_in_0_11_0(tmp_path):
     bit for bit as 0.11.0's formula does on this machine, also after being
     re-saved: an ordinary model, and one fitted with x near 400, where the
     new clipping of the linear predictor without a log baseline had turned
-    0.221 and 0.528 into 2.4e-42. The stored values (0.11.0 on macOS arm64)
-    are matched to 2 ulp (exact zeros exactly): numpy's AVX-512 ``exp`` on
-    x86-64 is one ulp off libm for one row, and 0.11.0 there gave
-    0.4533877587942876, not ...877. The arrays the prediction reads are
-    compared bit for bit with the archive, so a change of a few ulp at load
-    fails here on its own."""
+    0.221 and 0.528 into 2.4e-42. The arrays used for prediction must
+    match the archive exactly. Only the comparison with probabilities
+    computed on macOS arm64 allows for rounding across platforms."""
     import io
 
     from comprisk import load
@@ -488,7 +485,9 @@ def test_models_saved_by_0_11_0_predict_as_in_0_11_0(tmp_path):
         np.testing.assert_array_equal(got, v0_11_0(model, X, times))
         zero = written == 0.0
         np.testing.assert_array_equal(got[zero], written[zero])
-        np.testing.assert_array_max_ulp(got[~zero], written[~zero], maxulp=2)
+        # In 1 - exp(...), one ulp of exp near 1 can be 64 ulps of a
+        # probability near 0.0088. Allow two such steps below 1.
+        np.testing.assert_allclose(got[~zero], written[~zero], rtol=0, atol=np.finfo(float).eps)
 
     ref = np.load(FIXTURES_DIR / "fg_v0_11_0_predictions.npz")
     shifted = load(FIXTURES_DIR / "fg_v0_11_0_shifted.crm")
