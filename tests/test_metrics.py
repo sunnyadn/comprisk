@@ -230,6 +230,18 @@ def test_large_integer_cause_codes_are_not_merged():
         )
 
 
+@pytest.mark.parametrize("cause", [0, -1])
+@pytest.mark.parametrize("fn", [concordance_index_cr, concordance_index_uno_cr])
+def test_cause_must_be_a_positive_event_code(fn, cause):
+    """0 is censoring, so ``cause=0`` asked for the concordance of the
+    censored subjects and returned a number (0.8333 on this example), where
+    ``score_cr`` raises. Also with no rows (the empty shortcut)."""
+    with pytest.raises(ValueError, match="cause must be a positive event code"):
+        fn([0, 1, 1], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0], cause=cause)
+    with pytest.raises(ValueError, match="cause must be a positive event code"):
+        fn([], [], [], cause=cause)
+
+
 def test_concordance_index_cr_checks_inputs_before_the_empty_shortcut():
     """No events returned 0.5 before time was checked, so a NaN time or a
     length mismatch with no event codes passed; an estimate of the wrong

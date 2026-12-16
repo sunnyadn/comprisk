@@ -18,7 +18,8 @@ from comprisk._tree_flat import FlatTree
 # refuses, or as version 3 when the log baseline is kept as offset and
 # remainder (linear predictors too large for one float), which readers that
 # would predict from the rounded log baseline refuse. A model loaded from a
-# 0.11.0 file still predicts as 0.11.0 did and is written as version 1.
+# 0.11.0 file still predicts as 0.11.0 did and is written as version 1, with
+# only the constructor parameters 0.11.0 has.
 FORMAT_VERSION = 3
 _TREE_STATE_VERSION = 2  # the FlatTree.__getstate__ layout this container encodes
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)  # fixed timestamp -> deterministic bytes
@@ -73,7 +74,13 @@ _FG_STATE_ARRAY_FIELDS = (
     "var_information",
     "var_score_factor",
     "var_shift",
+    "var_basis",
 )
+# The constructor parameters of 0.11.0's FineGrayRegression. 0.11.0 passes the
+# stored params to the constructor, so a version-1 archive (which it reads)
+# holds only these; a parameter added since (separation_check) is left out and
+# takes its default on load.
+_FG_PARAMS_V1 = ("cause", "cencode", "max_iter", "gtol", "robust_se")
 # Fields a file written by an earlier version, or a fit that centred nothing
 # or kept no offset and remainder, may not have (None on load).
 _FG_STATE_OPTIONAL = (
@@ -86,6 +93,7 @@ _FG_STATE_OPTIONAL = (
     "var_information",
     "var_score_factor",
     "var_shift",
+    "var_basis",
 )
 
 
@@ -281,7 +289,10 @@ def _save_fine_gray(model, zf: zipfile.ZipFile) -> None:
         version = 1
     else:
         version = 3 if state.baseline_log_cum_hazard_offset is not None else 2
-    _write_meta(zf, _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS, version))
+    meta = _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS, version)
+    if version == 1:
+        meta["params"] = {k: v for k, v in meta["params"].items() if k in _FG_PARAMS_V1}
+    _write_meta(zf, meta)
     for attr in _FG_ARRAY_ATTRS:
         _write_array(zf, attr, np.asarray(getattr(model, attr)))
     for field in _FG_STATE_ARRAY_FIELDS:

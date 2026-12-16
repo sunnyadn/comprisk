@@ -362,3 +362,79 @@ def test_object_event_codes_are_checked_element_by_element():
     for bad in (["0", "1"], [0, None], [0, 1.5], [0, float("nan")], [0, 2**64], [0, near_one]):
         with pytest.raises(ValueError):
             check_event_codes(np.array(bad, dtype=object))
+
+
+# ---------------------------------------------------------------------------
+# Non-finite covariates at fit
+# ---------------------------------------------------------------------------
+
+# The reviewer's six subjects; the NaN row is a target event.
+_NONFINITE_X = np.array([[np.nan], [1.0], [-1.0], [-1.0], [1.0], [-1.0]])
+_NONFINITE_T = np.array([1.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+_NONFINITE_E = np.array([1, 1, 1, 0, 2, 0])
+
+_FITS_ON_X = {
+    "FineGrayRegression": lambda c, X, t, e: c.FineGrayRegression().fit(X, t, e),
+    "CauseSpecificCox": lambda c, X, t, e: c.CauseSpecificCox().fit(X, t, e),
+    "PenalizedFineGrayRegression": lambda c, X, t, e: c.PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[0.05]
+    ).fit(X, t, e),
+    "PenalizedFineGrayRegression(cv=2)": lambda c, X, t, e: c.PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[0.05, 0.01], cv=2, cv_random_state=0
+    ).fit(X, t, e),
+    "CompetingRiskForest": lambda c, X, t, e: c.CompetingRiskForest(n_estimators=2).fit(X, t, e),
+}
+
+
+@pytest.mark.parametrize("name", list(_FITS_ON_X))
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_every_fit_rejects_non_finite_covariates(name, bad):
+    """A NaN or infinite covariate raises at fit, with the forest's message.
+    The penalized fit dropped such a column (its scale was not finite) and
+    reported coefficient 0 with ``converged_`` True, and its cumulative
+    incidence depended on the row order (0.259, 0.283 or 0.313 for the same
+    data); the other two returned coefficient 0 with ``converged_`` False."""
+    import comprisk
+
+    X = _NONFINITE_X.copy()
+    X[0, 0] = bad
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match=r"X contains non-finite values \(NaN or inf\)"):
+            _FITS_ON_X[name](comprisk, X, _NONFINITE_T, _NONFINITE_E)
+    # the same fit on finite covariates runs
+    X[0, 0] = 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _FITS_ON_X[name](comprisk, X, _NONFINITE_T, _NONFINITE_E)
+
+
+def test_non_finite_covariate_of_a_subject_outside_every_risk_set_raises():
+    """A subject censored before the first target event enters no risk set and
+    changes no estimate, but a NaN there is still a data error."""
+    import comprisk
+
+    X = np.array([[np.nan], [1.0], [-1.0], [-1.0], [1.0], [-1.0], [0.5]])
+    t = np.array([0.5, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0])
+    e = np.array([0, 1, 1, 0, 2, 0, 1])
+    for name, fit in _FITS_ON_X.items():
+        if name == "CompetingRiskForest":
+            continue
+        with pytest.raises(ValueError, match="non-finite"):
+            fit(comprisk, X, t, e)
+
+
+def test_a_list_of_mixed_numbers_keeps_large_codes_apart():
+    """[2**53, 2**53 + 1, 1, 0.0] took a common float dtype, which rounded
+    2**53 + 1 to 2**53 and merged two causes (one incidence of 0.5 at time 2
+    instead of two of 0.25). Each value is now checked as given."""
+    from comprisk import CumulativeIncidence
+
+    big = 2**53
+    fitted = CumulativeIncidence().fit([1, 2, 3, 4], [big, big + 1, 1, 0.0])
+    assert {k for _, k in fitted.curves_} == {1, big, big + 1}
+    for k in (big, big + 1):
+        cif, _ = fitted.curves_[(None, k)].evaluate([2.0])
+        np.testing.assert_allclose(cif, [0.25])
+    with pytest.raises(ValueError, match="integer-valued"):
+        CumulativeIncidence().fit([1, 2, 3], [1, 1.5, 0])

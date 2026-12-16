@@ -174,6 +174,33 @@ def test_forest_save_load_with_feature_names(tmp_path) -> None:
     )
 
 
+# The constructor parameters of comprisk 0.11.0's CompetingRiskForest. Its
+# loader passes meta["params"] to the constructor and reads format version 1.
+_FOREST_PARAMS_0_11_0 = {
+    "cause", "cause_weights", "device", "equivalence", "max_depth", "max_features",
+    "min_samples_leaf", "min_samples_split", "mode", "n_bins", "n_estimators", "n_jobs",
+    "nsplit", "random_state", "rng_mode", "sampsize", "samptype", "split_ntime",
+    "splitrule", "time_grid",
+}  # fmt: skip
+
+
+def test_forest_archive_v1_keeps_0_11_0_params(tmp_path) -> None:
+    """A forest archive is format version 1, which 0.11.0 reads, so it may hold
+    only parameters 0.11.0's constructor takes: a new one makes 0.11.0 fail with
+    "unexpected keyword argument" (as separation_check did for Fine-Gray). A
+    parameter added to the forest needs a decision here: bump the forest's
+    format version, or leave it out of version-1 archives if it only affects fit."""
+    import json
+    import zipfile
+
+    m, _ = _fit_default(n_estimators=2)
+    m.save(tmp_path / "forest.crm")
+    with zipfile.ZipFile(tmp_path / "forest.crm") as zf:
+        meta = json.loads(zf.read("meta.json"))
+    assert meta["format_version"] == 1
+    assert set(meta["params"]) == _FOREST_PARAMS_0_11_0
+
+
 def test_fine_gray_save_load_bit_identical(tmp_path) -> None:
     import comprisk
     from comprisk import FineGrayRegression

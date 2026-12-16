@@ -45,8 +45,11 @@ and an older comprisk refuses one it cannot read (0.11.0 refuses every
 Fine-Gray model fitted by 0.12.0), so use `.crm` to move models between
 comprisk versions.
 
-Models saved by 0.11.0 load in 0.12.0 and predict exactly as they did in
-0.11.0, errors included, and nothing warns on load. A `FineGrayRegression`,
+Models saved by 0.11.0 load in 0.12.0 without a warning and predict the
+values 0.11.0 does on the same machine and numpy build (float64 `exp` can
+differ by an ulp between CPUs, in 0.11.0 too). Floating-point errors can
+differ: where 0.11.0's cumulative baseline overflowed, it raised under
+`np.errstate(over="raise")`, and 0.12.0 returns values. A `FineGrayRegression`,
 `PenalizedFineGrayRegression` or `CauseSpecificCox` model fitted by 0.11.0
 on a covariate far from zero relative to its spread can carry coefficients
 or standard errors off by several percent, and a Fine-Gray model can predict

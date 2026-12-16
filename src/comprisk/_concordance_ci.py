@@ -24,7 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import norm
 
-from comprisk._validation import check_time_event
+from comprisk._validation import check_cause, check_time_event
 from comprisk.metrics import _wolbers_influence
 
 
@@ -77,7 +77,7 @@ def concordance_index_ci(
         Event code (0 = censored, ``cause`` = event of interest, other positive
         = competing), observed time, predicted risk score for ``cause``.
     cause : int, default 1
-        Cause of interest.
+        Cause of interest, a positive event code (``0`` is censoring).
     confidence_level : float, default 0.95
         Two-sided confidence level.
     tau : float, optional
@@ -109,6 +109,7 @@ def concordance_index_ci(
     >>> bool(res.ci_low <= res.estimate <= res.ci_high)
     True
     """
+    check_cause(cause)
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
     C, phi = _wolbers_influence(time, event, estimate, cause, tau=tau)
@@ -142,8 +143,9 @@ def concordance_index_delta_ci(
     """Paired difference in IPCW concordance, ``C(A) - C(B)``, with a closed-form
     influence-function CI and a two-sided Wald p-value.
 
-    Both models are scored on the same subjects (rows where both estimates are
-    finite) and the same censoring weights, so the paired covariance is captured
+    Both models are scored on the same subjects (rows where neither estimate is
+    NaN; an infinite estimate ranks above or below every finite one, as in
+    :func:`concordance_index_ci`) and the same censoring weights, so the paired covariance is captured
     analytically by ``phi_A - phi_B`` -- no shared bootstrap resampling needed.
 
     Parameters
@@ -171,6 +173,7 @@ def concordance_index_delta_ci(
     >>> bool(0.0 <= res.pvalue <= 1.0)
     True
     """
+    check_cause(cause)
     a = np.asarray(estimate_a, dtype=float)
     b = np.asarray(estimate_b, dtype=float)
     t, ev = check_time_event(time, event)  # before any row is dropped

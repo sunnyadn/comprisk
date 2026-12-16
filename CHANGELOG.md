@@ -78,7 +78,21 @@ argument now raises `TypeError`.
 - When the information of `FineGrayRegression` or `CauseSpecificCox` is
   singular where the iterations stopped, the fit now warns, reports
   `converged_ = False` and NaN standard errors instead of raising
-  `RuntimeError`.
+  `RuntimeError`. The information counts as singular when, with the columns
+  scaled to unit curvature, its smallest eigenvalue is at most `eps`
+  (`2.2e-16`), a numerical policy. Assembled from the risk-set sums, the
+  information keeps only rounding of either sign (which differed between
+  platforms) of the curvature along a flat combination of columns, while
+  an identified design whose information sits in a few subjects can have a
+  true curvature near `1e-13`, so where the assembled information is close
+  to singular (smallest eigenvalue of the unit-diagonal information at most
+  `sqrt(eps)`) it is recomputed with centred moments on the columns rotated
+  to its eigenvectors, at the fit's linear predictors, and the decision and
+  the standard errors use that. A singular fit has NaN standard errors for
+  every column, including columns unrelated to the near-dependence; that
+  can happen to an identified design whose near-dependence is broken only
+  by subjects carrying little information. Dropping or combining the
+  near-duplicate column avoids it.
 - The Newton line search of `FineGrayRegression` and `CauseSpecificCox`
   takes the full step first when the predicted decrease is itself within
   the rounding of the likelihood (and the step does not raise the
@@ -138,7 +152,7 @@ argument now raises `TypeError`.
   -1.75, and the cumulative incidence was 0.342 instead of 0.0702 with no
   warning. Other rows are computed as before, bit for bit. Models fitted or
   saved by 0.11.0 keep its plain dot product, so they still predict exactly
-  as they did there. How a row is
+  as 0.11.0 does on the same machine. How a row is
   computed depends only on that row. The null
   log-likelihood is computed without the covariates (it does not depend on
   them), which removes a numpy `RuntimeWarning` in such units.
@@ -194,7 +208,11 @@ argument now raises `TypeError`.
   stopped at 0.0195 instead of 1.785. On the reviewer's 40-subject example
   at `lambda = 0.03` the coefficient is 0.373 instead of 0 (penalized
   objective 0.2710 instead of 0.2748 for MCP); at `lambda = 0.30` it stays 0.
-  LASSO, ridge and elastic net are unchanged.
+- For positive ridge penalties, `PenalizedFineGrayRegression` now solves
+  for all coefficients together. If rounding could change which penalty
+  wins, the fit checks the competing values at higher precision. If the
+  choice is still uncertain, the fit warns, sets `selection_resolved_` to
+  `False` and uses the largest value in `lambda_candidates_` for prediction.
 - MCP and SCAD: the objective is not convex, so which coordinate-wise
   minimum the descent reaches depends on its steps. Local steps alone still
   end above 0.11.0 on some correlated designs: a step to the minimizer along
@@ -399,10 +417,14 @@ argument now raises `TypeError`.
   target events. A fit
   that warns that its information is singular now has NaN for every
   variance, robust ones included (the robust standard errors were finite). A standard error the information cannot
-  resolve (a variance that is not positive, as when the likelihood is flat
-  along a combination of columns) is now treated like a singular
-  information: the fit warns, `converged_` is False and the standard error
-  is NaN. Before, it was NaN without a warning.
+  resolve (a singular information as above, or a variance that is not
+  positive, as when the likelihood is flat along a combination of columns)
+  is now treated like a singular information: the fit warns, `converged_`
+  is False and every standard error is NaN. Before, a variance that was not
+  positive gave a standard error of 0 without a warning, or, when rounding
+  left it positive, finite and huge (1.0e6 on a 29-subject example; 11078
+  on an 8192-subject fit separated along the sum of two columns that
+  stopped at the default `gtol`) with `converged_` True.
 - `CauseSpecificCox` gives the same separation warning, from the same check
   with unit weights. Before, a covariate that separated the events gave a
   huge coefficient and standard error with `converged_` True and no warning,
@@ -420,6 +442,13 @@ argument now raises `TypeError`.
 
 ### Known issues
 
+- With `gtol` near the rounding of the score (`1e-11` on an 8192-subject
+  example), the iterations of a fit separated along a combination of
+  columns can stop early: the assembled information overstates the
+  curvature along that combination, so the Newton decrement looks smaller
+  than it is (4.5e-12 against 4.0e-11 computed in 80 digits). At the
+  default `gtol` they stop where they should; the standard errors are
+  decided on the recomputed information either way.
 - By default, `FineGrayRegression` and `CauseSpecificCox` look for
   separation only along each column and along the fitted linear predictor,
   so separation along another combination of columns can give no
@@ -562,8 +591,8 @@ argument now raises `TypeError`.
   not depend on the other rows. Fitted coefficients are unchanged; baselines
   and predictions of newly fitted models move by at most a few ulp (3e-16
   absolute, 1.5e-15 relative on pbc, follic and the synthetic data). Models
-  saved by 0.11.0 have no log baseline, so they predict exactly as in 0.11.0 (0 where
-  the cumulative incidence underflows), and their robust standard errors
+  saved by 0.11.0 have no log baseline, so they predict exactly as 0.11.0 does on the
+  same machine (0 where the cumulative incidence underflows), and their robust standard errors
   stay the 0.11.0 ones until refitted. In 0.11.0, `FineGrayRegression` and
   `PenalizedFineGrayRegression` predicted NaN cumulative incidence for every
   subject once a training subject's linear predictor exceeded about 700 in

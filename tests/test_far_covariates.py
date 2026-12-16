@@ -942,13 +942,14 @@ def test_values_the_design_rounds_together_do_not_converge_silently(n, gap, pena
         assert any(issubclass(w.category, ConvergenceWarning) for w in seen)
 
 
-def test_a_fit_short_of_stationarity_is_reported_with_its_reason():
-    """The 13-row case: the selected lambda is 'not stationary', and the warning says so."""
+def test_a_stationary_fit_with_unresolved_contrasts_reports_its_reason():
+    """The solver reaches the root but float64 risk contrasts are unresolved."""
     x, t, e = _interior_cohort(13, 1)
-    with pytest.warns(ConvergenceWarning, match="still decreases along a covariate"):
+    with pytest.warns(ConvergenceWarning, match="too large for float64 to resolve"):
         m = PenalizedFineGrayRegression(
             penalty="ridge", standardize=False, lambdas=[0.1], max_iter=1000, tol=1e-8
         ).fit(x, t, e)
+    assert m.coef_[0] == pytest.approx(_interior_root(13, 1, "ridge", 0.1), rel=1e-10)
     assert not m.converged_
 
 
@@ -1042,7 +1043,9 @@ def test_cv_keeps_the_unpenalized_fit_of_single_event_folds(standardize):
 def test_a_stopped_fit_is_caught_next_to_an_ordinary_column(n, gap, penalty):
     """With an ordinary covariate beside the far one, its effect sets the
     scale the far coefficient's move is measured on; the far coefficient
-    stopped near 0 (or short) still fails the check."""
+    stopped near 0 (or short) still fails the check. A fit reported as
+    converged is at the root (the joint step takes LASSO at gap 2**28 from
+    0.2% short of it to within 1e-6)."""
     x, t, e = _interior_cohort(n, gap)
     other = np.random.default_rng(3).normal(size=n)
     lam = 0.1 if penalty == "ridge" else 0.25 * gap / n
@@ -1051,8 +1054,11 @@ def test_a_stopped_fit_is_caught_next_to_an_ordinary_column(n, gap, penalty):
         m = PenalizedFineGrayRegression(
             penalty=penalty, standardize=False, lambdas=[lam], max_iter=1000, tol=1e-8
         ).fit(np.column_stack([x[:, 0], other]), t, e)
-    assert not m.converged_
-    assert any(issubclass(w.category, ConvergenceWarning) for w in seen)
+    if m.converged_:
+        assert m.coef_[1] == 0.0  # the root below is that of the far column alone
+        assert m.coef_[0] == pytest.approx(_interior_root(n, gap, penalty, lam), rel=1e-6)
+    else:
+        assert any(issubclass(w.category, ConvergenceWarning) for w in seen)
 
 
 def test_an_ordinary_coefficient_moved_by_a_few_percent_is_caught():
@@ -1069,20 +1075,18 @@ def test_an_ordinary_coefficient_moved_by_a_few_percent_is_caught():
     c = rng.exponential(2, n)
     e[c < t] = 0
     t = np.minimum(t, c)
-    seen = {}
-    real = pfg._descends_in_original
-
-    def spy(*args):
-        seen["args"] = args
-        return real(*args)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(pfg, "_descends_in_original", spy)
-        m = PenalizedFineGrayRegression(
-            penalty="ridge", standardize=False, lambdas=[0.01], tol=1e-7
-        ).fit(np.column_stack([z, far]), t, e)
+    x = np.column_stack([z, far])
+    lam, tol = 0.01, 1e-7
+    m = PenalizedFineGrayRegression(penalty="ridge", standardize=False, lambdas=[lam], tol=tol).fit(
+        x, t, e
+    )
     assert m.converged_
-    x, scale, beta, eta, ctx, penalty, lam, tol, units = seen["args"]
+    # Exercise the coordinate diagnostic directly with the joint solution.
+    _, ctx = m._prepare(x, t, e, None)
+    design, scale, _, _ = pfg._standardize(x, False, ctx)
+    units = pfg._line_units(design[ctx.members])
+    beta, eta, penalty = m.coef_, design @ m.coef_, m._resolve_penalty()
+    real = pfg._descends_in_original
     assert not real(x, scale, beta, eta, ctx, penalty, lam, tol, units)
     moved = beta.copy()
     moved[0] *= 1.01
@@ -1105,19 +1109,22 @@ def _fit_beside_moderate(far, lam, tol):
         m = PenalizedFineGrayRegression(
             penalty="ridge", standardize=False, lambdas=[lam], tol=tol, max_iter=600
         ).fit(x, t, e)
+    # At the solution only the first ten rows contribute to the score
+    # of the second coefficient. Subtract their maximum before exp.
+    z = x[:10, 1] - x[0, 1]
+    weights = np.exp(z * m.coef_[1])
+    assert -(weights @ z) / weights.sum() == pytest.approx(13 * lam * m.coef_[1], rel=1e-9)
     return m, any(issubclass(w.category, ConvergenceWarning) for w in seen)
 
 
 @pytest.mark.parametrize("far", [3.0 * 2.0**52, 3.0 * 2.0**90])
 @pytest.mark.parametrize("tol", [1e-7, 1e-4])
 def test_a_zero_coefficient_whose_first_step_is_tiny_is_followed(far, tol):
-    """The 13-row case beside a column of moderate values: ridge leaves the
-    far coefficient at 0 with a first Newton step of 4e-14 (5e-27 after 20
-    steps with the farther values), but steps along it reach the
-    coordinate's optimum near 0.32 and lower the objective; the fit is not
-    converged, and steps that have not settled do not verify it."""
+    """The moderate column is zero on the last risk set. At the root,
+    all nonmaximal far values in the first set have negligible weight.
+    The separate one-column score gives the same first coefficient."""
     m, warned = _fit_beside_moderate(far, 0.1, tol)
-    assert m.coef_[0] == 0.0
+    assert m.coef_[0] == pytest.approx(_interior_root(13, 1, "ridge", 0.1), rel=1e-10)
     assert not m.converged_
     assert warned
 
@@ -1126,7 +1133,7 @@ def test_steps_along_a_smooth_coordinate_cross_zero():
     """Ridge is smooth at zero: a coefficient of -1e-15 whose optimum along
     its column is near 3.15 is not held at zero by the check."""
     m, warned = _fit_beside_moderate(3.0 * 2.0**52, 0.001, 0.01)
-    assert abs(m.coef_[0]) < 1e-10
+    assert m.coef_[0] == pytest.approx(_interior_root(13, 1, "ridge", 0.001), rel=1e-10)
     assert not m.converged_
     assert warned
 

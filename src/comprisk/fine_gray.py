@@ -63,6 +63,7 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    check_finite_X,
     recode_censoring,
     record_feature_names,
     validate_predict_X,
@@ -554,19 +555,24 @@ def _censoring_weight_term(
     return out
 
 
-def _score_residuals(beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext) -> np.ndarray | None:
+def _score_residuals(
+    beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext, eta: np.ndarray | None = None
+) -> np.ndarray | None:
     """Per-subject score residuals ``eta_i + psi_i`` of Fine & Gray (1999), shape ``(n, p)``.
 
     ``eta_i`` is subject ``i``'s contribution to the weighted score with the
     censoring weights held fixed (the score residual of the weighted Cox
     model, as ``coxph`` uses on ``survival::finegray`` data). ``psi_i`` is
     the part from estimating those weights (:func:`_censoring_weight_term`).
-    ``None`` if a weighted risk set is empty.
+    ``None`` if a weighted risk set is empty. ``eta``, if given, are the
+    linear predictors (``X @ beta`` otherwise), for ``X`` on rotated columns
+    with the fit's own linear predictors (:func:`_rechecked_information`).
     """
     time, event, cg_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
     event_times, G_at_event_times, G_at_subject_times = ctx.event_times, ctx.g_e, ctx.g_s
     n, p = X.shape
-    eta = X @ beta
+    if eta is None:
+        eta = X @ beta
     members = ctx.members
     r, _ = _relative_risk(eta, members)
     # Every term is x_i minus a risk-set mean, so a column shift does not
@@ -1081,13 +1087,127 @@ def _inverse_information(info: np.ndarray) -> np.ndarray:
         return np.full_like(info, np.nan)
 
 
-def _unresolved_curvature(inv_info: np.ndarray) -> bool:
-    """Whether the inverse information gives no variance for some column:
-    singular (NaN), or a diagonal entry that is not positive, as when the
-    likelihood is flat to float64 along a combination of columns (coefficients
-    drifting towards infinity under separation)."""
-    d = np.diag(inv_info)
-    return bool(np.isnan(inv_info).any() or np.any(d <= 0.0))
+# A singular information where the iterations stopped. Assembled from risk-set
+# sums, the information keeps only rounding (about eps times its largest
+# entry, of either sign) of the curvature along a nearly flat combination of
+# the columns, while an identified design whose information sits in few
+# subjects can have a true curvature of 1e-13 (columns scaled to unit
+# curvature): no cutoff on the assembled matrix separates the two. Where the
+# smallest eigenvalue of the information scaled to a unit diagonal is at most
+# _RECHECK_BELOW, the information is recomputed on the columns rotated to its
+# eigenvectors (_rechecked_information), so the curvature of each direction
+# comes from that direction's own centred moments; the fit is singular when
+# the smallest eigenvalue is then at most _SINGULAR_TOL. Both are numerical
+# policies: the first lies far above the rounding of the assembled matrix,
+# the second is eps, a standard error beyond 1/sqrt(eps) times that of a
+# direction of unit curvature.
+_RECHECK_BELOW = float(np.finfo(np.float64).eps) ** 0.5
+_SINGULAR_TOL = float(np.finfo(np.float64).eps)
+
+
+def _two_product(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``(p, e)`` with ``p = fl(a * b)`` and ``a * b = p + e`` exactly (Dekker's
+    product with Veltkamp splitting; the operands here are far from overflow)."""
+    p = a * b
+    split = 134217729.0  # 2**27 + 1
+    t = split * a
+    ah = t - (t - a)
+    al = a - ah
+    t = split * b
+    bh = t - (t - b)
+    bl = b - bh
+    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
+
+
+def _rotate(X: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    """``X @ basis`` as if computed in twice the working precision, then
+    rounded (Ogita, Rump and Oishi's Dot2). Near a flat combination of the
+    columns the rotated column is a difference of nearly equal columns, and a
+    plain product loses most of its digits to cancellation (#398)."""
+    total, err = _two_product(X[:, :1], basis[:1, :])
+    for j in range(1, X.shape[1]):
+        h, r = _two_product(X[:, j : j + 1], basis[j : j + 1, :])
+        new = total + h
+        back = new - total
+        q = (total - (new - back)) + (h - back)
+        total, err = new, err + (q + r)
+    return total + err
+
+
+def _rechecked_information(
+    beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext, info: np.ndarray, shift: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """``(info, basis, eta, score)`` for the variance at ``beta`` (in the unit of ``X``),
+    in the solver's working unit (``X * 2**shift``): the information as the
+    iterations returned it (``basis`` None), or, where it is nearly singular
+    (:data:`_RECHECK_BELOW`), recomputed with centred moments
+    (:func:`_stable_risk_sets`) on the working columns rotated to its
+    eigenvectors scaled to unit curvature, ``X_w @ basis``, at the linear
+    predictors of the fit. The variance in the working unit is then
+    ``basis @ inv(info) @ basis.T``, and ``info``'s eigenvalues are the
+    curvatures with the columns scaled to unit curvature. ``eta`` are the
+    fit's linear predictors (None when not recomputed), for the score
+    residuals on the rotated columns, and ``score`` the score recomputed on
+    them (:func:`_stop_short`). An information with a non-finite entry
+    or a diagonal entry <= 0 is returned as it is."""
+    d = np.diag(info)
+    if d.size == 0 or not np.all(np.isfinite(info)) or np.any(d <= 0.0):
+        return info, None, None, None
+    s = 1.0 / np.sqrt(d)
+    w, Q = np.linalg.eigh(s[:, None] * info * s[None, :])
+    if w[0] > _RECHECK_BELOW:
+        return info, None, None, None
+    X_w = X if np.all(ctx.members) else np.where(ctx.members[:, None], X, 0.0)
+    X_w = np.ldexp(X_w, shift)
+    eta = X_w @ np.ldexp(beta, -shift)  # as _negative_log_pl formed them
+    basis = s[:, None] * Q
+    rotated_x = _rotate(X_w, basis)
+    st = _stable_risk_sets(eta, rotated_x, ctx, drags=False)
+    if st.empty:
+        return info, None, None, None
+    rotated = st.information
+    score = _centered_score(rotated_x, ctx.time, ctx.is_cause, ctx.event_times, st)
+    return (rotated + rotated.T) / 2, basis, eta, score
+
+
+def _stop_short(converged: bool, score, inv_info: np.ndarray, gtol: float) -> float | None:
+    """The Newton decrement from the recomputed score and information
+    (:func:`_rechecked_information`) when the iterations stopped as converged
+    but it is not below ``gtol``: near a flat combination of the columns the
+    assembled score the stopping test used can be mostly rounding (#398).
+    None otherwise (not recomputed, not converged, or below ``gtol``)."""
+    if not converged or score is None or np.isnan(inv_info).any():
+        return None
+    remaining = float(np.sqrt(abs(score @ inv_info @ score)))
+    return None if remaining < gtol else remaining
+
+
+def _unresolved_curvature(info: np.ndarray, inv_info: np.ndarray, rechecked: bool) -> bool:
+    """Whether some combination of the columns has no variance: ``info`` or
+    its inverse has NaN or a diagonal entry <= 0, or ``info`` was recomputed
+    (:func:`_rechecked_information`) and its smallest eigenvalue is at most
+    :data:`_SINGULAR_TOL` (``info - _SINGULAR_TOL * I`` is not positive
+    definite)."""
+    if np.isnan(inv_info).any() or np.any(np.diag(inv_info) <= 0.0):
+        return True
+    if not np.all(np.isfinite(info)) or np.any(np.diag(info) <= 0.0):
+        return True
+    if info.size == 0 or not rechecked:
+        return False
+    # whether info - _SINGULAR_TOL * I is positive definite, by a Cholesky
+    # factorisation after scaling it to a unit diagonal: an eigenvalue of info
+    # itself is resolved only to about eps times the largest one, which a
+    # strong direction makes larger than _SINGULAR_TOL
+    m = info - _SINGULAR_TOL * np.eye(info.shape[0])
+    d = np.diag(m)
+    if np.any(d <= 0.0):
+        return True
+    s = 1.0 / np.sqrt(d)
+    try:
+        np.linalg.cholesky(s[:, None] * m * s[None, :])
+    except np.linalg.LinAlgError:
+        return True
+    return False
 
 
 def _in_unit_of_x(var: np.ndarray, shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1146,7 +1266,9 @@ def _no_estimate_text(estimator, rescale: str, nan: str = "se_, var_, predict an
     )
 
 
-def _diagnose_fit(estimator, X_fit, beta, ctx, nll: float, converged: bool, singular=False) -> bool:
+def _diagnose_fit(
+    estimator, X_fit, beta, ctx, nll: float, converged: bool, singular=False, short=None
+) -> bool:
     """Warn as a Fine-Gray or Cox fit needs (no estimate, separation, unresolved
     linear predictors, iteration limit) and return its ``converged_``. Warned
     before any fitted attribute is set."""
@@ -1164,14 +1286,28 @@ def _diagnose_fit(estimator, X_fit, beta, ctx, nll: float, converged: bool, sing
         warnings.warn(
             f"{type(estimator).__name__}: the information matrix is singular where the "
             "iterations stopped: the design is full rank, but the curvature of the "
-            "partial likelihood along some combination of the columns is below what "
-            "float64 resolves there, as when coefficients drift towards infinity under "
-            "separation. The standard errors are NaN. converged_ is False.",
+            "partial likelihood along some combination of the columns is at most "
+            f"{_SINGULAR_TOL:.1e} (columns scaled to unit curvature), too little to "
+            "give a standard error, as when coefficients drift towards infinity under "
+            "separation or columns are nearly dependent among the subjects that carry "
+            "the information. The standard errors are NaN. converged_ is False.",
             ConvergenceWarning,
             stacklevel=3,
         )
         return False
     if _warn_if_unresolved(estimator, X_fit, beta, ctx, -float(nll)):
+        return False
+    if short is not None:
+        warnings.warn(
+            f"{type(estimator).__name__}: the recomputed Newton decrement is {short:.2g}, "
+            f"which does not meet gtol={estimator.gtol:g}. The information is close to "
+            "singular where the iterations stopped, so the score and information there "
+            "were recomputed with centred moments; the stopping test on the assembled "
+            "ones was decided by their rounding. The coefficients and standard errors "
+            "are where the iterations stopped. converged_ is False.",
+            ConvergenceWarning,
+            stacklevel=3,
+        )
         return False
     if not converged:
         _warn_not_converged(estimator)
@@ -1247,6 +1383,11 @@ class _FGState:
     var_information: np.ndarray | None = None
     var_score_factor: np.ndarray | None = None
     var_shift: np.ndarray | None = None
+    # Where the information was recomputed on rotated columns
+    # (_rechecked_information), the rotation: var_information and
+    # var_score_factor are on the working columns times var_basis. None: no
+    # rotation.
+    var_basis: np.ndarray | None = None
 
     def __setstate__(self, state: dict) -> None:
         _restore_prediction_mode(self, state)
@@ -1305,7 +1446,14 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         in one example), but keeping it gives exact agreement with ``crr`` on
         tied data. comprisk does not follow ``crr``'s stratum sum, because that
         leaves out a term the weights depend on. When ``False``, ``se_`` is the
-        model-based ``sqrt(diag(inv(info)))``.
+        model-based ``sqrt(diag(inv(info)))``. With separation along a
+        combination of the columns (such as a factor whose reference level has
+        no target events), a fit can report ``converged_`` True without a
+        warning at the default ``separation_check``; the model-based standard
+        errors are then huge, but the robust ones can look ordinary (0.4 to 1.0
+        with coefficients near 30, against 1e6, on a 29-subject example), so
+        they do not reveal it (``crr`` behaves the same).
+        ``separation_check="thorough"`` warns on such a fit.
     separation_check : {"basic", "thorough"}, default "basic"
         How ``fit`` looks for separation: a combination of covariates along
         which the partial likelihood keeps increasing, so that some
@@ -1427,6 +1575,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
+        check_finite_X(X)
 
         time_arr, event_arr = resolve_time_event(time, event, y, self.cencode)
         time_arr = np.asarray(time_arr, dtype=np.float64)
@@ -1493,8 +1642,13 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
 
         # Variance: naive plug-in (default) or cluster-robust sandwich, taken
         # in the solver's working unit and brought back to the unit of X.
-        inv_info = _inverse_information(info)
-        singular = not beyond and _unresolved_curvature(inv_info)
+        if beyond:
+            var_info, basis, eta_w, score_w = info, None, None, None
+        else:
+            var_info, basis, eta_w, score_w = _rechecked_information(beta, X_fit, ctx, info, shift)
+        inv_info = _inverse_information(var_info)
+        singular = not beyond and _unresolved_curvature(var_info, inv_info, basis is not None)
+        short = None if singular else _stop_short(converged, score_w, inv_info, self.gtol)
 
         score_factor = None
         if beyond or singular:
@@ -1504,17 +1658,24 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             # the solver's working matrix: rows outside every risk set set to
             # 0 (no subject's score residual depends on them) and scaled
             X_w = X_fit if np.all(ctx.members) else np.where(ctx.members[:, None], X_fit, 0.0)
-            var, score_factor = self._cluster_robust_sandwich(
-                np.ldexp(beta, -shift), np.ldexp(X_w, shift), ctx, inv_info
-            )
+            beta_w, X_w = np.ldexp(beta, -shift), np.ldexp(X_w, shift)
+            if basis is not None:
+                # residuals on the rotated columns of the recomputed
+                # information, at the fit's own linear predictors
+                X_w = _rotate(X_w, basis)
+            var, score_factor = self._cluster_robust_sandwich(beta_w, X_w, ctx, inv_info, eta=eta_w)
         else:
             var = inv_info
+        if basis is not None and not singular:
+            var = basis @ var @ basis.T
+            var = (var + var.T) / 2
         # what contrast_var needs, in the working unit (None where var_ is NaN)
         keep = not (beyond or singular)
         var_parts = dict(
-            var_information=info.copy() if keep else None,
+            var_information=var_info.copy() if keep else None,
             var_score_factor=score_factor if keep else None,
             var_shift=shift.astype(np.int64) if keep else None,
+            var_basis=basis if keep else None,
         )
         se, var = _in_unit_of_x(var, shift)
         with np.errstate(over="ignore", invalid="ignore"):
@@ -1532,7 +1693,9 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             bt, bdL, log_cum, parts = _undefined_baseline(ctx)
         else:
             bt, bdL, log_cum, parts = _baseline_subdist_hazard(beta, X_fit, ctx)
-        converged = _diagnose_fit(self, X_fit, beta, ctx, nll, converged, singular=singular)
+        converged = _diagnose_fit(
+            self, X_fit, beta, ctx, nll, converged, singular=singular, short=short
+        )
         self.coef_ = beta
         self.var_ = var
         self.se_ = se
@@ -1560,7 +1723,12 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         return self
 
     def _cluster_robust_sandwich(
-        self, beta: np.ndarray, X: np.ndarray, ctx: RiskSetContext, inv_info: np.ndarray
+        self,
+        beta: np.ndarray,
+        X: np.ndarray,
+        ctx: RiskSetContext,
+        inv_info: np.ndarray,
+        eta: np.ndarray | None = None,
     ) -> np.ndarray:
         """Fine & Gray (1999) sandwich ``I^-1 (sum_i u_i u_i') I^-1``, as ``cmprsk::crr``.
 
@@ -1571,7 +1739,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         of ``U`` (``None`` in the fallback), from which :meth:`contrast_var`
         takes a contrast's variance without the stored matrix.
         """
-        U = _score_residuals(beta, X, ctx)
+        U = _score_residuals(beta, X, ctx, eta=eta)
         if U is None:
             return inv_info, None
         B = U @ inv_info
@@ -1615,6 +1783,9 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             out = C @ self.var_ @ C.T
         else:
             Cw = np.ldexp(C, state.var_shift)  # the contrast in the working unit
+            basis = getattr(state, "var_basis", None)
+            if basis is not None:
+                Cw = _rotate(Cw, basis)  # on the rotated columns of the information
             Y = np.linalg.solve(info, Cw.T)
             R = state.var_score_factor
             if R is None:

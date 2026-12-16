@@ -30,6 +30,7 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    check_finite_X,
     recode_censoring,
     record_feature_names,
     validate_predict_X,
@@ -42,7 +43,9 @@ from comprisk.fine_gray import (
     _inverse_information,
     _negative_log_pl,
     _newton_raphson_fg,
+    _rechecked_information,
     _separation_check,
+    _stop_short,
     _unresolved_curvature,
 )
 
@@ -199,6 +202,7 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
+        check_finite_X(X)
         time_arr, event_arr = resolve_time_event(time, event, y, self.cencode)
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
@@ -224,16 +228,28 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
             X_fit, ctx, max_iter=self.max_iter, gtol=self.gtol
         )
 
-        inv_info = _inverse_information(info)
-        singular = not _no_estimate(beta) and _unresolved_curvature(inv_info)
+        if _no_estimate(beta):
+            var_info, basis, score_w = info, None, None
+        else:
+            var_info, basis, _, score_w = _rechecked_information(beta, X_fit, ctx, info, shift)
+        inv_info = _inverse_information(var_info)
+        singular = not _no_estimate(beta) and _unresolved_curvature(
+            var_info, inv_info, basis is not None
+        )
+        short = None if singular else _stop_short(converged, score_w, inv_info, self.gtol)
         if _no_estimate(beta) or singular:
             inv_info = np.full_like(inv_info, np.nan)
+        elif basis is not None:
+            inv_info = basis @ inv_info @ basis.T
+            inv_info = (inv_info + inv_info.T) / 2
         se, inv_info = _in_unit_of_x(inv_info, shift)
 
         # The null likelihood does not depend on X; zeros keep its unused
         # score and information finite in any unit of X.
         nll0, _, _ = _negative_log_pl(np.zeros_like(beta), np.zeros_like(X_fit), ctx)
-        converged = _diagnose_fit(self, X_fit, beta, ctx, nll, converged, singular=singular)
+        converged = _diagnose_fit(
+            self, X_fit, beta, ctx, nll, converged, singular=singular, short=short
+        )
         self.coef_ = beta
         self.var_ = inv_info
         self.se_ = se

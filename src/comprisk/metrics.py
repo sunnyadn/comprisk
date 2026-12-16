@@ -27,7 +27,7 @@ from typing import NamedTuple
 import numpy as np
 from numba import njit
 
-from comprisk._validation import check_time_event
+from comprisk._validation import check_cause, check_time_event
 
 __all__ = [
     "concordance_index_cr",
@@ -59,7 +59,7 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
         Predicted risk score for the cause of interest. Higher values
         should indicate higher risk.
     cause : int, default 1
-        The cause of interest.
+        The cause of interest, a positive event code (``0`` is censoring).
 
     Returns
     -------
@@ -84,6 +84,7 @@ def concordance_index_cr(event, time, estimate, cause: int = 1) -> float:
     >>> 0.0 <= c <= 1.0
     True
     """
+    check_cause(cause)
     event = np.asarray(event)
     time = np.asarray(time, dtype=float)
     estimate = np.asarray(estimate, dtype=float)
@@ -183,7 +184,8 @@ def concordance_index_uno_cr(
         Per-subject event code, observed time, and predicted risk score
         for the cause of interest.
     cause : int
-        Cause of interest (keyword-only).
+        Cause of interest (keyword-only), a positive event code (``0`` is
+        censoring).
     tau : float, optional
         Truncation time for the cases.
 
@@ -205,6 +207,7 @@ def concordance_index_uno_cr(
     >>> 0.0 <= c <= 1.0
     True
     """
+    check_cause(cause)
     return _wolbers_cindex(time, event, estimate, cause, tau=tau, ipcw=True)
 
 
@@ -453,7 +456,7 @@ def _wolbers_cindex(
 def _wolbers_influence(time, event, estimate, cause: int, tau: float | None = None):
     """Point estimate and per-subject influence of :func:`_wolbers_cindex`.
 
-    Returns ``(C, phi)``: ``phi`` has one entry per row with a finite estimate
+    Returns ``(C, phi)``: ``phi`` has one entry per row whose estimate is not NaN
     and is scaled so that ``Var(C) = sum(phi**2) / n**2``. It has a pair term
     (the U-statistic part, censoring weights held fixed) and a censoring term
     that propagates the Kaplan-Meier estimate of ``G`` through every weight.

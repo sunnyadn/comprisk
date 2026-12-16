@@ -965,6 +965,90 @@ def test_invalid_l1_ratio_raises():
         )
 
 
+# The reviewer's six subjects for the grid checks.
+_GRID_X = np.array([[1.0], [1.0], [-1.0], [-1.0], [1.0], [-1.0]])
+_GRID_T = np.array([1.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+_GRID_E = np.array([1, 1, 1, 0, 2, 0])
+
+
+@pytest.mark.parametrize(
+    "lambdas, match",
+    [
+        ([np.nan, 0.1], "finite"),
+        ([np.inf], "finite"),
+        ([0.1, -np.inf], "finite"),
+        ([-0.01], "non-negative"),
+        ([0.1, -0.01], "non-negative"),
+        ([[0.1, 0.2]], "1-D"),
+        (0.1, "1-D"),
+        ([], "non-empty"),
+    ],
+)
+def test_invalid_explicit_lambdas_raise(lambdas, match):
+    """A NaN in the grid got a finite CV deviance and was selected
+    (``lambda_ = nan``, also by BIC; 0.11.0 raised ``LinAlgError``), and a
+    negative or infinite ``lambda`` gave a fit reported as converged."""
+    for kw in ({}, {"cv": 3, "cv_random_state": 2, "n_jobs": 1}):
+        with pytest.raises(ValueError, match=f"lambdas must be .*{match}"):
+            PenalizedFineGrayRegression(penalty="ridge", lambdas=lambdas, **kw).fit(
+                _GRID_X, _GRID_T, _GRID_E
+            )
+
+
+def test_valid_explicit_lambdas_are_unchanged():
+    """0 (no penalty) and an unsorted list stay valid."""
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.0, 0.1, 0.05]).fit(
+        _GRID_X, _GRID_T, _GRID_E
+    )
+    np.testing.assert_array_equal(m.lambdas_, [0.1, 0.05, 0.0])
+    assert np.isfinite(m.lambda_)
+
+
+@pytest.mark.parametrize("ratio", [0.0, -1.0, 1.0, 2.0, np.nan, np.inf])
+def test_invalid_lambda_min_ratio_raises(ratio):
+    """``lambda_min_ratio=0`` made the automatic grid ``[nan, 0, 0, ...]``, a
+    negative or NaN ratio an all-NaN grid, and a ratio above 1 an ascending
+    one."""
+    with pytest.raises(ValueError, match=r"lambda_min_ratio must be .*\(0, 1\)"):
+        PenalizedFineGrayRegression(lambda_min_ratio=ratio).fit(_GRID_X, _GRID_T, _GRID_E)
+
+
+def test_lambda_min_ratio_that_underflows_raises():
+    with pytest.raises(ValueError, match="underflows"):
+        PenalizedFineGrayRegression(lambda_min_ratio=5e-324).fit(_GRID_X, _GRID_T, _GRID_E)
+
+
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"penalty": "mcp", "gamma": np.nan}, "gamma must be > 1 for MCP and finite"),
+        ({"penalty": "mcp", "gamma": np.inf}, "gamma must be > 1 for MCP and finite"),
+        ({"penalty": "scad", "gamma": np.nan}, "gamma must be > 2 for SCAD and finite"),
+        ({"penalty": "scad", "gamma": np.inf}, "gamma must be > 2 for SCAD and finite"),
+        ({"tol": np.nan}, "tol must be"),
+        ({"tol": np.inf}, "tol must be"),
+        ({"tol": -1.0}, "tol must be"),
+        ({"max_iter": -3}, "max_iter must be"),
+        ({"max_iter": 0}, "max_iter must be"),
+        ({"max_iter": 2.5}, "max_iter must be"),
+    ],
+)
+def test_invalid_numeric_hyperparameters_raise(kw, match):
+    """gamma=NaN raised ``LinAlgError`` (MCP) or ran to ``max_iter`` (SCAD);
+    gamma=inf, and tol=inf, gave fits reported as converged; tol=NaN or
+    negative, and max_iter of 0 or below, ran without iterating to a
+    convergence warning."""
+    with pytest.raises(ValueError, match=match):
+        PenalizedFineGrayRegression(lambdas=[0.1], **kw).fit(_GRID_X, _GRID_T, _GRID_E)
+
+
+def test_boundary_hyperparameters_stay_valid():
+    """tol=0 and max_iter=1 are not rejected."""
+    PenalizedFineGrayRegression(lambdas=[0.1], tol=0.0).fit(_GRID_X, _GRID_T, _GRID_E)
+    with pytest.warns(ConvergenceWarning):
+        PenalizedFineGrayRegression(lambdas=[0.1], max_iter=1).fit(_GRID_X, _GRID_T, _GRID_E)
+
+
 def test_no_cause_events_raises():
     x, time, event = _toy_cr(n=120)
     event = np.where(event == 1, 2, event)  # delete all cause-1 events
@@ -1082,7 +1166,7 @@ def test_cv_with_no_valid_fold_raises(monkeypatch):
     monkeypatch.setattr(
         PenalizedFineGrayRegression,
         "_cross_validate",
-        lambda self, *a: (nan, nan, 3, 0, 0, 0, 2),
+        lambda self, *a: ((nan, nan, 3, 0, 0, 0, 2), {}),
     )
     est = PenalizedFineGrayRegression(lambdas=[0.3, 0.1], cv=3, cv_random_state=0)
     with pytest.raises(ValueError, match="could not score any lambda"):
@@ -1436,7 +1520,21 @@ def test_a_sweep_that_raises_the_objective_is_redone_exactly(kind, kw, monkeypat
     b = PenalizedFineGrayRegression(**est).fit(*_outside_subject_data(1000.0))
     assert b.converged_path_.all()
     np.testing.assert_allclose(b.coef_path_, a.coef_path_, rtol=0, atol=1e-4)
-    np.testing.assert_allclose(b.deviance_path_, a.deviance_path_, rtol=1e-6)
+    # The two fits stop at different points within tol (the joint step can
+    # move one closer to the minimum), so compare the penalized objectives,
+    # which are flat there, rather than the deviances.
+    n = len(_outside_subject_data(0.0)[1])
+    alpha = 0.0 if kind == "ridge" else kw.get("l1_ratio", 1.0)
+    pen = pfg._Penalty("lasso", alpha, np.nan)
+
+    def objective(m):
+        return np.array([
+            m.deviance_path_[k] / (2 * n)
+            + sum(pen.value(c, lam * alpha, lam * (1 - alpha)) for c in m.coef_path_[:, k])
+            for k, lam in enumerate(m.lambdas_)
+        ])  # fmt: skip
+
+    np.testing.assert_allclose(objective(b), objective(a), rtol=0, atol=1e-10)
 
 
 def test_psh_working_with_risk_sets_far_apart():
@@ -1579,29 +1677,22 @@ def test_joint_separation_is_detected_along_the_fitted_direction(kind):
 
 
 def test_joint_separation_fit_is_reproducible():
-    """Pins a joint-separation path (another seed of the example above): the
-    fitted-direction check runs on every sweep after _CHECK_AFTER, and checking
-    less often changed the coefficients, standard errors and BIC at this
-    lambda. It reaches max_iter there, so it is kept in the path for diagnosis
-    but not selected (lambda = 0.0196 was BIC's choice until 0.12.0; since the
-    steps inside MCP's flat tail are closed-form again, that lambda is found
-    separated and three smaller ones reach max_iter; the last but two is pinned)."""
+    """Pins a joint-separation path (another seed of the example above). The
+    two coefficients separate the data together, and MCP is flat beyond
+    gamma * lambda, so below the first lambda (where zero is a local minimum)
+    the penalized objective has no finite minimizer. Until the joint step, the
+    coordinate steps crawled along the separating direction and the three
+    smallest lambdas reached max_iter (0.000742 at coefficients 14.44 and
+    -14.34); the joint step follows that direction, and they are found
+    separated like the others. None is selected."""
     X, time, event, cg = _joint_separation_data(seed=37)
-    with (
-        pytest.warns(ConvergenceWarning, match="no finite minimizer"),
-        pytest.warns(ConvergenceWarning, match="did not converge"),
-    ):
+    with pytest.warns(ConvergenceWarning, match="at 19 of 20 lambdas .* no finite minimizer"):
         m = PenalizedFineGrayRegression(penalty="mcp", n_lambda=20).fit(X, time, event, cengroup=cg)
-    at = np.flatnonzero(np.isclose(m.lambdas_, 0.000741665475261548, rtol=1e-12, atol=0.0))
-    assert at.size == 1 and not m.converged_path_[at[0]] and m.n_iter_path_[at[0]] == 1000
-    np.testing.assert_allclose(
-        m.coef_path_[:, at[0]], [14.443234337946887, -14.336528839443634], rtol=1e-9
-    )
-    np.testing.assert_allclose(
-        m.se_path_[:, at[0]], [8.325506039488229, 8.296401127862044], rtol=1e-9
-    )
-    np.testing.assert_allclose(m.bic_path_[at], [15.229087051899725], rtol=1e-9)
-    assert m.lambda_ != m.lambdas_[at[0]] and m.converged_
+    assert m.converged_path_.tolist() == [True] + [False] * 19
+    assert np.all(m.n_iter_path_ < 1000)
+    assert np.all(np.isnan(m.se_path_[:, 1:])) and np.all(np.isnan(m.bic_path_[1:]))
+    assert np.all(np.sign(m.coef_path_[:, 1:]) == np.array([[1.0], [-1.0]]))
+    assert m.lambda_ == m.lambdas_[0] and m.converged_
 
 
 @pytest.mark.parametrize("cv", [None, 3])
@@ -2124,3 +2215,737 @@ def test_nonzero_closed_form_point_is_checked_before_convergence():
     m = PenalizedFineGrayRegression(penalty="mcp", lambdas=[0.209], tol=1e-9).fit(x, t, e)
     assert m.converged_path_[0]
     assert m.coef_[0] == pytest.approx(np.log(13 * 11 / 24), rel=1e-6)
+
+
+def _collinear_pair():
+    """16 subjects, one risk set of five target events; two covariates x and
+    x + 2**-16 z, so the coefficients' sum a and 2**-16 times the second, b,
+    are the well-conditioned effects. At lambda = 0 both are log 2 (tanh a =
+    tanh b = 3/5); crr gives deviance 23.87099208."""
+    x = np.repeat([1.0, 1.0, -1.0, -1.0], 4)
+    z = np.repeat([1.0, -1.0, 1.0, -1.0], 4)
+    event = np.isin(np.arange(16), [0, 1, 2, 4, 8]).astype(int)
+    return np.column_stack([x, x + 2.0**-16 * z]), 2.0 - event, event
+
+
+@pytest.mark.parametrize("kind", ["ridge", "lasso", "elasticnet", "mcp", "scad"])
+def test_collinear_pair_converges_to_the_minimum(kind):
+    """Coordinate steps move the nearly collinear pair only a little along its
+    difference per sweep, and the relative change fell below tol there: from
+    the ridge warm start at 0.05, lambda = 0 reported converged after seven
+    sweeps at deviance 25.80 (b = 5e-6), with one group's risk 39% instead of
+    18%. The joint step on the nonzero coefficients reaches the minimum."""
+    X, time, event = _collinear_pair()
+    m = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.05, 0.0]).fit(X, time, event)
+    assert m.converged_path_[1]
+    np.testing.assert_allclose(m.deviance_path_[1], 23.870992081962665, rtol=1e-10)
+    b = m.coef_path_[:, 1]
+    np.testing.assert_allclose([b[0] + b[1], 2.0**-16 * b[1]], [np.log(2.0)] * 2, rtol=1e-4)
+    ref = FineGrayRegression().fit(X, time, event)
+    rows = X[::4]
+    want = ref.predict_cumulative_incidence(rows, [1.0]).ravel()  # 0.551, 0.181, 0.181, 0.049
+    m_at_0 = PenalizedFineGrayRegression(penalty=kind, lambdas=[0.0]).fit(X, time, event)
+    assert m_at_0.converged_
+    np.testing.assert_allclose(
+        m_at_0.predict_cumulative_incidence(rows, [1.0]).ravel(), want, rtol=1e-4
+    )
+
+
+def test_collinear_pair_small_ridge_matches_an_independent_minimum():
+    """lambda = 1e-10 alone: the independent minimum has b = 0.16041933. The
+    coordinate steps stopped at b = 5e-6."""
+    X, time, event = _collinear_pair()
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[1e-10]).fit(X, time, event)
+    assert m.converged_
+    np.testing.assert_allclose(2.0**-16 * m.coef_[1], 0.16041933, rtol=1e-6)
+
+
+def test_collinear_pair_cross_validation_selects_the_minimum():
+    """Rows repeated four times, three folds. With the training fits at their
+    minima the CV deviances are 192.6039 and 186.0111 and lambda = 0 is
+    selected; the stopped-short fits gave 192.86 at 0 and selected 0.05."""
+    X, time, event = _collinear_pair()
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[0.05, 0.0], cv=3, cv_random_state=1, n_jobs=1
+    ).fit(np.tile(X, (4, 1)), np.tile(time, 4), np.tile(event, 4))
+    np.testing.assert_allclose(m.cv_deviance_, [192.603879, 186.011122], rtol=1e-6)
+    assert m.lambda_min_ == 0.0
+
+
+def _factorial_cohort(sizes, counts, h, k):
+    """Eight groups of a 2**3 factorial in (x, z, v), group g of size sizes[g]
+    with its first counts[g] subjects target events (the rest competing, so
+    one target risk set holds everyone); covariates x, x + h z, x + k v. The
+    effects a = b1 + b2 + b3, b = h b2, c = k b3 are well-conditioned and the
+    partial likelihood is separable in them."""
+    from itertools import product
+
+    u = np.repeat(np.array(list(product([1.0, -1.0], repeat=3))), sizes, axis=0)
+    event = np.concatenate([np.arange(n) < c for n, c in zip(sizes, counts, strict=True)]).astype(
+        int
+    )
+    x, z, v = u.T
+    return np.column_stack([x, x + h * z, x + k * v]), 2.0 - event, event
+
+
+def test_cancelling_coefficients_do_not_hide_a_remaining_move():
+    """Two coefficients near +-25,000 cancel in the linear predictor. The
+    joint step's move test, against the largest single effect, let a move of
+    0.24 in the third effect pass as converged: deviance 140.577 instead of
+    139.724, one group's risk 62.5% instead of 71.8%, with no warning (0.11.0
+    reached max_iter and warned). The step's predicted decrease of the
+    objective does not depend on how the coefficients share the fit. At
+    lambda = 0: a = b = atanh(1/8), c = log(25) / 2 (crr agrees)."""
+    X, time, event = _factorial_cohort([2, 50] * 4, [2, 3, 2, 2, 2, 2, 2, 1], 5e-6, 0.02)
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.0]).fit(X, time, event)
+    assert m.converged_
+    np.testing.assert_allclose(m.deviance_path_[0], 139.723542019421, rtol=1e-8)
+    b = m.coef_
+    np.testing.assert_allclose(
+        [b.sum(), 5e-6 * b[1], 0.02 * b[2]],
+        [np.arctanh(0.125), np.arctanh(0.125), 0.5 * np.log(25.0)],
+        rtol=1e-5,
+    )
+
+
+def test_cancelling_coefficients_cross_validation_selects_as_independent_folds():
+    """Independently minimized training folds select lambda = 1e-11 (CV
+    deviances 667.438 and 667.747); the cancellation above selected 0."""
+    X, time, event = _factorial_cohort([18] * 8, [18, 1, 16, 0, 15, 0, 13, 1], 1e-5, 0.02)
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[1e-11, 0.0], cv=3, cv_random_state=8, n_jobs=1
+    ).fit(X, time, event)
+    assert m.lambda_ == 1e-11
+
+
+@pytest.mark.parametrize(
+    "kind, lambdas, h",
+    [("ridge", [0.0], 2.0**-26), ("ridge", [1e-17], 2.0**-26), ("lasso", [0.05, 0.0], 2.0**-25)],
+)
+def test_a_joint_check_that_cannot_be_made_is_not_convergence(kind, lambdas, h):
+    """With the pair x, x + h z this close, the joint curvature at lambda = 0
+    (or a ridge part of 1e-17) is not positive definite in float64, so the
+    joint step cannot check the fit. It used to return as if it had: the fit
+    was reported converged at deviance 25.39 to 25.80 (minimum 23.87), with
+    no warning, where 0.11.0 warned. Now it is not converged, and says why."""
+    X, time, event = _collinear_pair()
+    z = (X[:, 1] - X[:, 0]) * 2.0**16
+    X = np.column_stack([X[:, 0], X[:, 0] + h * z])
+    if kind == "ridge" and lambdas[-1] > 0:
+        # The positive ridge now has a joint solve. The resulting predictions
+        # still suffer too much cancellation in double precision.
+        with pytest.warns(ConvergenceWarning, match="resolve the differences"):
+            m = PenalizedFineGrayRegression(penalty=kind, lambdas=lambdas).fit(X, time, event)
+        assert not m.converged_
+        assert np.isnan(m.bic_path_).all() and np.isnan(m.se_).all()
+        return
+    with pytest.warns(ConvergenceWarning, match="joint check"):
+        m = PenalizedFineGrayRegression(penalty=kind, lambdas=lambdas).fit(X, time, event)
+    assert not m.converged_path_[-1]
+    assert m.deviance_path_[-1] > 23.870992081962665 + 0.1
+
+
+def test_a_duplicated_column_is_not_reported_converged_at_lambda_zero():
+    """A duplicated column: the coefficients are not identified at lambda = 0,
+    and the joint curvature is singular. The fit stopped at deviance 25.80
+    (the identified minimum is 23.87) and was reported converged."""
+    X, time, event = _collinear_pair()
+    X = np.column_stack([X[:, 0], X])
+    with pytest.warns(ConvergenceWarning):
+        m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.05, 0.0]).fit(X, time, event)
+    assert not m.converged_path_[1]
+
+
+@pytest.mark.parametrize("h, singular", [(2.0**-26, True), (2.0**-20, True), (2.0**-16, False)])
+def test_standard_errors_at_the_rank_cutoff(h, singular):
+    """Two columns agreeing to h at lambda = 0: the information along their
+    difference is about h**2 on a unit diagonal. The pseudo-inverse dropped
+    that direction and reported standard errors of 0.20 where the information
+    gives 1 / (h sqrt(8)) = 2.4e7 (h = 2**-26). Within FineGrayRegression's
+    rank cutoff (h = 2**-26, 2**-20) they are NaN, with a warning; above it
+    (h = 2**-16) they are accurate."""
+    x = np.repeat([1.0, 1.0, -1.0, -1.0], 4)
+    z = np.repeat([1.0, -1.0, 1.0, -1.0], 4)
+    event = np.isin(np.arange(16), [0, 1, 2, 4, 5, 6, 8, 12]).astype(int)
+    X = np.column_stack([x, x + h * z])
+    model = PenalizedFineGrayRegression(penalty="ridge", lambdas=[0.0])
+    if singular:
+        with pytest.warns(UserWarning, match="standard errors are NaN"):
+            m = model.fit(X, 2.0 - event, event)
+        assert np.all(np.isnan(m.se_))
+    else:
+        m = model.fit(X, 2.0 - event, event)
+        np.testing.assert_allclose(m.se_[1], 1.0 / (h * np.sqrt(8.0)), rtol=1e-4)
+
+
+def _balanced_signs(k):
+    """All sign patterns, four subjects per cell and one common risk set."""
+    signs = np.indices((2,) * k).reshape(k, -1)
+    x = np.repeat(2.0 * signs - 1.0, 4, axis=1)
+    i = np.arange(x.shape[1])
+    event = np.where((i % 4 == 0) | (i >= i.size - 4), 1, 2)
+    return x, np.ones(i.size), event
+
+
+@pytest.mark.parametrize("h", [2.0**-20, 2.0**-24])
+def test_lasso_can_cross_zero_in_a_joint_move(h):
+    """The optimum has signs (-,+,+). A step confined to the current
+    signs used to stop with a gap of 0.51 on the deviance scale."""
+    (u, v, w), time, event = _balanced_signs(3)
+    a = 0.0013
+    x = np.column_stack([u, w + a * u, u + h * v])
+    lam = h / 100
+    # In coordinates u,w,v the likelihood separates. The score for
+    # coordinate t is 3 - 11*tanh(t). Include the L1 slope in that basis.
+    effects = np.arctanh((3 + 32 * lam * np.array([1, -1 - a, -2 / h])) / 11)
+    b = np.linalg.solve(np.array([[1, a, 1], [0, 1, 0], [0, 0, h]]), effects)
+    assert np.array_equal(np.sign(b), [-1, 1, 1])
+    eta = effects @ np.array([u, w, v])
+    expected = 2 * (
+        11 * np.logaddexp.reduce(eta) - eta[event == 1].sum() + 32 * lam * np.abs(b).sum()
+    )
+    m = PenalizedFineGrayRegression(penalty="lasso", lambdas=[lam], standardize=False).fit(
+        x, time, event
+    )
+    assert m.converged_
+    assert np.array_equal(np.sign(m.coef_), np.sign(b))
+    actual = m.deviance_path_[0] + 64 * lam * np.abs(m.coef_).sum()
+    assert actual == pytest.approx(expected, abs=1e-5)
+
+
+def test_lasso_path_and_cold_start_agree_on_the_penalized_objective():
+    rng = np.random.default_rng(11)
+    x, z, w = rng.standard_normal((3, 40))
+    eta = np.array([0.15, 0.6, 0.3]) @ np.stack([x, z, w])
+    event = np.where(rng.random(40) < 1 / (1 + np.exp(-eta)), 1, 2)
+    time = rng.permutation(np.arange(1, 41)) + rng.random(40) * 0.5
+    design = np.column_stack([x, x + 1e-5 * z, w])
+    path = PenalizedFineGrayRegression(
+        penalty="lasso", n_lambda=12, lambda_min_ratio=1e-7, standardize=False
+    ).fit(design, time, event)
+    lam = path.lambdas_[9]
+    cold = PenalizedFineGrayRegression(penalty="lasso", lambdas=[lam], standardize=False).fit(
+        design, time, event
+    )
+    for m, j in [(path, 9), (cold, 0)]:
+        assert m.converged_path_[j]
+        objective = m.deviance_path_[j] + 80 * lam * np.abs(m.coef_path_[:, j]).sum()
+        assert objective == pytest.approx(149.61382174, abs=1e-5)
+
+
+def test_unresolved_joint_direction_is_excluded_from_bic():
+    (u, v), time, event = _balanced_signs(2)
+    x = np.column_stack([u, u + 2.0**-48 * v])
+    with pytest.warns(ConvergenceWarning, match="joint check"):
+        m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[2.0, 0.0], standardize=False).fit(
+            x, time, event
+        )
+    np.testing.assert_array_equal(m.converged_path_, [True, False])
+    assert m.lambda_ == 2.0
+
+
+@pytest.mark.parametrize("scale,lam", [(3.0, 1e-10), (5.0, 1e-10), (5.0, 1e-9)])
+def test_rank_one_ridge_standard_errors(scale, lam):
+    (u, _), time, event = _balanced_signs(2)
+    c = np.array([1.0, scale])
+    x = u[:, None] * c
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[lam], standardize=False).fit(
+        x, time, event
+    )
+    # I = q c c.T. The ridge term makes the inverse unique even though
+    # the sampling variation is confined to the span of c.
+    q = 7 / np.cosh(m.coef_ @ c) ** 2
+    expected = np.sqrt(q) * c / (q * (c @ c) + len(u) * lam)
+    np.testing.assert_allclose(m.se_, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0**32])
+def test_ridge_standard_errors_preserve_a_small_independent_component(scale):
+    (u, v), time, event = _balanced_signs(2)
+    h = 2.0**-30
+    lam = 1e-10
+    x = np.column_stack([u, scale * (u + h * v)])
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[lam]).fit(x, time, event)
+    b = m.coef_ * [1, scale]
+    # In this balanced design u and v are independent even after
+    # weighting. Evaluate the two contributions before squaring them.
+    q = 7 / np.cosh(b.sum()) ** 2
+    z = 7 / np.cosh(h * b[1]) ** 2
+    r = len(u) * lam
+    det = q * z * h * h + r * (2 * q + h * h * z + r)
+    expected = (
+        np.hypot(np.sqrt(q) * np.array([r + z * h * h, r]), np.sqrt(z) * h * np.array([-q, q + r]))
+        / det
+    )
+    np.testing.assert_allclose(m.se_ * [1, scale], expected, rtol=1e-5)
+
+
+def test_information_factor_with_ties_and_stratified_censoring():
+    """Check the factor against a direct sum of centered risk-set rows."""
+    from comprisk.penalized_fine_gray import _information_root
+
+    rng = np.random.default_rng(42)
+    time = rng.integers(1, 24, 112).astype(float)
+    event = rng.integers(0, 3, len(time))
+    x = rng.normal(size=(len(time), 3))
+    beta = np.array([0.2, -0.4, 0.3])
+    cg, et, ge, gs = ipcw(time, event, rng.integers(0, 3, len(time)))
+    root = _information_root(x, beta, risk_sets(time, event, cg, et, ge, gs))
+    expected = np.zeros((3, 3))
+    for j, t in enumerate(et):
+        w = (time >= t).astype(float)
+        comp = (time < t) & (event == 2) & (gs > 0)
+        w[comp] = ge[j, cg[comp]] / gs[comp]
+        w *= np.exp(x @ beta)
+        w /= w.sum()
+        diff = x - w @ x
+        expected += np.sum((time == t) & (event == 1)) * (diff.T * w) @ diff
+    np.testing.assert_allclose(root.T @ root, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_duplicate_lasso_column_preserves_cv_candidates():
+    """Adding a copy of x does not change the minimum L1 cost for its effect."""
+    rng = np.random.default_rng(0)
+    x, z = rng.standard_normal((2, 40))
+    time = rng.exponential(1 / np.exp(0.9 * x + 0.5 * z))
+    event = np.where(rng.random(40) < 0.6, 1, 2)
+    opts = dict(penalty="lasso", standardize=False, cv=3, cv_random_state=0, n_jobs=1)
+    base = PenalizedFineGrayRegression(n_lambda=10, **opts).fit(np.c_[x, z], time, event)
+    dup = PenalizedFineGrayRegression(lambdas=base.lambdas_, **opts).fit(
+        np.c_[x, x, z], time, event
+    )
+    assert np.all(dup.converged_path_)
+    assert np.all(np.isfinite(dup.cv_deviance_))
+    assert dup.lambda_min_ == base.lambda_min_
+    np.testing.assert_allclose(dup.cv_deviance_, base.cv_deviance_, rtol=1e-4)
+
+
+def test_wide_lasso_matches_exact_optimum():
+    """With more columns than rows, the L1 minimum can still be identified.
+
+    The L1 cost for the two identifiable effects is the sum of their
+    magnitudes. Both gradients are 7*tanh(effect) - 3 before the penalty.
+    """
+    from decimal import Decimal, localcontext
+
+    (u, v), time, event = _balanced_signs(2)
+    x = np.tile(np.c_[u, v], (1, 12))
+    lam = 1e-4
+    m = PenalizedFineGrayRegression(penalty="lasso", lambdas=[lam], standardize=False).fit(
+        x, time, event
+    )
+    with localcontext() as ctx:
+        ctx.prec = 70
+        target = (3 - len(x) * Decimal(lam)) / 7
+        b = ((1 + target) / (1 - target)).ln() / 2
+        cosh = (b.exp() + (-b).exp()) / 2
+        minimum = 2 * (7 * (len(x) * cosh**2).ln() - 6 * b + 2 * len(x) * Decimal(lam) * b)
+    assert m.converged_
+    obj = m.deviance_path_[0] + 2 * len(x) * lam * np.abs(m.coef_).sum()
+    assert abs(obj - float(minimum)) < 1e-5
+
+
+@pytest.mark.parametrize("cv", [None, 2])
+@pytest.mark.parametrize("power,unit", [(52, 0), (300, 0), (300, 300)])
+def test_rounded_zero_score_cannot_certify_ridge(cv, power, unit):
+    """A feasible contrast improves the loss, even if a float sum is zero."""
+    from decimal import Decimal, localcontext
+
+    h = 2.0**-power
+    u = np.repeat([-1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0], 2)
+    if power > 52:
+        # Keep the contrast in the input floats even when an 80-digit
+        # subtraction from a nonzero reference cannot resolve it.
+        u[8:10] = u[14:16] = 0.0
+    v = np.zeros(16)
+    v[8:10] = [1, -1]
+    x = np.ldexp(np.c_[u, u + h * v], unit)
+    h = np.ldexp(h, unit)
+    np.testing.assert_array_equal(x @ np.array([-1 / h, 1 / h]), v)
+    event = np.tile([1, 2], 8)
+    idx = np.arange(16)
+    if cv:
+        folds = np.arange(32) % 2
+        np.random.default_rng(3).shuffle(folds)
+        idx = np.empty(32, int)
+        for k in (0, 1):
+            idx[folds == k] = np.arange(16)
+    lam = h * h / 100
+    # At (-1/h, 1/h) the predictor is v exactly. Compare with zero on the
+    # deviance scale, using the input floats as exact numbers.
+    with localcontext() as ctx:
+        ctx.prec = 80
+        contrast = sum(Decimal(int(d)).exp() for d in v)
+        gain = 2 * (1 - 8 * (contrast / 16).ln() - 16 * Decimal(lam) / Decimal(h) ** 2)
+        assert gain > Decimal("0.62")
+    with pytest.warns(ConvergenceWarning):
+        m = PenalizedFineGrayRegression(
+            penalty="ridge",
+            lambdas=[lam, 0.0],
+            standardize=False,
+            cv=cv,
+            cv_random_state=3,
+            n_jobs=1,
+        ).fit(x[idx], np.ones(len(idx)), event[idx])
+    assert not m.converged_path_[0]
+    if cv:
+        assert not np.isfinite(m.cv_deviance_[0])
+
+
+@pytest.mark.parametrize("power", [90, 108, 120, 250])
+def test_ridge_tiny_data_component(power):
+    """The early censor contributes to scaling, but not to the sole risk set."""
+    s = 2.0**-power
+    x = np.array([-s, -s, s, s, 2.5])[:, None]
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[s / 5]).fit(
+        x, [1, 1, 1, 1, 0.5], [2, 2, 1, 2, 0]
+    )
+    a = s / np.cosh(s * m.coef_[0])
+    assert m.se_[0] == pytest.approx(a / (a * a + s), rel=1e-8)
+
+
+@pytest.mark.parametrize("scale", [32.0, 1e3, 1e4, 1e6])
+def test_ridge_unequal_component_precision(scale):
+    """The small component must be accurate relative to its own magnitude."""
+    from decimal import Decimal, localcontext
+
+    (u, _), time, event = _balanced_signs(2)
+    lam = 1e-10
+    m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[lam], standardize=False).fit(
+        np.outer(u, [1.0, scale]), time, event
+    )
+    with localcontext() as ctx:
+        ctx.prec = 80
+        k = Decimal(scale)
+        b = Decimal(float(m.coef_[0])) + k * Decimal(float(m.coef_[1]))
+        q = Decimal(28) / (b.exp() + (-b).exp()) ** 2
+        sd = q.sqrt() / (q * (1 + k * k) + len(u) * Decimal(lam))
+    np.testing.assert_allclose(m.se_, float(sd) * np.array([1.0, scale]), rtol=1e-7, atol=0.0)
+
+
+def test_tied_stratified_checks_against_explicit_risk_sets():
+    """Enumerate every probability in the dual and the sandwich separately."""
+    from comprisk import _penalized_precision
+    from comprisk.penalized_fine_gray import _lasso_gap, _stable_risk_sets
+
+    rng = np.random.default_rng(522)
+    time = rng.integers(1, 12, 66).astype(float)
+    event = rng.integers(0, 3, len(time))
+    raw = rng.normal(size=(len(time), 3))
+    scale = np.array([1.0, 2.0, 0.25])
+    x = raw / scale
+    beta = np.array([0.2, -0.4, 0.3])
+    cg, et, ge, gs = ipcw(time, event, rng.integers(0, 3, len(time)))
+    ctx = risk_sets(time, event, cg, et, ge, gs)
+    eta = x @ beta
+    stats = _stable_risk_sets(eta, x, ctx)
+    info = np.zeros((3, 3))
+    score = np.zeros(3)
+    rows = []
+    for j, t in enumerate(et):
+        w = (time >= t).astype(float)
+        past = (time < t) & (event == 2) & (gs > 0)
+        w[past] = ge[j, cg[past]] / gs[past]
+        w *= np.exp(eta)
+        w /= w.sum()
+        failures = (time == t) & (event == 1)
+        d = failures.sum()
+        score += (failures - d * w) @ x
+        diff = x - w @ x
+        info += d * (diff.T * w) @ diff
+        rows.append((w, failures / d, d))
+    a = 0.7
+    lam = a * np.max(np.abs(score))
+    expected = lam * np.abs(beta).sum() - a * (score @ beta)
+    for q, observed, d in rows:
+        mixed = a * q + (1 - a) * observed
+        ix = q > 0
+        expected += d * (mixed[ix] @ np.log(mixed[ix] / q[ix]))
+    gap = _lasso_gap(ctx, stats, eta, beta, score, np.zeros(3), lam)
+    assert gap == pytest.approx(expected, rel=1e-12)
+    gradient, error, mass = _penalized_precision.gradient(
+        raw, scale, beta, ctx, 0.0, failure_masses=True
+    )
+    high = -gradient
+    np.testing.assert_allclose(high, score, rtol=1e-12)
+    truth = np.concatenate([np.log(d * q[observed > 0]) for q, observed, d in rows])
+    np.testing.assert_allclose(mass, truth, rtol=1e-12, atol=1e-14)
+    checked = _lasso_gap(ctx, stats, eta, beta, high, error, lam, log_mass=mass)
+    assert checked == pytest.approx(expected, rel=1e-12)
+    correction = np.array([1.0, 0.2, 3.0])
+    inverse = np.linalg.inv(info + np.diag(correction))
+    sd = _penalized_precision.sandwich_sd(raw, scale, beta, ctx, correction)
+    np.testing.assert_allclose(sd, np.sqrt(np.diag(inverse @ info @ inverse)), rtol=1e-12)
+
+
+def test_balanced_zero_score_with_tiny_ridge_is_verified():
+    """The score really is zero. A small penalty alone is no reason to reject."""
+    (u, v), time, _ = _balanced_signs(2)
+    x = np.c_[u, u + 2.0**-52 * v]
+    event = np.tile([1, 2], 8)
+    model = PenalizedFineGrayRegression(penalty="ridge", lambdas=[1e-34], standardize=False).fit(
+        x, time, event
+    )
+    # At zero the information is 8 * [[1,1],[1,1+h*h]].
+    h, r = 2.0**-52, 16e-34
+    den = 64 * h * h + 8 * r * (2 + h * h) + r * r
+    expected = np.sqrt(8) * np.hypot([8 * h * h + r, r], [-8 * h, (8 + r) * h]) / den
+    np.testing.assert_allclose(model.se_, expected, rtol=1e-12)
+    assert model.converged_
+    np.testing.assert_array_equal(model.coef_, np.zeros(2))
+
+
+@pytest.mark.parametrize("penalty", ["ridge", "elasticnet", "lasso"])
+def test_joint_check_keeps_gradient_uncertainty_after_recomputation(monkeypatch, penalty):
+    """Even a full-rank Newton check needs the recomputed gradient's error."""
+    from comprisk import _penalized_precision
+
+    (u, v), time, _ = _balanced_signs(2)
+    x = np.c_[u, v]
+    event = np.tile([1, 2], 8)
+    lam = 1e-14 if penalty == "lasso" else 1e-34
+    opts = dict(penalty=penalty, l1_ratio=0.5, lambdas=[lam], standardize=False)
+    assert PenalizedFineGrayRegression(**opts).fit(x, time, event).converged_
+    recompute = _penalized_precision.gradient
+
+    def unresolved(*args, **kwargs):
+        g, error, logs = recompute(*args, **kwargs)
+        return g, np.ones_like(error), logs
+
+    if penalty == "ridge":
+        from decimal import Decimal
+
+        from comprisk import _joint_ridge
+
+        monkeypatch.setattr(_joint_ridge, "_residual_bound", lambda *args: Decimal(1))
+    else:
+        monkeypatch.setattr(_penalized_precision, "gradient", unresolved)
+    with pytest.warns(ConvergenceWarning):
+        fit = PenalizedFineGrayRegression(**opts).fit(x, time, event)
+    assert not fit.converged_
+
+
+def test_small_ridge_contrast_cannot_enter_cv_under_narrow_decimal_range():
+    """The feasible coefficients (-1/h, 1/h) improve each fold's deviance."""
+    from decimal import localcontext
+
+    a, h = 2.0**-350, 2.0**-420
+    x = np.array([[-a, -a], [a, a], [0, h], [0, -h]])
+    event = np.array([1, 1, 1, 2])
+    idx = [0, 1, 0, 2, 1, 3, 2, 3]
+    # Each fold contains all four observations. The contrast changes the
+    # predictors from all zeros to (0, 0, 1, -1), at penalty cost 0.04.
+    assert 2 * (1 - 3 * np.log((1 + np.cosh(1)) / 2) - 0.04) > 0.47
+    with localcontext() as dc, pytest.warns(ConvergenceWarning):
+        dc.Emin = -20
+        m = PenalizedFineGrayRegression(
+            penalty="ridge",
+            lambdas=[h * h / 100],
+            standardize=False,
+            cv=2,
+            cv_random_state=0,
+            n_jobs=1,
+        ).fit(x[idx], np.ones(8), event[idx])
+        assert dc.Emin == -20
+    assert not m.converged_
+    assert np.isnan(m.cv_deviance_[0]) and m.lambda_min_ is None
+
+
+@pytest.mark.parametrize("trap", [False, True])
+def test_sandwich_ignores_caller_decimal_context(trap):
+    """Two tied events on orthogonal columns give information diag(2, 2*s**2)."""
+    from decimal import ROUND_UP, Inexact, localcontext
+
+    s = 2.0**-300
+    lam = 2.0**-545
+    x = np.array([[1, s], [-1, s], [1, -s], [-1, -s]])
+    with localcontext() as dc:
+        dc.Emin = -95
+        if trap:
+            dc.rounding = ROUND_UP
+            dc.traps[Inexact] = True
+        rounding = dc.rounding
+        dc.clear_flags()
+        m = PenalizedFineGrayRegression(penalty="ridge", lambdas=[lam], standardize=False).fit(
+            x, np.ones(4), [1, 2, 2, 1]
+        )
+        assert dc.Emin == -95 and dc.rounding == rounding and dc.traps[Inexact] == trap
+        assert not any(dc.flags.values())
+    assert m.converged_
+    assert m.se_[1] == pytest.approx(np.sqrt(2) * s / (2 * s * s + 4 * lam), rel=1e-10)
+
+
+@pytest.mark.parametrize("offset", [0.0, 2.0**38, -(2.0**48)])
+def test_translation_preserves_ridge_cv_at_exact_minimum(offset):
+    """All subjects fail together. The zero score and the ridge optimum are exact."""
+    v = np.array([-1.0, -1.0, 1.0, 1.0]) + offset
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", lambdas=[1e-100], cv=2, cv_random_state=1, n_jobs=1
+    ).fit(np.c_[v, v], np.ones(4), np.ones(4, int))
+    np.testing.assert_allclose(m.se_, [0.25, 0.25], rtol=1e-12)
+    assert m.converged_ and m.lambda_min_ == 1e-100
+    assert m.cv_deviance_[0] == pytest.approx(24 * np.log(2))
+
+
+@pytest.mark.parametrize("shift", [0, 1, -1])
+def test_sandwich_preserves_small_contrasts_in_any_row_order(shift):
+    """Two remote rows have negligible mass. The others form a factorial design."""
+    from itertools import product
+
+    s = 1e-90
+    x = np.array([[-4000, -1e100, 0], [-4000, -3000, -1], *product([1, -1], [1, -1], [s, -s])])
+    event = np.array([2, 2, 1, 1, 1, 2, 1, 2, 2, 2])
+    order = np.roll(np.arange(10), shift)
+    m = PenalizedFineGrayRegression(
+        penalty="mcp", l1_ratio=0.1, lambdas=[s], standardize=False
+    ).fit(x[order], np.ones(10), event[order])
+    assert m.converged_
+    eta = x @ m.coef_
+    assert eta[:2].max() < eta[2:].max() - 1000
+    # In the flat part of MCP only the ridge correction 10 * 0.9 * s remains.
+    info = 4 * (s / np.cosh(s * m.coef_[2])) ** 2
+    assert m.se_[2] == pytest.approx(np.sqrt(info) / (info + 9 * s), rel=1e-9)
+
+
+@pytest.mark.parametrize("slope", [1000.0, 1e7])
+def test_sandwich_rejects_lost_information_in_a_varying_column(slope):
+    """The final float or the Decimal risk weight can underflow."""
+    from comprisk import _penalized_precision
+
+    time = np.ones(4)
+    event = np.array([1, 2, 2, 1])
+    ctx = risk_sets(time, event, *ipcw(time, event))
+    raw = np.array([[1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]])
+    with pytest.raises(np.linalg.LinAlgError):
+        _penalized_precision.sandwich_sd(raw, np.ones(2), np.array([slope, 0.0]), ctx, np.ones(2))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "k,h,lam", [(1e4, 0.0, 1e-10), (1e6, 2.0**-20, 1e-8), (1e6, 0.0, 2.5e5), (1e6, 0.0625, 0.01)]
+)
+def test_ridge_allocation_in_a_weak_direction(k, h, lam, reverse):
+    """Resolve the two slopes even if only their sum matters to the loss."""
+    (u, v), time, _ = _balanced_signs(2)
+    event = np.where(np.arange(16) % 4 < np.where(u > 0, 3, 1), 1, 2)
+    x = np.c_[u, k * u + h * v]
+    order = [1, 0] if reverse else [0, 1]
+    m = PenalizedFineGrayRegression(penalty="ridge", standardize=False, lambdas=[lam]).fit(
+        x[::-1, order], time, event[::-1]
+    )
+    assert m.converged_
+    a, b = m.coef_[order]
+    # Conditional optimum at fixed s = a + k*b, from the two score equations.
+    s = a + k * b
+    expected = (s + k * h * np.tanh(h * b) / (2 * lam)) / (1 + k * k)
+    assert 8 * np.tanh(s) - 4 + 16 * lam * a == pytest.approx(0, abs=1e-6)
+    assert a == pytest.approx(expected, rel=1e-6, abs=0)
+    assert m.bic_path_[0] == pytest.approx(m.deviance_path_[0] + 2 * np.log(16))
+    # On a new row that lacks the second covariate, prediction uses a alone.
+    assert m.predict(np.eye(2)[:, order])[0] == pytest.approx(expected, rel=1e-6, abs=0)
+
+
+def test_ridge_allocation_across_three_columns_and_cv():
+    """Exact allocation in the span of three columns, for every positive lambda."""
+    (u, _), time, event = _balanced_signs(2)
+    k = np.array([1.0, 1e4, -7.0])
+    x = np.outer(u, k)
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", standardize=False, lambdas=[1e-6, 1e-10], cv=2, cv_random_state=9, n_jobs=1
+    ).fit(x, time, event)
+    assert m.converged_path_.all() and np.isfinite(m.cv_deviance_).all()
+    s = k @ m.coef_path_
+    np.testing.assert_allclose(m.coef_path_, np.outer(k, s) / (k @ k), rtol=1e-6, atol=0)
+
+
+def test_ridge_allocation_failure_excludes_selection_and_inference(monkeypatch):
+    from comprisk import _joint_ridge
+
+    def fail(*args):
+        raise ArithmeticError
+
+    monkeypatch.setattr(_joint_ridge.Ridge, "precise", fail)
+    (u, _), time, event = _balanced_signs(2)
+    with pytest.warns(ConvergenceWarning, match="joint check"):
+        m = PenalizedFineGrayRegression(penalty="ridge", standardize=False, lambdas=[1e-10]).fit(
+            np.c_[u, 1e4 * u], time, event
+        )
+    assert not m.converged_
+    assert np.isnan(m.se_).all() and np.isnan(m.bic_path_).all()
+
+
+def test_ridge_allocation_cv_changes_the_direction_seen_on_held_out_rows():
+    """Within either fold s = a + k*b, but on the other fold it is k*a + b."""
+    k = 1e6
+    folds = np.arange(32) % 2
+    np.random.default_rng(11).shuffle(folds)
+    x = np.empty((32, 2))
+    time = np.empty(32)
+    event = np.empty(32, int)
+    for j in (0, 1):
+        x[folds == j] = np.outer(np.repeat([-1.0, 1.0], 8), [1, k] if j == 0 else [k, 1])
+        time[folds == j] = np.tile([1, 2, 3, 4], 4)
+        event[folds == j] = [1, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 1, 2, 1, 1, 1]
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", standardize=False, lambdas=[1e-10], cv=2, cv_random_state=11, n_jobs=1
+    ).fit(x, time, event)
+    # Solve the univariate score with penalty lambda/(1+k^2), then sum
+    # the full minus training log partial likelihood with held-out effect
+    # 2*k*s/(1+k^2). Competing events stay at risk with unit weight.
+    assert m.cv_deviance_[0] == pytest.approx(126.57566941827, abs=1e-8)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ridge_allocation_from_a_larger_penalty(reverse):
+    """Both starts must recover the same allocation in a weak direction."""
+    (u, v), time, _ = _balanced_signs(2)
+    event = np.where(np.arange(16) % 4 < np.where(u > 0, 3, 1), 1, 2)
+    x = np.c_[u, 1e4 * u + 0.0625 * v]
+    if reverse:
+        x = x[:, ::-1]
+    cold = PenalizedFineGrayRegression(penalty="ridge", standardize=False, lambdas=[1e-10]).fit(
+        x, time, event
+    )
+    warm = PenalizedFineGrayRegression(
+        penalty="ridge", standardize=False, lambdas=[1e-4, 1e-10]
+    ).fit(x, time, event)
+    assert cold.converged_ and warm.converged_path_.all()
+    assert warm.lambda_ == cold.lambda_
+    np.testing.assert_allclose(warm.coef_, cold.coef_, rtol=1e-4, atol=0)
+
+
+@pytest.mark.parametrize(
+    "k,h,lam,reverse", [(1e4, 0, 1e-6, True), (1e4, 0, 1e-12, False), (1e6, 0.0625, 1e-6, True)]
+)
+def test_ridge_allocation_at_tight_tolerance(k, h, lam, reverse):
+    """Rounding in a coordinate sweep can move a small, accurate slope."""
+    (u, v), time, _ = _balanced_signs(2)
+    event = np.where(np.arange(16) % 4 < np.where(u > 0, 3, 1), 1, 2)
+    x = np.c_[u, k * u + h * v]
+    order = [1, 0] if reverse else [0, 1]
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", standardize=False, lambdas=[lam], tol=1e-8
+    ).fit(x[:, order], time, event)
+    assert m.converged_
+    a, b = m.coef_[order]
+    s = a + k * b
+    assert s == pytest.approx(np.arctanh(0.5), rel=1e-8)
+    expected = (s + k * h * np.tanh(h * b) / (2 * lam)) / (1 + k * k)
+    assert a == pytest.approx(expected, rel=1e-6, abs=0)
+
+
+@pytest.mark.parametrize("standardize", [False, True])
+def test_ridge_allocation_small_change_in_se_units(standardize):
+    """An error small relative to the SE can exceed the relative tolerance."""
+    (u, v), time, _ = _balanced_signs(2)
+    event = np.where(np.arange(16) % 4 < np.where(u > 0, 3, 1), 1, 2)
+    x = np.c_[10 * u + v / 16, u]
+    m = PenalizedFineGrayRegression(
+        penalty="ridge", standardize=standardize, lambdas=[1e-8], tol=1e-8
+    ).fit(x, time, event)
+    assert m.converged_
+    b, a = m.coef_
+    # Solve the two score equations in the coordinates s = a + 10*b and b.
+    assert 8 * np.tanh(a + 10 * b) - 4 + 16e-8 * a == pytest.approx(0, abs=1e-12)
+    scale2 = 100 + 1 / 256 if standardize else 1
+    assert 0.5 * np.tanh(b / 16) + 16e-8 * (scale2 * b - 10 * a) == pytest.approx(0, abs=1e-12)

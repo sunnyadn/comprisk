@@ -247,7 +247,9 @@ def _running_lse(big, small, counts):  # pragma: no cover - compiled
 
 
 @njit(cache=True)
-def _running_moments(X, rows, big, small, counts, cw, diag=False):  # pragma: no cover - compiled
+def _running_moments(
+    X, rows, big, small, counts, cw, diag=False, factor=False
+):  # pragma: no cover - compiled
     """Weighted mean and covariance of ``X[rows[:c]]`` with weights
     ``exp(big[:c] + small[:c])``, for each ``c`` in the nondecreasing ``counts``.
 
@@ -264,16 +266,18 @@ def _running_moments(X, rows, big, small, counts, cw, diag=False):  # pragma: no
     dominant items is then a small number relative to theirs, not a rounding
     of the large one. Returns the mean in the frame per count, the frame's
     row per count (-1 before any item with weight) and ``sum_q cw[q] cov_q``
-    (with ``diag``, only its diagonal, as a ``(p, 1)`` array).
+    (with ``diag``, only its diagonal, as a ``(p, 1)`` array). With ``factor``,
+    return rows whose cross-product gives that sum, one per update.
     """
     p = X.shape[1]
     nq = counts.shape[0]
     means = np.empty((nq, p))
     frames = np.empty(nq, dtype=np.int64)
     w = 1 if diag else p
-    acc = np.zeros((p, w))
+    acc = np.zeros((len(rows), p)) if factor else np.zeros((p, w))
+    retain = np.ones(len(rows) if factor else 0)
     mean = np.zeros(p)  # relative to X[frame]
-    cov = np.zeros((p, w))
+    cov = np.zeros((0, 0)) if factor else np.zeros((p, w))
     dx = np.empty(p)
     top = -np.inf
     rel = -np.inf
@@ -302,7 +306,11 @@ def _running_moments(X, rows, big, small, counts, cw, diag=False):  # pragma: no
                     # the convex combination, not mean + f dx: with f near 1
                     # that cancels two values of the size of the frame's x
                     mean[j] = g * mean[j] + f * xi
-                if diag:
+                if factor:
+                    retain[c] = g
+                    for j in range(p):
+                        acc[c, j] = np.sqrt(g) * np.sqrt(f) * dx[j]
+                elif diag:
                     for j in range(p):
                         cov[j, 0] = g * (cov[j, 0] + f * dx[j] * dx[j])
                 else:
@@ -312,7 +320,7 @@ def _running_moments(X, rows, big, small, counts, cw, diag=False):  # pragma: no
             c += 1
         means[q] = mean
         frames[q] = frame
-        if cw[q] != 0.0:
+        if not factor and cw[q] != 0.0:
             if diag:
                 for j in range(p):
                     acc[j, 0] += cw[q] * cov[j, 0]
@@ -320,6 +328,18 @@ def _running_moments(X, rows, big, small, counts, cw, diag=False):  # pragma: no
                 for j in range(p):
                     for k in range(p):
                         acc[j, k] += cw[q] * cov[j, k]
+    if factor:
+        # Each later update multiplies all earlier covariances by g.
+        # Sweep back through the event times, collecting the weight of
+        # each update over every risk set in which it participates.
+        weight = 0.0
+        for q in range(nq - 1, -1, -1):
+            weight += cw[q]
+            start = counts[q - 1] if q else 0
+            for i in range(counts[q] - 1, start - 1, -1):
+                for j in range(p):
+                    acc[i, j] *= np.sqrt(weight)
+                weight *= retain[i]
     return means, frames, acc
 
 
@@ -552,7 +572,9 @@ def _event_residuals(X, time, is_cause, event_times, st: _StableSums) -> np.ndar
     return (X[is_cause] - X[st.frame[eidx]]) - st.xbar_rel[eidx]
 
 
-def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: bool = False):
+def _stable_risk_sets(
+    eta, X, ctx: RiskSetContext, drags: bool = True, diag: bool = False, *, factor: bool = False
+):
     """Weighted risk-set quantities of the Fine-Gray partial likelihood, on the log scale.
 
     The same quantities the cumulative sums of :func:`_negative_log_pl`,
@@ -577,7 +599,10 @@ def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: boo
     or the offset is too large to add an O(1) log-sum to (``_EXACT_OFFSET``);
     slower, and equal to the one-offset sums up to rounding elsewhere. ``ctx``
     holds the data and censoring weights. With ``diag`` only the diagonal of
-    the information is formed, as a ``(p, 1)`` array.
+    the information is formed, as a ``(p, 1)`` array. With ``factor`` the
+    information field holds F such that F.T @ F is the information.
+    The rows are the within-part updates and the between-part differences
+    of means, each scaled by the square root of its weight.
     """
     time, event, cengroup_index, cause = ctx.time, ctx.event, ctx.cg_index, ctx.cause
     event_times, G_e, G_s = ctx.event_times, ctx.g_e, ctx.g_s
@@ -607,13 +632,13 @@ def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: boo
     # Each part's (largest linear predictor, log-sum relative to it) per event
     # time, then the risk set's: the largest over the parts that have weight.
     tops, rels = [], []
-    for _, big, small, counts, ev, factor in parts:
+    for _, big, small, counts, ev, log_factor in parts:
         t_q, r_q = _running_lse(np.ascontiguousarray(big, dtype=np.float64),
                                 np.ascontiguousarray(small, dtype=np.float64),
                                 counts.astype(np.int64))  # fmt: skip
         top = np.empty(n_e)
         rel = np.empty(n_e)
-        top[ev], rel[ev] = t_q, r_q + factor[ev]
+        top[ev], rel[ev] = t_q, r_q + log_factor[ev]
         rel[~np.isfinite(rel)] = -np.inf
         top[rel == -np.inf] = -np.inf
         tops.append(top)
@@ -634,7 +659,10 @@ def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: boo
         log_d = np.log(d_e)
     xbar_rel = np.zeros((n_e, p))
     frame = np.zeros(n_e, dtype=np.int64)
-    information = np.zeros((p, 1 if diag else p))
+    if factor and diag:
+        raise ValueError("factor and diag are mutually exclusive")
+    factors = []
+    information = np.empty((0, p)) if factor else np.zeros((p, 1 if diag else p))
     if p:
         # Each part's share of each risk set's weight, normalized to sum to 1
         # so the risk-set mean is a convex combination of the parts' means.
@@ -656,13 +684,16 @@ def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: boo
             m_q, f_q, acc = _running_moments(
                 xc, rows.astype(np.int64), np.ascontiguousarray(big, dtype=np.float64),
                 np.ascontiguousarray(small, dtype=np.float64), counts.astype(np.int64),
-                (d_e * share)[ev], diag,
+                (d_e * share)[ev], diag, factor,
             )  # fmt: skip
             mean = np.empty((n_e, p))
             mean[ev] = m_q
             fr = np.empty(n_e, dtype=np.int64)
             fr[ev] = f_q
-            information += acc
+            if factor:
+                factors.append(acc)
+            else:
+                information += acc
             means.append(mean)
             frames.append(fr)
         lead = np.argmax(tops, axis=0)  # the part holding s0_ref (the first on a tie)
@@ -676,10 +707,15 @@ def _stable_risk_sets(eta, X, ctx: RiskSetContext, drags: bool = True, diag: boo
             xbar_rel += share[:, None] * mean
         for share, mean in zip(shares, means, strict=True):
             delta = mean - xbar_rel
-            if diag:
+            if factor:
+                if len(shares) > 1:
+                    factors.append(delta * np.sqrt(d_e * share)[:, None])
+            elif diag:
                 information[:, 0] += (delta * delta * (d_e * share)[:, None]).sum(0)
             else:
                 information += (delta * (d_e * share)[:, None]).T @ delta
+        if factor:
+            information = np.vstack(factors)
     xbar = X[frame] + xbar_rel if p else np.zeros((n_e, p))
     xbar[~finite] = np.nan
     if not drags or not np.all(finite):

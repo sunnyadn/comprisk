@@ -447,29 +447,61 @@ def test_separation_warns_in_fine_gray_regression():
 
 def test_models_saved_by_0_11_0_predict_as_in_0_11_0(tmp_path):
     """Archives written by comprisk 0.11.0 have no log baseline. They predict
-    bit for bit as 0.11.0 did (reference values computed with 0.11.0), also
-    after being re-saved: an ordinary model, and one fitted with x near 400,
-    where the new clipping of the linear predictor without a log baseline had
-    turned 0.221 and 0.528 into 2.4e-42."""
+    bit for bit as 0.11.0's formula does on this machine, also after being
+    re-saved: an ordinary model, and one fitted with x near 400, where the
+    new clipping of the linear predictor without a log baseline had turned
+    0.221 and 0.528 into 2.4e-42. The stored values (0.11.0 on macOS arm64)
+    are matched to 2 ulp (exact zeros exactly): numpy's AVX-512 ``exp`` on
+    x86-64 is one ulp off libm for one row, and 0.11.0 there gave
+    0.4533877587942876, not ...877. The arrays the prediction reads are
+    compared bit for bit with the archive, so a change of a few ulp at load
+    fails here on its own."""
+    import io
+
     from comprisk import load
+
+    def archived(path, name):
+        with zipfile.ZipFile(path) as zf:
+            return np.load(io.BytesIO(zf.read(f"arrays/{name}.npy")))
+
+    def loaded_as_archived(model, path):
+        np.testing.assert_array_equal(model.coef_, archived(path, "coef_"))
+        for name in ("baseline_times", "baseline_hazard_increments"):
+            np.testing.assert_array_equal(
+                getattr(model._state, name), archived(path, f"state_{name}")
+            )
+
+    def v0_11_0(model, X, times):
+        # predict_cumulative_incidence of comprisk 0.11.0, verbatim
+        eta = X @ model.coef_
+        Lambda0 = np.cumsum(model._state.baseline_hazard_increments)
+        if times is None:
+            Lambda_at = Lambda0
+        else:
+            times_arr = np.asarray(times, dtype=np.float64)
+            idx = np.searchsorted(model._state.baseline_times, times_arr, side="right") - 1
+            Lambda_at = np.where(idx >= 0, Lambda0[np.clip(idx, 0, None)], 0.0)
+        return 1.0 - np.exp(-Lambda_at[None, :] * np.exp(eta)[:, None])
+
+    def check(model, X, times, written):
+        got = model.predict_cumulative_incidence(X, times=times)
+        np.testing.assert_array_equal(got, v0_11_0(model, X, times))
+        zero = written == 0.0
+        np.testing.assert_array_equal(got[zero], written[zero])
+        np.testing.assert_array_max_ulp(got[~zero], written[~zero], maxulp=2)
 
     ref = np.load(FIXTURES_DIR / "fg_v0_11_0_predictions.npz")
     shifted = load(FIXTURES_DIR / "fg_v0_11_0_shifted.crm")
+    loaded_as_archived(shifted, FIXTURES_DIR / "fg_v0_11_0_shifted.crm")
     assert shifted._state.baseline_log_cum_hazard is None
-    np.testing.assert_array_equal(
-        shifted.predict_cumulative_incidence(np.array([[400.0], [401.0]]), times=[1.0]),
-        ref["shifted"],
-    )
+    check(shifted, np.array([[400.0], [401.0]]), [1.0], ref["shifted"])
     rows = np.array([[-3.0], [-1.0], [0.0], [0.5], [1.0], [2.0], [5.0], [30.0], [300.0]])
     ordinary = load(FIXTURES_DIR / "fg_v0_11_0.crm")
+    loaded_as_archived(ordinary, FIXTURES_DIR / "fg_v0_11_0.crm")
     ordinary.save(tmp_path / "resaved.crm")
     for model in (ordinary, load(tmp_path / "resaved.crm")):
-        np.testing.assert_array_equal(
-            model.predict_cumulative_incidence(rows, times=[0.5, 1.0, 4.0, 8.0]), ref["ordinary"]
-        )
-        np.testing.assert_array_equal(
-            model.predict_cumulative_incidence(rows), ref["ordinary_grid"]
-        )
+        check(model, rows, [0.5, 1.0, 4.0, 8.0], ref["ordinary"])
+        check(model, rows, None, ref["ordinary_grid"])
 
 
 def test_0_11_0_models_replay_0_11_0_dot_product_on_cancelling_rows():
@@ -530,6 +562,52 @@ def test_archive_version_follows_how_the_model_predicts(tmp_path):
     load(FIXTURES_DIR / "fg_v0_11_0.crm").save(tmp_path / "old.crm")
     assert version(tmp_path / "old.crm") == 1
     assert load(tmp_path / "old.crm")._state.prediction == "0.11.0"
+
+
+# The constructor parameters of comprisk 0.11.0's FineGrayRegression, the only
+# ones its loader accepts (it passes meta["params"] to the constructor).
+_FG_PARAMS_0_11_0 = {"cause", "cencode", "gtol", "max_iter", "robust_se"}
+
+
+@pytest.mark.parametrize(
+    "source", ["fg_v0_11_0.crm", "fg_v0_11_0_cancel.crm", "fg_v0_11_0_shifted.crm", "pickle"]
+)
+def test_resaved_0_11_0_model_writes_only_0_11_0_params(tmp_path, source):
+    """A model loaded from a 0.11.0 archive (or a 0.11.0 pickle) is re-saved as
+    format version 1, which 0.11.0 reads, so its parameters must be ones
+    0.11.0's constructor takes. The re-saved file carried ``separation_check``
+    (added in 0.12.0), and 0.11.0 failed to load it with "unexpected keyword
+    argument 'separation_check'". The model still loads here with the default
+    ``separation_check`` and predicts as before."""
+    if source == "pickle":
+        model = pickle.loads((FIXTURES_DIR / "fg_v0_11_0_cancel.pkl").read_bytes())
+    else:
+        model = load(FIXTURES_DIR / source)
+    assert model._state.prediction == "0.11.0"
+    model.save(tmp_path / "resaved.crm")
+    with zipfile.ZipFile(tmp_path / "resaved.crm") as zf:
+        meta = json.loads(zf.read("meta.json"))
+    assert meta["format_version"] == 1
+    assert set(meta["params"]) <= _FG_PARAMS_0_11_0
+    assert {k: v for k, v in model.get_params().items() if k in _FG_PARAMS_0_11_0} == meta["params"]
+    again = load(tmp_path / "resaved.crm")
+    assert again.separation_check == "basic"
+    assert again._state.prediction == "0.11.0"
+    rows = np.repeat(np.array([[-1.0], [0.0], [0.5], [2.0]]), model.n_features_in_, axis=1)
+    np.testing.assert_array_equal(
+        again.predict_cumulative_incidence(rows), model.predict_cumulative_incidence(rows)
+    )
+
+
+def test_model_fitted_now_keeps_separation_check_in_its_archive(tmp_path):
+    """Version 2 and 3 archives, which 0.11.0 refuses anyway, keep every parameter."""
+    x, time, event = two_group_data()
+    m = FineGrayRegression(separation_check="thorough").fit(x[:, None], time, event)
+    m.save(tmp_path / "new.crm")
+    with zipfile.ZipFile(tmp_path / "new.crm") as zf:
+        meta = json.loads(zf.read("meta.json"))
+    assert meta["format_version"] >= 2
+    assert meta["params"]["separation_check"] == "thorough"
 
 
 def test_baseline_when_the_risk_set_sum_overflows():
@@ -1755,14 +1833,52 @@ def test_solves_share_one_deadline_on_a_fake_clock(monkeypatch):
     assert any(_UNFINISHED in str(w.message) for w in caught)
 
 
+@pytest.mark.parametrize("order", ["C", "F"])
 @pytest.mark.parametrize("robust", [False, True])
-def test_singular_information_leaves_every_variance_undefined(robust):
+def test_singular_information_leaves_every_variance_undefined(robust, order):
+    """Flat along x1 + x2: the information's smallest eigenvalue is rounding
+    (-6e-16 or +6e-17 by platform and layout of X), so its sign cannot decide."""
     X, t, e = _fixture("joint_singular.csv")
+    X = np.asarray(X, order=order)
     with pytest.warns(ConvergenceWarning, match="information matrix is singular"):
         m = FineGrayRegression(max_iter=200, gtol=1e-12, robust_se=robust).fit(X, t, e)
     assert not m.converged_
     assert np.isnan(m.var_).all() and np.isnan(m.se_).all()
     assert np.isnan(m.contrast_var(np.array([1.0, 0.0, 0.0])))
+
+
+def test_singular_information_is_decided_on_the_whole_recomputed_block():
+    """On a recomputed information (columns at unit curvature,
+    _rechecked_information) singular means the smallest eigenvalue of the whole
+    block is at most eps, not a small diagonal entry: two directions of
+    curvature 1e-13 whose difference has 1e-18 are singular, 1e-14 is not
+    (#398). An information that was not recomputed is singular only when it or
+    its inverse is not usable."""
+    from comprisk.fine_gray import (
+        _RECHECK_BELOW,
+        _SINGULAR_TOL,
+        _inverse_information,
+        _unresolved_curvature,
+    )
+
+    for gap, singular in [(1e-18, True), (-1e-17, True), (0.0, True), (1e-14, False)]:
+        info = np.array([[1e-13, 1e-13 - gap], [1e-13 - gap, 1e-13]])
+        assert _unresolved_curvature(info, _inverse_information(info), True) is singular
+    # the weak pair next to strong directions (Crux, #398): an eigenvalue of
+    # the whole matrix is resolved only to eps times its largest, so it can
+    # come out 4.65e-16 or -1.83e-16 by order; the decision may not
+    a, x, h = 1e-13, 1.2e-13, 1.05
+    b = a - 1e-18
+    J = np.array([[a, b, x, x], [b, a, x, x], [x, x, h, 0], [x, x, 0, 4 - h - 2 * a]])
+    for order in ([0, 1, 2, 3], [2, 3, 0, 1], [3, 0, 2, 1]):
+        Jo = J[np.ix_(order, order)]
+        assert _unresolved_curvature(Jo, _inverse_information(Jo), True) is True
+    J[0, 1] = J[1, 0] = a - 1e-14
+    assert _unresolved_curvature(J, _inverse_information(J), True) is False
+    well = np.array([[2.0, 0.5], [0.5, 1.0]])
+    assert _unresolved_curvature(well, _inverse_information(well), False) is False
+    assert np.finfo(np.float64).eps == _SINGULAR_TOL
+    assert np.finfo(np.float64).eps ** 0.5 == _RECHECK_BELOW
 
 
 @pytest.mark.parametrize("model", [FineGrayRegression, CauseSpecificCox])
@@ -1830,3 +1946,297 @@ def test_model_pickled_by_0_11_0_gets_basic_separation_check(tmp_path):
     assert clone(model).separation_check == "basic"
     model.save(tmp_path / "resaved.crm")
     assert load(tmp_path / "resaved.crm").separation_check == "basic"
+
+
+# --- the information recomputed on rotated columns (_rechecked_information, #398)
+
+
+def _competing(n, seed, lp):
+    """Cause-1 times with linear predictor ``lp``, competing and censoring times."""
+    rng = np.random.default_rng(seed)
+    t1 = rng.exponential(1 / np.exp(lp))
+    t2 = rng.exponential(1.0, n)
+    c = rng.exponential(2.0, n)
+    t = np.minimum(np.minimum(t1, t2), c)
+    return t, np.where(t == t1, 1, np.where(t == t2, 2, 0))
+
+
+def _quiet_fit(cls, X, t, e, **kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        return cls(**kw).fit(X, t, e)
+
+
+@pytest.mark.parametrize("robust", [False, True])
+def test_contrast_along_a_near_duplicate_matches_the_reparametrised_fit(robust, tmp_path):
+    """[u, 3u + 1e-4 v] is identified but nearly dependent, so the information
+    is recomputed on rotated columns; c = [1, 3] is the coefficient of u in the
+    fit on [u, v], plain and robust, also after saving and loading."""
+    rng = np.random.default_rng(3)
+    n = 600
+    u, v = rng.normal(size=n), rng.normal(size=n)
+    t, e = _competing(n, 4, 0.6 * u - 0.4 * v)
+    m = _quiet_fit(
+        FineGrayRegression, np.column_stack([u, 3 * u + 1e-4 * v]), t, e, robust_se=robust
+    )
+    assert m._state.var_basis is not None
+    ref = _quiet_fit(FineGrayRegression, np.column_stack([u, v]), t, e, robust_se=robust)
+    c = np.array([1.0, 3.0])
+    np.testing.assert_allclose(m.contrast_var(c), ref.var_[0, 0], rtol=1e-6)
+    m.save(tmp_path / "m.crm")
+    assert load(tmp_path / "m.crm").contrast_var(c) == m.contrast_var(c)
+
+
+@pytest.mark.parametrize("cls", [FineGrayRegression, CauseSpecificCox])
+def test_two_near_dependent_pairs_match_the_reparametrised_fit(cls):
+    """Two weak directions at once, [u, 3u + 1e-4 v, s, 2s - 3e-4 r]: the
+    variances are those of the fit on [u, v, s, r] carried back."""
+    rng = np.random.default_rng(5)
+    n = 800
+    u, v, s, r = rng.normal(size=(4, n))
+    t, e = _competing(n, 6, 0.5 * u - 0.3 * v + 0.4 * s + 0.2 * r)
+    X = np.column_stack([u, 3 * u + 1e-4 * v, s, 2 * s - 3e-4 * r])
+    m = _quiet_fit(cls, X, t, e)
+    Z = np.column_stack([u, v, s, r])
+    # coefficients on X from those on Z: b_Z = M^-1 ... carried as X = Z @ T
+    T = np.array([[1, 3, 0, 0], [0, 1e-4, 0, 0], [0, 0, 1, 2], [0, 0, 0, -3e-4]])
+    ref = _quiet_fit(cls, Z, t, e)
+    Ti = np.linalg.inv(T)
+    want = Ti @ ref.var_ @ Ti.T
+    np.testing.assert_allclose(m.var_, want, rtol=1e-6, atol=0)
+
+
+def _recheck_at(X, t, e, coef, monkeypatch):
+    """``(singular, short)`` of the recomputed information at a fixed ``coef``
+    (in the unit of ``X``) of a FineGrayRegression on ``(X, t, e)``: whether it
+    is singular, and the Newton decrement left there if a stop there counted
+    as converged (:func:`~comprisk.fine_gray._stop_short`, None below
+    gtol=1e-6). It does not depend on the path the iterations take."""
+    import comprisk.fine_gray as fgm
+
+    seen = {}
+    newton = fgm._newton_raphson_fg
+
+    def capture(X_fit, ctx, **kw):
+        seen.update(X_fit=X_fit, ctx=ctx)
+        return newton(X_fit, ctx, **kw)
+
+    monkeypatch.setattr(fgm, "_newton_raphson_fg", capture)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        FineGrayRegression(max_iter=1).fit(X, t, e)
+    monkeypatch.undo()
+    X_fit, ctx = seen["X_fit"], seen["ctx"]
+    shift = fgm._working_units(X_fit, ctx.members)
+    X_w = np.ldexp(np.where(ctx.members[:, None], X_fit, 0.0), shift)
+    beta = np.asarray(coef, dtype=float)
+    info = fgm._negative_log_pl(np.ldexp(beta, -shift), X_w, ctx)[2]
+    info_r, basis, _, score = fgm._rechecked_information(beta, X_fit, ctx, info, shift)
+    inv = fgm._inverse_information(info_r)
+    singular = fgm._unresolved_curvature(info_r, inv, basis is not None)
+    return singular, (None if singular else fgm._stop_short(True, score, inv, 1e-6))
+
+
+def _two_flat_data():
+    rng = np.random.default_rng(7)
+    n = 4096
+    z, y = np.ldexp(rng.integers(-(2**20), 2**20, size=(2, n)), -20)
+    g = rng.integers(0, 3, n)  # 0 can have the event; 1 and 2 never do
+    X = np.column_stack([15 + z, 15 - z - 2 * (g == 1), 5 + y, 5 - y - 2 * (g == 2)])
+    t = np.where((g == 0) & (rng.uniform(size=n) < 0.5 + 0.1 * z), 1.0, 2.0)
+    return X, t, (t == 1.0).astype(int)
+
+
+def test_two_flat_directions_are_singular(monkeypatch):
+    """Two groups that never have the event, each entering the sum of its own
+    pair of columns: flat along both sums. Where one machine's iterations
+    stopped, the recomputed information is singular. Where the iterations
+    stop depends on rounding (#398), so that point is fixed here."""
+    X, t, e = _two_flat_data()
+    coef = [16.525756092515444, 16.305744834980736, 32.198457768003564, 32.22718091569952]
+    assert _recheck_at(X, t, e, coef, monkeypatch) == (True, None)
+
+
+@pytest.mark.parametrize("cls", [FineGrayRegression, CauseSpecificCox])
+def test_separated_fit_converged_only_with_finite_standard_errors(cls):
+    """Whatever path the iterations take on a separated design, a fit that
+    reports converged_ has finite standard errors (the singular and the
+    rounding-decided stops are not converged)."""
+    X, t, e = _two_flat_data()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m = cls(max_iter=200).fit(X, t, e)
+    assert not m.converged_ or np.isfinite(m.se_).all()
+
+
+def test_ordinary_fit_keeps_the_information_of_the_iterations():
+    """Far from dependence nothing is recomputed: the variance is the inverse of
+    the information the iterations returned, as before the recheck."""
+    rng = np.random.default_rng(8)
+    n = 400
+    X = rng.normal(size=(n, 3))
+    t, e = _competing(n, 9, X @ np.array([0.5, -0.2, 0.1]))
+    m = _quiet_fit(FineGrayRegression, X, t, e)
+    assert m._state.var_basis is None
+    shift = m._state.var_shift
+    np.testing.assert_array_equal(
+        m._state.var_information, np.ldexp(m.information_, shift[:, None] + shift[None, :])
+    )
+
+
+@pytest.mark.parametrize("cls", [FineGrayRegression, CauseSpecificCox])
+def test_little_information_off_a_near_duplicate_is_not_singular(cls):
+    """x1 and x1 + 1e-4 z differ only in 5 subjects censored just after the first
+    event: identified, with a true smallest curvature near 7e-14 (columns at
+    unit curvature), which a cutoff on the assembled information took for
+    singular. The variances are those of the fit on [x1, z, w] carried back."""
+    rng = np.random.default_rng(0)
+    n = 1000
+    x1 = rng.normal(size=n)
+    w = rng.integers(0, 2, n).astype(float)
+    t, e = _competing(n, 1, 0.5 * x1 + 0.3 * w)
+    first = np.min(t[e == 1])
+    idx = rng.choice(n, 5, replace=False)
+    t[idx], e[idx] = first + 1e-9, 0
+    z = np.zeros(n)
+    z[idx] = rng.choice([-1.0, 1.0], 5)
+    m = _quiet_fit(cls, np.column_stack([x1, x1 + 1e-4 * z, w]), t, e, max_iter=200)
+    ref = _quiet_fit(cls, np.column_stack([x1, z, w]), t, e, max_iter=200)
+    M = np.array([[1, -1e4, 0], [0, 1e4, 0], [0, 0, 1]])
+    np.testing.assert_allclose(m.var_, M @ ref.var_ @ M.T, rtol=1e-6)
+
+
+def _separated_8192():
+    rng = np.random.default_rng(0)
+    n = 8192
+    z = np.ldexp(rng.integers(-(2**23), 2**23, n), -23)
+    live = rng.uniform(size=n) < 0.8
+    X = np.column_stack((15 + z, 15 - z - 2 * ~live))
+    t = np.where(live & (rng.uniform(size=n) < 0.5 + 0.15 * z), 1.0, 2.0)
+    return X, t, (t == 1.0).astype(int)
+
+
+def test_separated_fit_stopping_at_the_default_gtol_is_singular(monkeypatch):
+    """Separated along x1 + x2 (the subjects that never have the event): where
+    one machine's iterations stopped at the default gtol (coefficients near
+    27) the curvature along it is about 3e-24 and the recomputed information
+    is singular. Exact Newton steps can stop earlier (iteration 34, curvature
+    8.4 times the cutoff), with finite standard errors (#398)."""
+    X, t, e = _separated_8192()
+    coef = [27.207592548597326, 26.884415019947564]
+    assert _recheck_at(X, t, e, coef, monkeypatch) == (True, None)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_stop_decided_by_rounding_is_not_converged(order, monkeypatch):
+    """joint_singular repeated 1000 times, at the point where the F-order fit
+    stopped on one machine (iteration 31): the assembled score gave a Newton
+    decrement of 2.8e-7, the recomputed one is 1.946e-5 (1.9461e-5 in 80
+    digits), so a fit stopping there is not converged. End to end the fit is
+    not converged in either order, whatever path it takes (#398)."""
+    X, t, e = _fixture("joint_singular.csv")
+    X = np.asarray(np.tile(X, (1000, 1)), order=order)
+    t, e = np.tile(t, 1000), np.tile(e, 1000)
+    coef = [31.4924835342351, 31.706668650297757, 0.3364271934782253]
+    singular, short = _recheck_at(X, t, e, coef, monkeypatch)
+    assert not singular and short == pytest.approx(1.946e-5, rel=1e-3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m = FineGrayRegression(max_iter=200).fit(X, t, e)
+    assert not m.converged_
+
+
+def _stopping_at(monkeypatch, coef, n_iter=29):
+    """Make the Newton iterations of both models stop at ``coef`` (in the unit
+    of X) as converged, so what the fit reports there does not depend on the
+    path the iterations take."""
+    import comprisk.cause_specific_cox as cscm
+    import comprisk.fine_gray as fgm
+
+    def stop(X_fit, ctx, **kw):
+        shift = fgm._working_units(X_fit, ctx.members)
+        X_w = np.ldexp(np.where(ctx.members[:, None], X_fit, 0.0), shift)
+        beta = np.asarray(coef, dtype=float)
+        nll, score, info = fgm._negative_log_pl(np.ldexp(beta, -shift), X_w, ctx)
+        return beta, score, info, nll, n_iter, True, shift
+
+    monkeypatch.setattr(fgm, "_newton_raphson_fg", stop)
+    monkeypatch.setattr(cscm, "_newton_raphson_fg", stop)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_separated_stop_with_resolved_curvature_is_converged(order, monkeypatch):
+    """joint_singular at the point where the Fine-Gray iterations stop at the
+    default gtol (iteration 29 on one machine): the recomputed decrement is
+    9.73e-7 (80 digits) and the smallest eigenvalue of the unit-diagonal
+    information, 1.8e-13, is resolved, so the fit is converged with finite
+    standard errors and no warning; only the thorough check sees the
+    separation (#398)."""
+    X, t, e = _fixture("joint_singular.csv")
+    X = np.asarray(X, order=order)
+    _stopping_at(monkeypatch, [30.576089195438897, 30.790274311501452, 0.33642719347828715])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m = FineGrayRegression(max_iter=200).fit(X, t, e)
+    assert m.converged_ and np.isfinite(m.se_).all()
+    with pytest.warns(ConvergenceWarning, match="keeps increasing"):
+        FineGrayRegression(max_iter=200, separation_check="thorough").fit(X, t, e)
+
+
+@pytest.mark.parametrize("cls", [FineGrayRegression, CauseSpecificCox])
+def test_stop_the_recomputed_decrement_does_not_confirm_warns(cls, monkeypatch):
+    """Both models, made to stop as converged at the point where the F-order
+    iterations on joint_singular repeated 1000 times stopped on one machine:
+    the recomputed decrement does not meet gtol, so the fit warns, is not
+    converged, and keeps the standard errors of where it stopped (#398)."""
+    X, t, e = _fixture("joint_singular.csv")
+    X = np.asarray(np.tile(X, (1000, 1)), order="F")
+    t, e = np.tile(t, 1000), np.tile(e, 1000)
+    _stopping_at(monkeypatch, [31.4924835342351, 31.706668650297757, 0.3364271934782253], 31)
+    with pytest.warns(ConvergenceWarning, match="does not meet gtol"):
+        m = cls(max_iter=200).fit(X, t, e)
+    assert not m.converged_ and np.isfinite(m.se_).all()
+
+
+def _near_duplicate_low_weight(seed, d=3e-5):
+    """A second copy of a column that differs by d only for five subjects
+    censored just after the first cause-1 event: the model is identified,
+    but the difference carries almost no information (#398)."""
+    rng = np.random.default_rng(seed)
+    n = 1000
+    x1, w = rng.normal(size=n), rng.integers(0, 2, n).astype(float)
+    t1 = rng.exponential(1 / np.exp(0.5 * x1 + 0.3 * w))
+    t2, c = rng.exponential(1.0, n), rng.exponential(2.0, n)
+    t = np.minimum(np.minimum(t1, t2), c)
+    e = np.where(t == t1, 1, np.where(t == t2, 2, 0))
+    idx = rng.choice(n, 5, replace=False)
+    t[idx], e[idx] = np.min(t[e == 1]) + 1e-9, 0
+    z = np.zeros(n)
+    z[idx] = rng.choice([-1.0, 1.0], 5)
+    return np.column_stack([x1, x1 + d * z, w]), t, e
+
+
+def test_identified_stop_near_singular_is_converged(monkeypatch):
+    """Where the iterations on an identified, nearly duplicated column stop
+    (decrement 8.30e-10 at 80 digits, gtol 1e-9), the recomputed decrement
+    agrees, so the fit is converged with no warning. With the rotation as a
+    plain product it came out 1.39e-9 and the fit warned (#398)."""
+    X, t, e = _near_duplicate_low_weight(2)
+    _stopping_at(monkeypatch, [-16173.371169794738, 16173.912206477451, 0.3458762627049253], 5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
+        m = CauseSpecificCox().fit(X, t, e)
+    assert m.converged_ and np.isfinite(m.se_).all()
+
+
+def test_rotation_keeps_the_digits_a_plain_product_cancels():
+    """The rotation onto the eigenvectors of a near-singular information is
+    a difference of nearly equal columns; it is computed as if in twice the
+    working precision, so the one exact result below survives where a plain
+    product rounds it to zero (#398)."""
+    from comprisk.fine_gray import _rotate
+
+    u = 2.0**-27
+    X, basis = np.array([[1 + u, 1.0]]), np.array([[1 - u], [-1.0]])
+    assert (X @ basis)[0, 0] == 0.0
+    assert _rotate(X, basis)[0, 0] == -(2.0**-54)

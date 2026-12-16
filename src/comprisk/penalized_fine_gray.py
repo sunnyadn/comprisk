@@ -61,17 +61,22 @@ survival analysis." *Statistics in Medicine* 12(24):2305-2314.
 
 from __future__ import annotations
 
+import numbers
 import warnings
 from dataclasses import dataclass
+from decimal import Context, localcontext
 from functools import partial
 from typing import NamedTuple
 
 import numpy as np
 from joblib import Parallel, delayed
+from scipy.optimize import lsq_linear
 from sklearn.base import BaseEstimator, clone
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.validation import check_is_fitted
 
+from comprisk import _joint_ridge as jr
+from comprisk import _penalized_precision
 from comprisk._risk_sets import (
     RiskSetContext,
     _event_residuals,
@@ -92,6 +97,7 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    check_finite_X,
     recode_censoring,
     record_feature_names,
     validate_predict_X,
@@ -1030,6 +1036,353 @@ def _legacy_lambda(x_std, work, beta, eta, res, penalty, l1, l2, max_iter, tol, 
     return res
 
 
+# Backtracking halvings of the joint step (:func:`_active_step`) before it is
+# found not to lower the penalized objective.
+_JOINT_HALVINGS = 40
+
+
+def _gradient_error(x, ctx, ridge_term):
+    """Allow for cancellation in the risk-set score and the ridge residual."""
+    spread = np.max(np.abs(x[ctx.members]), axis=0)
+    size = ctx.is_cause.sum() * spread + np.abs(ridge_term)
+    return _FIRST_ORDER_ROUNDING * np.finfo(float).eps * size
+
+
+def _box_check(x, ctx, beta, w, u, z_bound, slack, l2_sum, limit, raw, scale_keep):
+    """Bound the objective with supporting planes when covariates are far apart.
+
+    In coordinates b = beta + W.T @ y, the smooth Hessian at y = 0 is I.
+    Replace the L1 penalty by its global lower bound u @ b. At the center
+    this loses slack and the gradient is z. A cube of radius r therefore
+    bounds the possible gain inside by slack + r * ||z||_1. To exclude
+    points outside, use a tangent at the middle of each face. Its minimum
+    on that face is the value there minus r times the absolute slopes
+    along the other axes. If every face is uphill, convexity suffices.
+    """
+    radius = np.sqrt(limit)
+    if slack + radius * z_bound.sum() > limit:
+        return False
+    eidx = np.searchsorted(ctx.event_times, ctx.time[ctx.is_cause])
+
+    def smooth(b):
+        eta = x @ b
+        st = _stable_risk_sets(eta, x, ctx, drags=False, diag=True)
+        loss = -st.loglik(eta, ctx.is_cause, eidx)
+        score = _event_residuals(x, ctx.time, ctx.is_cause, ctx.event_times, st).sum(axis=0)
+        return loss, l2_sum * b - score
+
+    def uphill(j, change, grad, error):
+        slopes = np.abs(w @ (grad + u)) + np.abs(w) @ error
+        slopes[j] = 0.0
+        return change - slack - radius * slopes.sum() > _rounding(loss)
+
+    loss, _ = smooth(beta)
+    for j, row in enumerate(w):
+        for sign in (-1, 1):
+            step = sign * radius * row
+            value, grad = smooth(beta + step)
+            change = value - loss + step @ (u + l2_sum * (beta + 0.5 * step))
+            error = _gradient_error(x, ctx, l2_sum * (beta + step))
+            if uphill(j, change, grad, error):
+                continue
+            # A distant subject may dominate the rounding allowance but
+            # contribute negligible weight here. Recheck this face only.
+            if not change - slack > _rounding(loss):
+                return False
+            grad, error, _ = _penalized_precision.gradient(
+                raw, scale_keep, beta + step, ctx, l2_sum
+            )
+            if not uphill(j, change, grad, error):
+                return False
+    return True
+
+
+def _lasso_gap(ctx, stats, eta, beta, score, error, lam, *, log_mass=None):
+    """Dual gap independent of rank, including tied failures.
+
+    At each event time mix the fitted risk probabilities q with the
+    uniform distribution over its d failures. With fitted fraction a,
+    the score becomes a * score. Choose a to make that dual feasible.
+    The log-sum-exp tangent at the mixture gives a lower bound on the
+    loss everywhere. Its gap here is d * KL(mixture || q). Outside the
+    failures the probability ratio is just a, so no risk-set expansion
+    is needed.
+    """
+    a = lam / np.maximum(lam, np.max(np.abs(score) + error))
+    if not 0 < a <= 1:
+        return np.inf
+    gap = (lam - a * score * np.sign(beta) + a * error) @ np.abs(beta)
+    if a == 1:
+        return gap
+    if log_mass is None:
+        fail = ctx.is_cause
+        j = np.searchsorted(ctx.event_times, ctx.time[fail])
+        # log(d * q_i) for each failure, whose own risk weight is one.
+        log_mass = (eta[fail] - stats.s0_ref[j]) - stats.s0_rel[j] + stats.log_d[j]
+    log_a = np.log(a)
+    log_ratio = np.logaddexp(log_a, np.log1p(-a) - log_mass)
+    mass = np.exp(log_mass)
+    kl = (a * mass + (1 - a)) @ log_ratio + a * (len(mass) - mass.sum()) * log_a
+    return gap + np.maximum(0.0, kl)
+
+
+def _convex_check(x, ctx, beta, l1, l2, obj, tol, work, raw, scale_keep):
+    """Certify the whole convex objective or take a proximal Newton step.
+
+    Return (update, certified) for the full set of coefficients.
+    Use the sum scale. A subgradient r of the objective gives a global
+    bound ||r||^2 / (2 n l2) with ridge. Pure lasso uses a feasible
+    dual point. Neither requires identifiable coefficients.
+    """
+    n, p = x.shape
+    if p <= 1:
+        # With one coordinate there is no additional direction to test.
+        # The original-scale score and exact line checks still apply.
+        return None, True
+    eta = x @ beta
+    res = work(eta)
+    if res is None:
+        return None, False
+    stats = _stable_risk_sets(eta, x, ctx, drags=False, diag=True)
+    if stats.empty:
+        return None, False
+    score = _event_residuals(x, ctx.time, ctx.is_cause, ctx.event_times, stats).sum(axis=0)
+    g = n * l2 * beta - score
+    lam = n * l1
+    limit = 0.5 * _first_order_limit(tol)
+    ridge = n * l2
+    error = _gradient_error(x, ctx, ridge * beta)
+    refined = False
+    if l2 > 0:
+        threshold = np.sqrt(2 * ridge * limit)
+
+        def residual(grad):
+            # Minimum absolute subgradient in each coordinate.
+            return np.where(
+                beta != 0,
+                np.abs(grad + lam * np.sign(beta)),
+                np.maximum(np.abs(grad) - lam, 0.0),
+            )
+
+        size = residual(g)
+        if np.isfinite(threshold) and np.hypot.reduce(size + error) <= threshold:
+            return None, True
+        if np.hypot.reduce(np.maximum(size - error, 0.0)) <= threshold:
+            try:
+                g, error, _ = _penalized_precision.gradient(raw, scale_keep, beta, ctx, ridge)
+                refined = True
+            except ArithmeticError:
+                return None, False
+            if np.isfinite(threshold) and np.hypot.reduce(residual(g) + error) <= threshold:
+                return None, True
+    elif l1 > 0:
+        if 0 <= _lasso_gap(ctx, stats, eta, beta, score, error, lam) <= limit:
+            return None, True
+        # The test without the allowance only decides whether to recompute.
+        if 0 <= _lasso_gap(ctx, stats, eta, beta, score, 0.0, lam) <= limit:
+            try:
+                g, error, mass = _penalized_precision.gradient(
+                    raw, scale_keep, beta, ctx, ridge, failure_masses=True
+                )
+                refined = True
+            except ArithmeticError:
+                return None, False
+            if 0 <= _lasso_gap(ctx, stats, eta, beta, -g, error, lam, log_mass=mass) <= limit:
+                return None, True
+        if p >= ctx.members.sum():
+            # Centered information cannot have full rank. Refine by sweeps.
+            return None, False
+
+    # H is the Hessian of the smooth part. Form a factor rather than a
+    # cross-product, retaining small differences between covariates.
+    try:
+        root = _information_root(x, beta, ctx)
+        _, sv, vt, scale = _scaled_svd(root, np.full(p, n * l2))
+        if sv[-1] <= np.sqrt(p * np.finfo(float).eps) * sv[0]:
+            return None, False
+        # W.T W = inv(H). The guard above rejects a direction below
+        # the rounding error of a p-term product on a unit diagonal.
+        w = (vt / sv[:, None]) / scale
+        # With no ridge or L1 term there is no earlier gap test. Recompute
+        # here too if the projected uncertainty alone exhausts the budget.
+        if not refined and np.hypot.reduce(np.abs(w) @ error) >= np.sqrt(limit):
+            g, error, _ = _penalized_precision.gradient(raw, scale_keep, beta, ctx, ridge)
+        u = np.zeros_like(g)
+        if lam:
+            # Dual of the Newton quadratic plus lam * ||beta + step||_1.
+            # Any feasible u supports the absolute value everywhere. The
+            # box solve lets zero coefficients enter and others cross zero.
+            rhs = sv * (vt @ (scale * beta)) - w @ g
+            fit = lsq_linear(w, rhs, bounds=(-lam, lam), method="bvls", tol=1e-13)
+            u = np.clip(fit.x, -lam, lam)
+        z = w @ (g + u)
+        # Keep the same gradient and uncertainty for every certificate.
+        # Only the proposed step may use the point estimate on its own.
+        z_bound = np.abs(z) + np.abs(w) @ error
+        norm = np.hypot.reduce(z_bound)
+        slack = np.sum((lam - u * np.sign(beta)) * np.abs(beta))
+        # On the H-ball of radius 2*norm, every risk-set log weight
+        # changes by at most 2*norm*max_i ||W x_i||. If their range
+        # is <= log(2), every normalized weight stays at least half as
+        # large. So does each variance (minimize over its center).
+        # The objective change is >= -slack - norm*r + r^2/4 there.
+        # Include slack in the radius so its boundary cannot improve.
+        gap = slack + norm**2
+        radius = 2 * (norm + np.sqrt(gap))
+        if gap <= limit:
+            leverage = np.linalg.norm(x[ctx.members] @ w.T, axis=1).max(initial=0.0)
+            if 2 * radius * leverage <= np.log(2.0) or _box_check(
+                x, ctx, beta, w, u, z_bound, slack, ridge, limit, raw, scale_keep
+            ):
+                return None, True
+        target = beta - w.T @ z
+        if lam:
+            target[fit.active_mask == 0] = 0.0
+    except (np.linalg.LinAlgError, ArithmeticError):
+        return None, False
+
+    if not np.all(np.isfinite(target)):
+        return None, False
+    for _ in range(_JOINT_HALVINGS):
+        eta = x @ target
+        updated = work(eta)
+        if updated is not None:
+            value = -updated[2] / n + l1 * np.abs(target).sum() + 0.5 * l2 * (target @ target)
+            if value < obj - _rounding(obj):
+                return (target, eta, updated), False
+        target = (beta + target) * 0.5
+    return None, False
+
+
+def _active_step(
+    x_std: np.ndarray,
+    ctx: RiskSetContext,
+    penalty: _Penalty,
+    beta: np.ndarray,
+    l1: float,
+    l2: float,
+    obj: float,
+    tol: float,
+    work,
+):
+    """Try a Newton step within the current smooth piece of the penalty.
+
+    Return (update, local_ok). An update holds the new coefficients,
+    predictors and working quantities. Without an update, local_ok says
+    whether the active coordinates passed their local check. Only MCP and
+    SCAD use that check to stop. A convex fit must also check directions
+    that enter the active set or cross zero.
+
+    The step stops just short of a sign change or a penalty knot. Halve
+    it until the penalized objective decreases beyond rounding. Check the
+    predicted decrease on the deviance scale, so that large coefficients
+    that cancel in the predictor cannot hide a remaining improvement.
+    """
+    n = x_std.shape[0]
+    sparse = l1 > 0.0
+    active = beta != 0.0 if sparse else np.ones(beta.shape, dtype=bool)
+    if int(active.sum()) <= 1:
+        return None, True  # the coordinate descent minimized along it
+    cols = np.flatnonzero(active)
+    xa = np.ascontiguousarray(x_std[:, cols])
+    b = beta[cols]
+    _, grad, info = _negative_log_pl(b, xa, ctx)
+    if not (np.all(np.isfinite(grad)) and np.all(np.isfinite(info))):
+        return None, False
+    t = np.abs(b)
+    sign = np.sign(b)
+    if penalty.kind == "lasso":
+        slope = l1 * sign
+        bend = np.zeros(b.shape)
+    else:
+        slope = sign * penalty.derivative(t, l1)
+        bend = np.array([penalty.curvature_at(float(tj), l1) for tj in t])
+    g = grad / n + slope + l2 * b
+    h = info / n + np.diag(l2 - bend)
+    dh = np.diag(h)
+    if not np.all(dh > 0.0):
+        return None, False
+    d = 1.0 / np.sqrt(dh)
+    try:
+        chol = np.linalg.cholesky(d[:, None] * h * d[None, :])
+    except np.linalg.LinAlgError:
+        return None, False  # not positive definite: no Newton step
+    step = -d * np.linalg.solve(chol.T, np.linalg.solve(chol, d * g))
+    if not np.all(np.isfinite(step)):
+        return None, False
+    # Newton decrement (per subject): the full step lowers the quadratic model
+    # by half of it; a fraction f of the step by dec * (f - f**2 / 2).
+    dec = -float(g @ step)
+    if not np.isfinite(dec):
+        return None, False
+    # Largest fraction of the step that keeps every coefficient inside the
+    # piece where the penalty is smooth (for the L1-type part, its sign).
+    frac = 1.0
+    at_zero = False  # whether the cut is where a coefficient reaches zero
+    if sparse:
+        for k in range(b.shape[0]):
+            if step[k] == 0.0:
+                continue
+            if penalty.kind == "lasso":
+                lo, hi = 0.0, np.inf
+            else:
+                piece = penalty.piece_of(float(b[k]), l1)
+                if piece is None:
+                    return None, False  # at a knot
+                lo, hi = piece[0], piece[1]
+            moved = t[k] + sign[k] * step[k]
+            if moved < lo:
+                f_k = (t[k] - lo) / (t[k] - moved)
+            elif moved > hi:
+                f_k = (hi - t[k]) / (moved - t[k])
+            else:
+                continue
+            if f_k < frac:
+                frac, at_zero = f_k, moved < lo and lo == 0.0
+        frac *= 1.0 - 2.0**-20  # stop just inside
+    limit = _first_order_limit(tol)
+    # The move test of :func:`_descends_in_original`: a coefficient's move times
+    # its covariate's spread in the risk sets, against the largest effect.
+    spread = np.sqrt(np.maximum(np.diag(info), 0.0) / max(int(ctx.is_cause.sum()), 1))
+    effect = float(np.max(np.abs(b) * spread))
+
+    def predicted(f: float) -> float:
+        """Decrease of the model at a fraction ``f`` of the step, deviance scale."""
+        return 2.0 * n * dec * (f - 0.5 * f * f)
+
+    def significant(f: float) -> bool:
+        """Whether a fraction ``f`` of the step would say the fit had not converged:
+        by the decrease it promises, or by how far it moves a coefficient."""
+        return predicted(f) > limit or bool(np.max(np.abs(step * f) * spread) > limit * effect)
+
+    if not significant(frac):
+        # Within the limits. A step cut where a coefficient reaches zero is
+        # where the L1-type part bends the objective up, so the decrease up to
+        # there is what the model can promise; a cut at an MCP/SCAD knot
+        # inside the path is not a minimum, and the full step decides.
+        if frac == 1.0 or at_zero or not predicted(1.0) > limit:
+            return None, True
+        return None, False
+    promised = predicted(frac) > limit
+    for _ in range(_JOINT_HALVINGS):
+        if not significant(frac):
+            break
+        trial = step * frac
+        new_beta = beta.copy()
+        new_beta[cols] = b + trial
+        eta = x_std @ new_beta
+        res = work(eta)
+        if res is not None:
+            obj_new = -res[2] / n + _penalty_total(penalty, new_beta, l1, l2)
+            if obj_new < obj - _rounding(obj):
+                return (new_beta, eta, res), False
+        frac *= 0.5
+    # No step lowered the objective. A large move that changes the objective
+    # only within rounding is the flat bottom of the fit; a decrease the model
+    # promised beyond the limit that no step delivers is not checked.
+    return None, not promised
+
+
 def _fit_path(
     x_std: np.ndarray,
     ctx: RiskSetContext,
@@ -1038,6 +1391,9 @@ def _fit_path(
     max_iter: int,
     tol: float,
     units: np.ndarray,
+    raw: np.ndarray,
+    scale_keep: np.ndarray,
+    initial=None,
 ):
     """Warm-started cyclic coordinate descent over the ``lambda`` path.
 
@@ -1056,7 +1412,9 @@ def _fit_path(
     deviance = np.full(n_lambda, np.nan)
     # Why each lambda's fit ended: "converged", "separated" (no finite
     # minimizer), "max_iter", "stopped early" (the deviance or a risk set
-    # degenerated), or "not fitted" (after such a lambda, the path ends);
+    # degenerated), "unverified" (the coordinate descent stopped but the joint
+    # check could not certify the fit, _active_step and _convex_check), or
+    # "not fitted" (after such a lambda, the path ends);
     # PenalizedFineGrayRegression._path marks a converged fit "unresolved" when
     # its linear predictors are too large to resolve the risk sets, and "not
     # stationary" when the penalized objective still decreases along a
@@ -1105,6 +1463,28 @@ def _fit_path(
 
     beta = np.zeros(p)  # warm-started across lambdas
     eta = np.zeros(n)
+    if initial is not None:
+        start = work(x_std @ initial)
+        if start is not None:
+            beta[:], eta[:], res = initial, x_std @ initial, start
+
+    def joint_step(l1: float, l2: float) -> str:
+        """Take a joint step or decide whether the fit can stop."""
+        nonlocal res, cur_dev
+        obj = -res[2] / n + _penalty_total(penalty, beta, l1, l2)
+        update, local_ok = _active_step(x_std, ctx, penalty, beta, l1, l2, obj, tol, work)
+        convex = penalty.kind == "lasso" or l1 == 0.0
+        if update is None and convex:
+            update, verified = _convex_check(
+                x_std, ctx, beta, l1, l2, obj, tol, work, raw, scale_keep
+            )
+        else:
+            verified = local_ok
+        if update is None:
+            return "converged" if verified else "unverified"
+        beta[:], eta[:], res = update
+        cur_dev = -2.0 * res[2]
+        return "moved"
 
     def solve(li: int, l1: float, l2: float) -> str:
         """The coordinate descent at one ``lambda`` from the current ``beta``,
@@ -1223,8 +1603,34 @@ def _fit_path(
                             break
                         cur_dev = -2.0 * res[2]
                         continue
-                stop = "converged"
+                # Check directions that move several coefficients at once.
+                # For convex fits this includes coefficients currently at zero.
+                # Where it cannot check them, the fit is not reported converged.
+                joint = joint_step(l1, l2)
+                if joint == "moved":
+                    continue
+                if (
+                    joint == "unverified"
+                    and penalty.kind == "lasso"
+                    and l1 > 0
+                    and l2 == 0
+                    and not np.array_equal(eta, eta_old)
+                    # Do not repeat sweeps at a stationary point of a
+                    # rounded likelihood. _path checks resolution again
+                    # with the additional error from the design transform.
+                    and not _unresolved(x_std, beta, ctx, float(res[2]), ties=raw)
+                ):
+                    # A small coefficient change can precede a small dual
+                    # gap. Keep refining even if no Newton step is available.
+                    continue
+                stop = joint
                 break
+            # A slow lambda may be crawling along a direction that moves
+            # several coefficients at once: try the joint step there too.
+            if n_iter[li] % _CHECK_AFTER == 0:
+                joint = joint_step(l1, l2)
+                if joint == "moved":
+                    continue
             if not can_stall:
                 continue
             obj = -res[2] / n + _penalty_total(penalty, beta, l1, l2)
@@ -1445,13 +1851,15 @@ def _centred(
             # digits that separate it from its nearest distinct neighbour
             return int(np.sum(_EPS * np.abs(dm) > _DESIGN_DIGITS * near_m))
 
-        cands = []
+        # The first minimum wins. Zero is the best possible loss.
+        base_loss = m + 1
         for r in ranks:
-            d, e1 = _sub_err(x[:, j], srt[r, j])
-            cands.append((loss(d[members] if some else d), srt[r, j], d, e1))
-        best = min(c[0] for c in cands)
-        first = next(c for c in cands if c[0] == best)
-        base_loss, ref[j], d, e1 = first
+            delta, error = _sub_err(x[:, j], srt[r, j])
+            cost = loss(delta[members] if some else delta)
+            if cost < base_loss:
+                base_loss, ref[j], d, e1 = cost, srt[r, j], delta, error
+                if cost == 0:
+                    break
         dm = d[members] if some else d
         c = float(dm.mean())
         if np.isfinite(c):
@@ -1485,6 +1893,15 @@ def _centred(
 _FIRST_ORDER = 10.0
 _FIRST_ORDER_FLOOR = 1e-5
 _FIRST_ORDER_CEILING = 0.5
+
+
+def _first_order_limit(tol: float) -> float:
+    """The multiple of the largest effect a move must exceed for a fit to have
+    not converged: ``_FIRST_ORDER * tol``, kept between ``_FIRST_ORDER_FLOOR``
+    and ``_FIRST_ORDER_CEILING`` (:func:`_descends_in_original`, :func:`_active_step`)."""
+    return min(max(_FIRST_ORDER * tol, _FIRST_ORDER_FLOOR), _FIRST_ORDER_CEILING)
+
+
 # A first-order condition is not checked below this many units of rounding
 # of the events' residuals (their size in the risk sets' frames).
 _FIRST_ORDER_ROUNDING = 2.0**10
@@ -1943,9 +2360,9 @@ def _descends_in_original(
     exceeds ``tol`` of it, at most ``_NEWTON_SCREEN``, or moves the linear
     predictor by a hundredth of the limit below). Coefficients move one at a
     time: a decrease that needs two nearly collinear covariates to move
-    together is not seen. The fit descends along the
-    column if the steps move the coefficient by more than ``_FIRST_ORDER *
-    tol`` of itself (at least ``_FIRST_ORDER_FLOOR``, at most
+    together is checked separately by the joint step. The fit
+    descends along the column if the steps move the coefficient by more than
+    ``_FIRST_ORDER * tol`` of itself (at least ``_FIRST_ORDER_FLOOR``, at most
     ``_FIRST_ORDER_CEILING``; always from zero) and move the linear predictor,
     per unit of the covariate's spread within the risk sets, by more than
     that multiple of the largest effect (a coefficient times its covariate's
@@ -1957,7 +2374,7 @@ def _descends_in_original(
     risk sets is negligible. The check runs in the unit of :func:`_check_units`,
     so a column's power-of-two unit does not reach it.
     """
-    limit = min(max(_FIRST_ORDER * tol, _FIRST_ORDER_FLOOR), _FIRST_ORDER_CEILING)
+    limit = _first_order_limit(tol)
     x, scale = _check_units(x, scale, ctx.members, beta)
     found = _first_order_steps(x, scale, beta, eta, ctx, penalty, lam)
     if found is None:
@@ -2121,6 +2538,7 @@ def _why_unconverged(status: np.ndarray, max_iter: int) -> str:
     unresolved = int((status == "unresolved").sum())
     not_stationary = int((status == "not stationary").sum())
     beyond = int((status == "out of range").sum())
+    unverified = int((status == "unverified").sum())
     parts = []
     if reached:
         parts.append(f"{reached} reached max_iter={max_iter}: increase it and refit")
@@ -2155,6 +2573,17 @@ def _why_unconverged(status: np.ndarray, max_iter: int) -> str:
             f"at {beyond} a coefficient in the unit of X is beyond float64's range, so "
             "there is no estimate to report: rescale the covariates"
         )
+    if unverified:
+        parts.append(
+            f"at {unverified} the coordinate descent stopped but the joint check "
+            "could not verify the fit, so it may not be at the "
+            "minimum, which more iterations do not fix: the curvature is not positive "
+            "definite (as with nearly collinear covariates and no ridge part: drop or "
+            "combine them, or add a ridge part, l1_ratio < 1; or with MCP/SCAD on a "
+            "concave piece), an MCP/SCAD coefficient is at a kink of its penalty, the score lacks "
+            "sufficient precision, or no halving of the joint Newton step gives the "
+            "decrease it predicts"
+        )
     return "; ".join(parts)
 
 
@@ -2163,14 +2592,94 @@ def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
-def _select(criterion: np.ndarray, converged: np.ndarray) -> tuple[int | None, np.ndarray]:
-    """Index of the smallest ``criterion`` (CV deviance or BIC) among the
-    ``lambda`` values whose full-data fit converged, or None if there is
-    none, and the criterion with the others set to NaN."""
-    selectable = np.where(converged, criterion, np.nan)
-    if np.all(np.isnan(selectable)):
-        return None, selectable
-    return int(np.nanargmin(selectable)), selectable
+def _select(
+    lambdas: np.ndarray, criterion: np.ndarray, converged: np.ndarray, intervals: dict
+) -> tuple[int | None, list[int], bool]:
+    """Choose a prediction penalty and retain uncertainty about the winner.
+
+    A ridge interval can be valid even when the BIC point estimate is
+    unavailable. A scored zero penalty has no ridge interval. Plain paths
+    retain their exact minimum rule. Neither rule depends on input order.
+    """
+    eligible = converged & np.isfinite(criterion)
+    if intervals:
+        scores = {i: bounds for i, bounds in intervals.items() if converged[i]}
+        for i in np.flatnonzero(eligible):
+            scores.setdefault(i, (criterion[i], criterion[i]))
+        candidates = jr.contenders(scores)
+    elif eligible.any():
+        minimum = criterion[eligible].min()
+        candidates = np.flatnonzero(eligible & (criterion == minimum)).tolist()
+    else:
+        candidates = []
+
+    if not candidates:
+        return None, [], False
+    best = int(max(candidates, key=lambdas.__getitem__))
+    if not intervals:
+        return best, [best], True
+    resolved = bool(eligible[best] and np.all(lambdas[candidates] == lambdas[best]))
+    return best, candidates, resolved
+
+
+# The sandwich's bread ``I + n P``, scaled to a unit diagonal, is taken as
+# singular when its smallest eigenvalue is at most this: the square of
+# FineGrayRegression's rank cutoff on the design (_RANK_TOL = eps**0.375), the
+# scale of the information along a direction that cutoff calls dependent.
+_SE_SINGULAR = float(np.finfo(np.float64).eps) ** 0.75
+
+
+def _information_root(x, b, ctx):
+    """Compress weighted risk-set differences only after centering them."""
+    return _compress_information(_stable_risk_sets(x @ b, x, ctx, drags=False, factor=True))
+
+
+def _compress_information(stats):
+    if stats.empty or not np.isfinite(stats.information).all():
+        raise np.linalg.LinAlgError
+    return np.linalg.qr(stats.information, mode="r")
+
+
+def _scaled_svd(root, correction):
+    """Factor the augmented design on a unit diagonal.
+
+    The caller chooses the rank threshold for its own calculation.
+    """
+    stack = np.vstack((root, np.diag(np.sqrt(correction))))
+    scale = np.hypot.reduce(stack, axis=0)
+    if not (np.all(np.isfinite(scale)) and np.all(scale > 0)):
+        raise np.linalg.LinAlgError
+    u, values, vt = np.linalg.svd(stack / scale, full_matrices=False)
+    return u, values, vt, scale
+
+
+def _sandwich_sd(root, correction, raw, scale_keep, beta, ctx):
+    """Row norms of (F.T F + diag(correction))^-1 F.T via augmented least squares.
+
+    The columns are normalized before the SVD so the rank decision is
+    invariant to changes of units. Only the data rows contribute to the
+    covariance. Penalty rows contribute to the solve but carry no noise.
+    """
+    u, values, vt, scale = _scaled_svd(root, correction)
+    if values[-1] <= np.sqrt(_SE_SINGULAR):
+        raise np.linalg.LinAlgError
+    if len(values) == 1:
+        # A dominant penalty can erase the data rows in the left
+        # singular vector. Divide by the augmented norm twice instead.
+        sd = (np.hypot.reduce(root, axis=0) / scale) / scale
+    else:
+        influence = (vt.T / values) @ u[: len(root)].T
+        norms = np.hypot.reduce(influence, axis=1)
+        # Roundoff in the factor is amplified by the inverse information.
+        # A small influence row needs accuracy relative to its OWN size.
+        noise = len(values) * np.finfo(float).eps / values[-1] ** 2
+        if np.any(noise > 1e-8 * norms):
+            sd = _penalized_precision.sandwich_sd(raw, scale_keep, beta, ctx, correction)
+        else:
+            sd = norms / scale
+    if not np.all(np.isfinite(sd)):
+        raise np.linalg.LinAlgError
+    return sd
 
 
 def _sandwich_se_path(
@@ -2179,23 +2688,30 @@ def _sandwich_se_path(
     lambdas: np.ndarray,
     scale_keep: np.ndarray,
     penalty: _Penalty,
-    information,
+    x,
+    ctx,
     no_estimate: np.ndarray,
-) -> np.ndarray:
+    raw,
+) -> tuple[np.ndarray, np.ndarray]:
     """Per-lambda sandwich SE on the standardized scale, then unscaled.
 
     ``se_j(lambda) = sqrt(diag( M I M )) / scale_j`` with
-    ``M = pinv(I + n P)``, ``I`` the observed information of the weighted
+    ``M = inv(I + n P)``, ``I`` the observed information of the weighted
     Fine-Gray partial likelihood at the fitted coefficients (the full matrix,
-    as ``FineGrayRegression`` uses; ``information(b, cols)`` returns it for
-    the columns ``cols``), and ``P``
+    as ``FineGrayRegression`` uses), and ``P``
     the diagonal penalty correction ``p'_lambda(|beta_j|) / |beta_j|`` from
     :meth:`_Penalty.curvature`. This is the sandwich of Fan & Li (2001, eq. 3.10)
     in its model-based form: the observed information stands in for the
     covariance of the score. Both are restricted to the selected (nonzero)
     coefficients when the penalty has an active L1-type part.
     Coefficients it sets to zero, and every coefficient at a lambda in
-    ``no_estimate``, get NaN. Ridge selects nothing, so every
+    ``no_estimate``, get NaN, and so does every coefficient at a lambda where
+    ``I + n P``, scaled to a unit diagonal, has an eigenvalue at most
+    ``_SE_SINGULAR`` (the second array returned flags these): a pseudo-inverse
+    there drops the nearly flat direction and gives the coefficients along it
+    standard errors far too small (0.20 where the information gives 2.4e7 for
+    two columns agreeing to 2**-26 at lambda = 0). The flag also covers
+    a failed higher-precision check. Ridge selects nothing, so every
     coefficient keeps its standard error. As ``lambda -> 0`` this is the
     unpenalized model-based SE (``FineGrayRegression`` with its default
     ``robust_se=False``), and it does not depend on where the covariates
@@ -2203,6 +2719,7 @@ def _sandwich_se_path(
     descent in place of ``I``, which is neither.
     """
     se_kept = np.full(coef_path_std.shape, np.nan)  # not selected: no standard error
+    singular = np.zeros(lambdas.shape[0], dtype=bool)
     for li in range(lambdas.shape[0]):
         if no_estimate[li]:
             continue
@@ -2213,22 +2730,16 @@ def _sandwich_se_path(
             continue
         # A zero coefficient leaves the linear predictor unchanged, so the
         # information on the active columns alone is the active block exactly.
-        info = information(b[active], active)
         pdiag = penalty.curvature(np.abs(b[active]), lam)
-        # Equilibrate before the pseudo-inverse: its rank cutoff is relative
-        # to the largest singular value, so with columns in very different
-        # units (one scaled by 2**27, standardize=False) it dropped the
-        # small-scale direction and gave that coefficient an SE near 0.
-        # ``D pinv(D A D) D`` is ``pinv(A)`` for invertible ``A`` and does not
-        # depend on the columns' units.
-        a = info + n * np.diag(pdiag)
-        da = np.diag(a)
-        d = np.where(da > 0, 1.0 / np.sqrt(np.where(da > 0, da, 1.0)), 1.0)
-        m = d[:, None] * np.linalg.pinv(d[:, None] * a * d[None, :]) * d[None, :]
-        var = m @ info @ m
-        se_kept[active, li] = np.sqrt(np.maximum(np.diag(var), 0.0))
+        try:
+            root = _information_root(x[:, active], b[active], ctx)
+            se_kept[active, li] = _sandwich_sd(
+                root, n * pdiag, raw[:, active], scale_keep[active], b[active], ctx
+            )
+        except (np.linalg.LinAlgError, ArithmeticError):
+            singular[li] = True
     se_kept = se_kept / scale_keep[:, None]
-    return se_kept
+    return se_kept, singular
 
 
 # ---------------------------------------------------------------------------
@@ -2278,19 +2789,28 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         ``"scad"`` are the nonconvex penalties of Zhang (2010) / Fan & Li
         (2001), optionally admixed with a ridge term by ``l1_ratio``.
     l1_ratio : float, default 1.0
-        Elastic-net mixing ``alpha``: penalty is ``lambda (alpha * <penalty>
-        + (1 - alpha) * t^2 / 2)``. Ignored when ``penalty == "ridge"``
-        (treated as ``0``). Must be in ``(0, 1]`` otherwise.
+        Elastic-net mixing ``alpha``: the penalty on a coefficient ``t`` is
+        ``P(|t|; alpha * lambda) + (1 - alpha) * lambda * t^2 / 2``, where
+        ``P(.; l)`` is the L1 penalty ``l |t|`` for ``"lasso"`` /
+        ``"elasticnet"`` and the MCP or SCAD penalty with parameter ``l`` (and
+        ``gamma``) for those: for MCP/SCAD, ``alpha`` scales their ``lambda``,
+        not the whole penalty. Ignored when ``penalty == "ridge"``
+        (treated as ``0``). Must be in ``(0, 1]`` otherwise. The automatic
+        grid starts at the smallest ``lambda`` that sets every coefficient to
+        zero, computed with ``alpha`` at least ``0.001`` (as glmnet does), so
+        with ``l1_ratio`` below ``0.001`` the first ``lambda`` can leave
+        coefficients nonzero.
     gamma : float or None, default None
-        Concavity parameter for MCP (> 1; default 2.7) and SCAD (> 2;
-        default 3.7). Ignored for the convex penalties.
+        Concavity parameter for MCP (finite, > 1; default 2.7) and SCAD
+        (finite, > 2; default 3.7). Ignored for the convex penalties.
     n_lambda : int, default 100
         Number of ``lambda`` values on the auto-generated path.
     lambda_min_ratio : float, default 0.001
-        Smallest ``lambda`` as a fraction of ``lambda_max``.
+        Smallest ``lambda`` as a fraction of ``lambda_max``, in ``(0, 1)``.
     lambdas : array-like or None, default None
         Explicit ``lambda`` grid; overrides ``n_lambda`` /
-        ``lambda_min_ratio``. Sorted to descending order internally.
+        ``lambda_min_ratio``. A non-empty 1-D array of finite, non-negative
+        values (0 is no penalty). Sorted to descending order internally.
     standardize : bool, default True
         Scale covariates to unit variance before fitting; the penalty then
         acts on the standardized coefficients (coefficients are reported on
@@ -2329,12 +2849,25 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         ``None`` -> serial, ``-1`` -> all cores. The selected ``lambda``
         is unaffected by scheduling. Unused when ``cv`` is ``None``.
     max_iter : int, default 1000
-        Maximum coordinate-descent sweeps per ``lambda``.
+        Maximum coordinate sweeps or positive ridge Newton iterations per ``lambda`` (a positive integer).
     tol : float, default 1e-4
-        Relative-change convergence tolerance.
+        Relative-change convergence tolerance (finite, >= 0). For convex
+        fits with multiple covariates, a joint check also bounds the possible
+        improvement of the penalized objective on the deviance scale by
+        ``10 * tol``, clipped to [1e-5, 0.5]. The joint check for MCP and
+        SCAD is local to the current smooth piece.
+        Positive ridge uses joint Newton steps and a residual bound on the
+        slopes. Overlapping score intervals trigger higher precision.
+        The roundoff allowances are estimates. Unverified ridge fits have
+        NaN standard errors and BIC and cannot be selected.
 
     Attributes
     ----------
+    selection_resolved_ : bool
+        Whether a single penalty was identified. On an unresolved ridge
+        comparison the largest candidate supplies predictions, with a warning.
+    lambda_candidates_ : ndarray
+        Penalties remaining after score comparison. Empty if none converged.
     coef_ : ndarray, shape (n_features,)
         Coefficients at the selected ``lambda``.
     se_ : ndarray, shape (n_features,)
@@ -2342,7 +2875,9 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Li 2001, eq. 3.10, with the observed partial-likelihood information
         in place of the score covariance), for the selected
         (nonzero) coefficients; NaN for coefficients an L1-type penalty sets
-        to zero (ridge keeps every coefficient). As
+        to zero (ridge keeps every coefficient). A numerically singular
+        penalized information matrix or a sandwich that cannot be resolved
+        even at higher precision gives NaN standard errors. As
         ``lambda -> 0`` they equal ``FineGrayRegression``'s model-based
         standard errors (``robust_se=False``, its default).
     lambda_ : float
@@ -2369,7 +2904,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Deviance at ``beta = 0``.
     bic_path_ : ndarray, shape (n_lambda,)
         ``deviance + df * log(n)`` along the path (``df`` = #nonzero). NaN
-        where there is no finite estimate (see ``converged_path_``).
+        where there is no finite estimate or the positive ridge support
+        cannot be determined (see ``selection_resolved_``).
     n_iter_path_ : ndarray of int, shape (n_lambda,)
     converged_path_ : ndarray of bool, shape (n_lambda,)
         False also where the penalized objective has no finite minimizer (a
@@ -2491,17 +3027,49 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if self.penalty == "mcp":
             prox_kind = "mcp"
             gamma = 2.7 if self.gamma is None else float(self.gamma)
-            if gamma <= 1.0:
-                raise ValueError(f"gamma must be > 1 for MCP; got {gamma}")
+            if not (np.isfinite(gamma) and gamma > 1.0):
+                raise ValueError(f"gamma must be > 1 for MCP and finite; got {gamma}")
         elif self.penalty == "scad":
             prox_kind = "scad"
             gamma = 3.7 if self.gamma is None else float(self.gamma)
-            if gamma <= 2.0:
-                raise ValueError(f"gamma must be > 2 for SCAD; got {gamma}")
+            if not (np.isfinite(gamma) and gamma > 2.0):
+                raise ValueError(f"gamma must be > 2 for SCAD and finite; got {gamma}")
         else:
             prox_kind = "lasso"
             gamma = float("nan")
         return _Penalty(prox_kind, alpha, gamma)
+
+    def _check_iteration_params(self) -> None:
+        """Validate ``tol``, ``max_iter`` and ``lambda_min_ratio`` (the explicit
+        grid is checked by :meth:`_explicit_lambdas`)."""
+        tol = self.tol
+        if not (isinstance(tol, numbers.Real) and np.isfinite(tol) and tol >= 0.0):
+            raise ValueError(f"tol must be a finite number >= 0; got {tol!r}")
+        max_iter = self.max_iter
+        if not (
+            isinstance(max_iter, numbers.Integral)
+            and not isinstance(max_iter, bool)
+            and max_iter >= 1
+        ):
+            raise ValueError(f"max_iter must be a positive integer; got {max_iter!r}")
+        if self.lambdas is None:
+            ratio = self.lambda_min_ratio
+            if not (isinstance(ratio, numbers.Real) and 0.0 < ratio < 1.0):
+                raise ValueError(f"lambda_min_ratio must be in (0, 1); got {ratio!r}")
+
+    def _explicit_lambdas(self) -> np.ndarray:
+        """``lambdas`` as a descending float64 grid: a non-empty 1-D array of
+        finite, non-negative values."""
+        lambdas = np.asarray(self.lambdas, dtype=np.float64)
+        if lambdas.ndim != 1:
+            raise ValueError(f"lambdas must be a 1-D array; got shape {lambdas.shape}")
+        if lambdas.size < 1:
+            raise ValueError("lambdas must be non-empty")
+        if not np.all(np.isfinite(lambdas)):
+            raise ValueError("lambdas must be finite (no NaN or inf)")
+        if np.any(lambdas < 0.0):
+            raise ValueError("lambdas must be non-negative")
+        return np.sort(lambdas)[::-1].copy()
 
     # -- input handling -----------------------------------------------------
 
@@ -2515,6 +3083,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         x = np.asarray(x, dtype=np.float64)
         if x.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {x.shape}")
+        check_finite_X(x)
         n = x.shape[0]
         time_arr = np.asarray(time_arr, dtype=np.float64)
         event_arr = np.asarray(event_arr, dtype=np.int64)
@@ -2560,7 +3129,9 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
 
     # -- fit ----------------------------------------------------------------
 
-    def _path(self, X, time_arr, event_arr, cengroup) -> dict:
+    def _path(
+        self, X, time_arr, event_arr, cengroup, *, refine=(), bic=False, compute_se=True
+    ) -> dict:
         """Fit the coefficient path over the lambda grid.
 
         Shared by :meth:`fit` and the cross-validation folds, which use the
@@ -2569,6 +3140,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         baseline hazard.
         """
         penalty = self._resolve_penalty()
+        self._check_iteration_params()
+        explicit = None if self.lambdas is None else self._explicit_lambdas()
         # The data's weights, risk-set members and centre, computed here once:
         # a cross-validation fold calls this with its own rows, so it gets its own.
         x, ctx = self._prepare(X, time_arr, event_arr, cengroup)
@@ -2582,20 +3155,103 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         x_kept = np.asfortranarray(x_kept)
         units = _line_units(x_kept[members])
 
-        if self.lambdas is not None:
-            lambdas = np.sort(np.asarray(self.lambdas, dtype=np.float64))[::-1].copy()
-            if lambdas.size < 1:
-                raise ValueError("lambdas must be non-empty")
+        if explicit is not None:
+            lambdas = explicit
         else:
             if self.n_lambda < 2:
                 raise ValueError("n_lambda must be at least 2")
             lambdas = _lambda_grid(
                 x_kept, ctx, penalty, self.n_lambda, self.lambda_min_ratio, units
             )
+            if not np.all(np.isfinite(lambdas)):
+                raise ValueError(
+                    f"lambda_min_ratio={self.lambda_min_ratio!r} times lambda_max underflows "
+                    "to 0; use a larger lambda_min_ratio"
+                )
 
-        coef_path_std, n_iter_path, deviance_path, null_dev, status = _fit_path(
-            x_kept, ctx, lambdas, penalty, self.max_iter, self.tol, units
-        )
+        # A positive ridge has a unique minimum, even on dependent columns.
+        # At zero penalty the usual identifiability and separation checks apply.
+        count = int(np.count_nonzero(lambdas)) if penalty.alpha == 0 else 0
+        fits = {}
+        if count:
+            solver = jr.Ridge(
+                x,
+                ctx,
+                self.standardize,
+                scale,
+                self.tol,
+                self.max_iter,
+                _far_powers(x[members]),
+                compute_se=compute_se,
+            )
+            coef_path_std = np.zeros((int(keep.sum()), len(lambdas)))
+            n_iter_path = np.zeros(len(lambdas), int)
+            status = np.full(len(lambdas), "unverified", object)
+            null_dev = -2 * _psh_working(np.zeros(len(x)), ctx)[2]
+            deviance_path = np.full(len(lambdas), null_dev)
+            initial = None
+            for j in range(count):
+                try:
+                    f = solver.solve(lambdas[j], initial, 112 if j in refine else None)
+                except jr.IterationLimitError:
+                    status[j] = "max_iter"
+                except (ArithmeticError, np.linalg.LinAlgError):
+                    status[j] = "unverified"
+                else:
+                    fits[j] = f
+                    initial = f.coef
+                    status[j] = "converged"
+                n_iter_path[j] = solver.steps
+                if j not in fits:
+                    # Keep the last finite iterate for diagnosis only.
+                    coef_path_std[:, j] = solver.last[keep] * scale_keep
+                    last = _psh_working(x_kept @ coef_path_std[:, j], ctx)
+                    deviance_path[j] = np.nan if last is None else -2 * last[2]
+            if bic:
+                options = jr.contenders({j: f.bic for j, f in fits.items()})
+                if len(options) > 1 or any(fits[j].ambiguous for j in options):
+                    for j in options:
+                        try:
+                            fits[j] = solver.solve(lambdas[j], fits[j].coef, 112)
+                        except (ArithmeticError, np.linalg.LinAlgError):
+                            # Keep the wider interval if refinement fails.
+                            continue
+            for j, f in fits.items():
+                coef_path_std[:, j] = f.coef[keep] * scale_keep
+                deviance_path[j] = float(f.dev)
+            if count < len(lambdas):
+                tail = slice(count, None)
+                start = None if not fits else coef_path_std[:, max(fits)]
+                (
+                    coef_path_std[:, tail],
+                    n_iter_path[tail],
+                    deviance_path[tail],
+                    _,
+                    status[tail],
+                ) = _fit_path(
+                    x_kept,
+                    ctx,
+                    lambdas[tail],
+                    penalty,
+                    self.max_iter,
+                    self.tol,
+                    units,
+                    x[:, keep],
+                    scale_keep,
+                    start,
+                )
+        else:
+            coef_path_std, n_iter_path, deviance_path, null_dev, status = _fit_path(
+                x_kept,
+                ctx,
+                lambdas,
+                penalty,
+                self.max_iter,
+                self.tol,
+                units,
+                x[:, keep],
+                scale_keep,
+            )
         # A fit whose linear predictors are too large for float64 to resolve
         # the risk sets has not converged to an estimate, and more iterations
         # would not help (:func:`~comprisk._risk_sets._unresolved`). The check
@@ -2603,7 +3259,9 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         # reports it (converged_ is converged_path_ at the selection), and in
         # the solver's design, which is centred at the column means (medians
         # for far columns), so an exact shift of a column does not change it.
-        for j in np.flatnonzero(np.isin(status, ("converged", "max_iter", "stalled"))):
+        for j in np.flatnonzero(
+            np.isin(status, ("converged", "max_iter", "stalled", "unverified"))
+        ):
             ll = -0.5 * float(deviance_path[j])
             if _unresolved(x_kept, coef_path_std[:, j], ctx, ll, ties=x[:, keep], err=design_err):
                 status[j] = "unresolved"
@@ -2615,6 +3273,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             x_check = x[:, keep]
             for j in np.flatnonzero(status == "converged"):
                 b = coef_path_std[:, j]
+                if j in fits:
+                    continue
                 if _descends_in_original(
                     x_check,
                     scale_keep,
@@ -2633,10 +3293,13 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         coef_path = np.zeros((p, lambdas.shape[0]))
         with np.errstate(over="ignore"):
             coef_path[keep] = coef_path_std / scale_keep[:, None]
+        for j, f in fits.items():
+            coef_path[:, j] = f.coef
         beyond = ~np.all(np.isfinite(coef_path), axis=0) & (status != "separated")
         status[beyond] = "out of range"
         return dict(
             x=x,
+            ridge=fits,
             x_kept=x_kept,
             keep=keep,
             scale_keep=scale_keep,
@@ -2686,7 +3349,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             # More folds than subjects leaves folds empty, and an empty fold
             # scores 0 at every lambda, which would count as a valid fold.
             raise ValueError(f"cv={self.cv} exceeds the number of subjects ({len(time_arr)})")
-        path = self._path(X, time_arr, event_arr, cengroup)
+        path = self._path(X, time_arr, event_arr, cengroup, bic=self.cv is None)
         x, x_kept, keep, scale_keep = path["x"], path["x_kept"], path["keep"], path["scale_keep"]
         ctx = path["ctx"]  # the full data's risk sets (internal event coding)
         penalty, lambdas = path["penalty"], path["lambdas"]
@@ -2697,26 +3360,45 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         n, p = x.shape
         se_path = np.full((p, lambdas.shape[0]), np.nan)
 
-        def information(b, cols):
-            return _negative_log_pl(b, np.ascontiguousarray(x_kept[:, cols]), ctx)[2]
-
         # No finite estimate (separation, or a coefficient beyond float64 in
         # the unit of X), so no standard error and nothing to select.
         no_estimate = diverged | (path["status"] == "out of range")
-        se_path[keep] = _sandwich_se_path(
-            n, coef_path_std, lambdas, scale_keep, penalty, information, no_estimate
+        joint = (penalty.alpha == 0) & (lambdas > 0)
+        no_estimate |= joint & ~conv_flags
+        se_path[keep], se_singular = _sandwich_se_path(
+            n,
+            coef_path_std,
+            lambdas,
+            scale_keep,
+            penalty,
+            x_kept,
+            ctx,
+            no_estimate | joint,
+            x[:, keep],
         )
+        for j, f in path["ridge"].items():
+            if conv_flags[j]:
+                se_path[:, j] = f.se
+                se_singular[j] = not np.all(np.isfinite(f.se))
         se_path[:, no_estimate] = np.nan
 
         df = (np.abs(coef_path) > 0.0).sum(axis=0)
         bic_path = deviance_path + df * np.log(n)
         bic_path[no_estimate] = np.nan
+        intervals = {}
+        for j, f in path["ridge"].items():
+            if conv_flags[j]:
+                intervals[j] = f.bic
+                if f.ambiguous:
+                    bic_path[j] = np.nan
 
         # lambda selection; fitted attributes are set only once nothing can
         # raise, so a failed refit leaves an earlier fit as it was.
         lambda_min = lambda_1se = cvm = cvse = n_valid = None
         if self.cv is not None:
-            cv = self._cross_validate(x, time_arr, event_arr, cengroup, lambdas, ctx)
+            cv, intervals = self._cross_validate(
+                x, time_arr, event_arr, cengroup, lambdas, ctx, conv_flags
+            )
             cvm, cvse, n_valid, n_no_events, n_unconverged, n_unresolved, n_no_estimate = cv
             # Nothing scored raises, as before, unless no full-data fit converged
             # and some only ran out of iterations: then fit warns to refit.
@@ -2738,12 +3420,11 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     )
                 if n_unresolved:
                     causes.append(
-                        f"at {_count(n_unresolved, 'lambda')} the covariates are too large, "
-                        "too small or too far apart for float64: the linear predictors "
-                        "cannot resolve the risk sets, the "
-                        "training fit stalled at its rounding level, or it stopped where "
-                        "the original risk sets still improve (rescale or centre the "
-                        "covariates)"
+                        f"at {_count(n_unresolved, 'lambda')} the joint check could not verify "
+                        "the training fit, the covariates are too far apart for float64 "
+                        "to resolve the risk sets, or the training fit stalled at its "
+                        "rounding level or stopped where the original risk sets still "
+                        "improve. For a precision problem, rescale or centre the covariates"
                     )
                 if n_unconverged:
                     causes.append(
@@ -2793,10 +3474,9 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     f"at {n_unresolved} of {lambdas.size} lambdas the linear predictors of a "
                     "valid fold, in its training fit or scored on all the data, were too "
                     "large for float64 to resolve the differences between the subjects that "
-                    "dominate some risk sets, or its training fit stopped where the original "
-                    "risk sets still improve, so they have no CV deviance and were not "
-                    "selected; more iterations will not help. Rescale or centre the "
-                    "covariates.",
+                    "dominate some risk sets, or its training fit stalled, failed the joint "
+                    "check or stopped where the original risk sets still improve. These "
+                    "lambdas have no CV deviance and were not selected.",
                     ConvergenceWarning,
                     stacklevel=2,
                 )
@@ -2809,25 +3489,31 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     ConvergenceWarning,
                     stacklevel=2,
                 )
-            # Only a lambda whose full-data fit converged can be selected,
-            # however its training folds scored.
-            i_min, selectable = _select(cvm, conv_flags)
-            if i_min is not None:
-                lambda_min = float(lambdas[i_min])
-                if n_valid > 1:
-                    within = np.where(selectable <= selectable[i_min] + cvse[i_min])[0]
-                    lambda_1se = float(lambdas[int(within.min())])
-                # One valid fold gives no standard error, so no 1-SE rule.
-            elif conv_flags.any():
+
+        criterion = bic_path if self.cv is None else cvm
+        i_min, candidates, resolved = _select(lambdas, criterion, conv_flags, intervals)
+        if self.cv is not None:
+            if i_min is None and conv_flags.any():
                 raise ValueError(
                     "cross-validation scored only lambdas at which the full-data fit did not "
                     "converge or has no finite minimizer (separation). Use cv=None to select "
                     "lambda by BIC, or increase max_iter."
                 )
-        else:
-            i_min, _ = _select(bic_path, conv_flags)
+            if resolved:
+                lambda_min = float(lambdas[i_min])
+                if n_valid > 1 and intervals and cvse[i_min] == 0:
+                    lambda_1se = lambda_min
+                elif n_valid > 1:
+                    within = conv_flags & np.isfinite(cvm) & (cvm <= cvm[i_min] + cvse[i_min])
+                    lambda_1se = float(lambdas[within].max())
+        if candidates and not resolved:
+            warnings.warn(
+                "Ridge selection is uncertain. Using the largest remaining candidate for prediction. See lambda_candidates_.",
+                ConvergenceWarning,
+                stacklevel=2,
+            )
         # Nothing converged to select: report the largest lambda.
-        sel = 0 if i_min is None else i_min
+        sel = int(np.argmax(lambdas)) if i_min is None else i_min
         converged = bool(conv_flags[sel])
         lam = float(lambdas[sel])
         unconverged = ~conv_flags & ~diverged
@@ -2913,6 +3599,20 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     ConvergenceWarning,
                     stacklevel=2,
                 )
+            elif path["status"][sel] == "unverified":
+                warnings.warn(
+                    f"{name}: at lambda={lam:g} the solver stopped, but the "
+                    "joint check could not verify the fit, so it "
+                    "may not be at the minimum; more iterations will not help. Either the "
+                    "curvature is not positive definite (as with nearly collinear covariates "
+                    "and no ridge part: drop or combine them, or add a ridge part, "
+                    "l1_ratio < 1; or with MCP/SCAD on a concave piece), or an MCP/SCAD "
+                    "coefficient is at a kink of its penalty, the score lacks sufficient "
+                    "precision, or no halving of the joint Newton step gives the decrease "
+                    "it predicts. converged_ is False.",
+                    ConvergenceWarning,
+                    stacklevel=2,
+                )
             elif path["status"][sel] == "not stationary":
                 warnings.warn(
                     f"{name}: at lambda={lam:g} the fit stopped where, in the original risk "
@@ -2937,6 +3637,16 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     f"not converge ({why_unconverged}). They have converged_path_ False and "
                     "were not selected.",
                     ConvergenceWarning,
+                    stacklevel=2,
+                )
+            if se_singular[sel]:  # False wherever no_estimate (_sandwich_se_path)
+                warnings.warn(
+                    f"{name}: at lambda={lam:g} the information of the nonzero "
+                    "coefficients (plus the penalty's curvature) is singular to within "
+                    f"{_SE_SINGULAR:.1e} on a unit diagonal, as with nearly collinear "
+                    "covariates and no ridge part, or the sandwich could not be resolved "
+                    "numerically. The standard errors are NaN.",
+                    UserWarning,
                     stacklevel=2,
                 )
             if diverged.any():
@@ -2966,6 +3676,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         self.cv_deviance_ = cvm
         self.cv_deviance_se_ = cvse
         self.cv_n_valid_folds_ = n_valid
+        self.selection_resolved_ = resolved
+        self.lambda_candidates_ = lambdas[candidates].copy()
         self.lambda_index_ = sel
         self.coef_ = coef
         self.se_ = se_path[:, sel].copy()
@@ -2979,7 +3691,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
 
     # -- cross-validation ---------------------------------------------------
 
-    def _cross_validate(self, x, time_arr, event_arr, cengroup, lambdas, ctx_full):
+    def _cross_validate(self, x, time_arr, event_arr, cengroup, lambdas, ctx_full, conv_flags):
         """K-fold cross-validated weighted partial-likelihood deviance.
 
         The cross-validated partial likelihood of Verweij & van Houwelingen
@@ -2993,7 +3705,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         weights estimated from the data it is computed on, as the fit does.
         The deviance is ``-2`` times this, summed over folds. Folds run in
         parallel (``n_jobs``); the result is independent of how the folds are
-        scheduled. Returns ``(deviance, deviance_se)`` per ``lambda``, the
+        scheduled. Returns the summary and a mapping from eligible ridge
+        indices to intervals for the summed deviance. The summary gives ``(deviance, deviance_se)`` per ``lambda``, the
         number of valid folds, how many were skipped for want of
         cause-of-interest events in their training part (the only reason a
         fold is skipped), at how many lambdas a valid fold's training fit did
@@ -3040,7 +3753,22 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         x_unit = np.ldexp(x, -score_power)
         x_score, _, _, score_err = _centred(x_unit, ctx_full)
 
-        def _fold(fi):
+        joint = self.penalty == "ridge" and np.any(lambdas > 0)
+        full = (
+            jr.Ridge(
+                x,
+                ctx_full,
+                self.standardize,
+                np.ones(x.shape[1]),
+                self.tol,
+                self.max_iter,
+                score_power,
+            )
+            if joint
+            else None
+        )
+
+        def _fold(fi, refine=()):
             """Fold deviance per lambda, which lambdas a training fit left
             unscored for not converging, and which were unscored because the
             linear predictors were too large for float64 to resolve the risk
@@ -3049,22 +3777,40 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             train = fold_of != fi
             unconverged = np.zeros(n_lambda, dtype=bool)
             unresolved = np.zeros(n_lambda, dtype=bool)
+            bounds = {}
             if not fittable[fi]:
-                return np.full(n_lambda, np.nan), unconverged, unresolved
+                return np.full(n_lambda, np.nan), unconverged, unresolved, bounds
             cg_train = None if cengroup_arr is None else cengroup_arr[train]
             # The training path builds the training data's own context
             # (censoring weights, members, centre) from its rows.
-            tr = template._path(x[train], time_arr[train], event_arr[train], cg_train)
+            indices = [i for i in refine if lambdas[i] > 0] if refine else range(n_lambda)
+            if not indices:
+                return np.full(n_lambda, np.nan), unconverged, unresolved, bounds
+            model = clone(template).set_params(lambdas=lambdas[indices]) if refine else template
+            tr = model._path(
+                x[train],
+                time_arr[train],
+                event_arr[train],
+                cg_train,
+                refine=range(len(indices)) if refine else (),
+                compute_se=False,
+            )
             ctx_train = tr["ctx"]
             dev = np.full(n_lambda, np.nan)
-            for li in range(n_lambda):
+            for li, original in enumerate(indices):
                 if tr["diverged"][li]:
                     continue  # no finite training estimate to score
-                if tr["status"][li] in ("unresolved", "stalled", "not stationary", "out of range"):
-                    unresolved[li] = True  # more iterations would not help
+                if tr["status"][li] in (
+                    "unresolved",
+                    "stalled",
+                    "not stationary",
+                    "out of range",
+                    "unverified",
+                ):
+                    unresolved[original] = True  # more iterations would not help
                     continue
                 if not tr["conv_flags"][li]:
-                    unconverged[li] = True  # not an estimate either: max_iter reached
+                    unconverged[original] = True  # not an estimate either: max_iter reached
                     continue
                 # From the standardized coefficient, not the original one,
                 # which at such a scale can be subnormal.
@@ -3078,8 +3824,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                     tr["coef_path_std"][:, li] / mantissa, score_power[keep] - exponent
                 )
                 res_full = _psh_working(x_score @ beta, ctx_full)
-                res_train = _psh_working(tr["x_kept"] @ tr["coef_path_std"][:, li], ctx_train)
-                if res_full is None or res_train is None:
+                if res_full is None:
                     continue
                 # The training coefficients are scored on all the data, whose
                 # risk sets hold subjects the training fit did not see: their
@@ -3088,13 +3833,50 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
                 if _unresolved(
                     x_score, beta, ctx_full, float(res_full[2]), ties=x_unit, err=score_err
                 ):
-                    unresolved[li] = True
+                    unresolved[original] = True
                     continue
-                dev[li] = -2.0 * (res_full[2] - res_train[2])
-            return dev, unconverged, unresolved
+                if li in tr["ridge"]:
+                    lo, hi = jr.cv_interval(
+                        full, tr["ridge"][li], -2.0 * res_full[2], beta, refine=bool(refine)
+                    )
+                    bounds[original] = (lo, hi)
+                    with localcontext(Context(prec=180)):
+                        dev[original] = float((lo + hi) / 2)
+                else:
+                    res_train = _psh_working(tr["x_kept"] @ tr["coef_path_std"][:, li], ctx_train)
+                    if res_train is not None:
+                        dev[original] = -2.0 * (res_full[2] - res_train[2])
+            return dev, unconverged, unresolved, bounds
 
         n_jobs = 1 if self.n_jobs is None else self.n_jobs
         folds = Parallel(n_jobs=n_jobs)(delayed(_fold)(fi) for fi in range(k))
+
+        def totals(results):
+            scores = {}
+            for i in np.flatnonzero(conv_flags):
+                if not all(np.isfinite(f[0][i]) for j, f in enumerate(results) if fittable[j]):
+                    continue
+                with localcontext(Context(prec=180)):
+                    cells = [
+                        f[3].get(i, (jr.dec(f[0][i]),) * 2)
+                        for j, f in enumerate(results)
+                        if fittable[j]
+                    ]
+                    scores[i] = tuple(sum(side, jr.ZERO) for side in zip(*cells, strict=True))
+            return scores
+
+        scores = {}
+        if joint and any(fittable):
+            scores = totals(folds)
+            options = jr.contenders(scores)
+            if len(set(lambdas[options])) > 1:
+                improved = Parallel(n_jobs=n_jobs)(delayed(_fold)(fi, options) for fi in range(k))
+                updated = totals(improved)
+                for i in options:
+                    if i in updated and lambdas[i] > 0:
+                        scores[i] = updated[i]
+                        for old, new in zip(folds, improved, strict=True):
+                            old[0][i] = new[0][i]
         dev_per_fold = np.vstack([f[0] for f in folds])
         unconv_per_fold = np.vstack([f[1] for f in folds])
         unres_per_fold = np.vstack([f[2] for f in folds])
@@ -3111,7 +3893,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         n_valid = int(valid.sum())
         if n_valid == 0:
             nan = np.full(n_lambda, np.nan)
-            return nan, nan, 0, n_no_events, 0, 0, 0
+            return (nan, nan, 0, n_no_events, 0, 0, 0), {}
         # lambdas without a CV deviance because a valid fold's fit did not
         # converge, because the linear predictors could not be resolved (in
         # its training fit or in its full-data score), or (the others)
@@ -3137,7 +3919,10 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             else:
                 cvse = np.full(n_lambda, np.nan)
         n_no_estimate = int((np.isnan(cvm) & ~unconv & ~unres).sum())
-        return cvm, cvse, n_valid, n_no_events, n_unconverged, n_unresolved, n_no_estimate
+        for i in list(scores):
+            if not np.isfinite(cvm[i]):
+                del scores[i]
+        return (cvm, cvse, n_valid, n_no_events, n_unconverged, n_unresolved, n_no_estimate), scores
 
     # -- predict ------------------------------------------------------------
 

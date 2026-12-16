@@ -238,3 +238,49 @@ def test_timepoints_is_nan_beyond_last_follow_up_like_cmprsk():
         beyond = np.array([3.0, 4.5, 6.0]) > last
         assert np.all(np.isnan(est[i][beyond])) and np.all(np.isnan(var[i][beyond]))
         assert np.all(np.isfinite(est[i][~beyond]))
+
+
+def test_variance_does_not_depend_on_how_competing_causes_are_split():
+    """Six subjects, all followed to the end: four competing events at time 1,
+    two target events at time 2. The cause-1 estimate is 1/3 whether the
+    competing events carry one code or two, and so is its variance,
+    p(1 - p)/(n - 1) = 2/45 (cmprsk::cuminc gives 0.0444444 for both codings).
+    Each competing cause was tie-corrected on its own count, which gave 0.0889
+    when they were split."""
+    t = [1, 1, 1, 1, 2, 2]
+    for e in ([2, 2, 3, 3, 1, 1], [2, 2, 2, 2, 1, 1]):
+        cif, var = CumulativeIncidence([1]).fit(t, e).curves_[(None, 1)].evaluate([2.0])
+        np.testing.assert_allclose(cif, [1 / 3], rtol=1e-15)
+        np.testing.assert_allclose(var, [2 / 45], rtol=1e-14)
+
+
+def test_variance_with_tied_competing_causes_matches_cmprsk():
+    """Three causes, censoring and ties among the causes at every time.
+    Reference: cmprsk 2.2-12, ``timepoints(cuminc(t, e), 1:5)$var``."""
+    t = [1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5]
+    e = [1, 2, 2, 3, 0, 2, 3, 3, 1, 1, 0, 2, 3, 1, 0, 2]
+    ref = {
+        1: [0.0039062499999999991, 0.0079610020661157015, 0.0112425419547984452,
+            0.0162880050651458795, 0.0162880050651458795],
+        2: [0.0072916666666666685, 0.0107351928374655684, 0.0134141156462585023,
+            0.0134141156462585023, 0.0201396428922809151],
+    }  # fmt: skip
+    fitted = CumulativeIncidence().fit(t, e)
+    for k, want in ref.items():
+        _, var = fitted.curves_[(None, k)].evaluate(np.arange(1.0, 6.0))
+        np.testing.assert_allclose(var, want, rtol=1e-13)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_splitting_a_competing_cause_leaves_the_target_unchanged(seed):
+    rng = np.random.default_rng(seed)
+    n = 60
+    t = rng.integers(1, 6, n).astype(float)
+    e = rng.choice([0, 1, 2], n, p=[0.2, 0.4, 0.4])
+    split = e.copy()
+    split[(e == 2) & (rng.random(n) < 0.5)] = 3
+    grid = np.arange(1.0, 6.0)
+    a = CumulativeIncidence([1]).fit(t, e).curves_[(None, 1)].evaluate(grid)
+    b = CumulativeIncidence([1]).fit(t, split).curves_[(None, 1)].evaluate(grid)
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_allclose(a[1], b[1], rtol=1e-13)

@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from comprisk._validation import check_time_event
+from comprisk._validation import check_cause, check_time_event
 from comprisk.cumulative_incidence import CI_METHODS, _cif_interval
 from comprisk.metrics import _ghat_at, _ghat_minus, _km_censoring_cr
 
@@ -359,8 +359,7 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
         raise ValueError("eval_times must be strictly increasing")
     if not predictions:
         raise ValueError("predictions must contain at least one model")
-    if cause < 1:
-        raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
+    check_cause(cause)
     if not np.any(test_event == cause):
         warnings.warn(
             f"no events of cause {cause} in test_event; the scores for this cause are not "

@@ -93,6 +93,12 @@ class CIFCurve:
         return np.where(beyond, np.nan, cif_out), np.where(beyond, np.nan, var_out)
 
 
+def _tie_corrected(d: float, y: float) -> float:
+    """``d`` events among ``y`` at risk, times the Greenwood-style tie
+    correction ``(y - d) / (y - 1)`` (1 when ``d <= 1`` or ``y <= 1``)."""
+    return d if d <= 1 or y <= 1 else d * (1.0 - (d - 1.0) / (y - 1.0))
+
+
 def _aalen_johansen_curves(
     time: np.ndarray, event: np.ndarray, requested_causes: list[int]
 ) -> dict[int, CIFCurve]:
@@ -184,38 +190,37 @@ def _aalen_johansen_curves(
             (only,) = causes_seen
             cif_running[only] = 1.0
 
-        # Variance accumulator updates use the post-jump F(t) and S(t).
-        for k in cause_codes:
-            d_k = cause_event_counts[k][j]
-            if d_k <= 0:
-                continue
-
-            # Greenwood-style finite-population correction.
-            gw_factor = 1.0 if d_k <= 1 or y <= 1 else 1.0 - (d_k - 1.0) / (y - 1.0)
-            sigma_k = surv_left * surv_left * gw_factor * d_k / (y * y)
-
-            # Update accumulators for every other cause m != k (the "other
-            # cause at this time" branch).
-            for m in cause_codes:
-                if m == k:
-                    continue
-                if surv > 0.0:
-                    a_other = cif_running[m] / surv
-                    b_other = 1.0 / surv
-                    acc_ff[m] += a_other * a_other * sigma_k
-                    acc_fb[m] += a_other * b_other * sigma_k
-                    acc_bb[m] += b_other * b_other * sigma_k
-
-            # Self-cause branch (k itself).
+        # Variance accumulator updates use the post-jump F(t) and S(t). For
+        # cause m, F_m(t) depends on this time's hazard increments through
+        # dLambda_m (directly and through S) and through the other causes only
+        # by their sum (through S), with the same derivative for each. So the
+        # other causes enter as one pooled count, d - d_m: its variance under
+        # the tie correction includes the negative covariances between the
+        # other causes, and splitting a competing cause into two codes leaves
+        # every variance unchanged.
+        for m in cause_codes:
+            d_m = cause_event_counts[m][j]
+            d_other = d - d_m
             if surv > 0.0:
-                a_self = 1.0 + cif_running[k] / surv
-                b_self = 1.0 / surv
+                b = 1.0 / surv
+                a_other = cif_running[m] / surv
+                a_self = 1.0 + a_other
             else:
+                # Nobody is left after this time, so no later jump of F_m
+                # depends on S(t): only the direct term remains.
+                b = 0.0
+                a_other = 0.0
                 a_self = 1.0
-                b_self = 0.0
-            acc_ff[k] += a_self * a_self * sigma_k
-            acc_fb[k] += a_self * b_self * sigma_k
-            acc_bb[k] += b_self * b_self * sigma_k
+            if d_m > 0:
+                sigma = surv_left * surv_left * _tie_corrected(d_m, y) / (y * y)
+                acc_ff[m] += a_self * a_self * sigma
+                acc_fb[m] += a_self * b * sigma
+                acc_bb[m] += b * b * sigma
+            if d_other > 0 and surv > 0.0:
+                sigma = surv_left * surv_left * _tie_corrected(d_other, y) / (y * y)
+                acc_ff[m] += a_other * a_other * sigma
+                acc_fb[m] += a_other * b * sigma
+                acc_bb[m] += b * b * sigma
 
         # Emit a jump record for each cause that had an event at this time.
         for k in cause_codes:

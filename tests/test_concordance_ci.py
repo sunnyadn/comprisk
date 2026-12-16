@@ -271,3 +271,14 @@ def test_unknown_keyword_is_an_error_not_a_legacy_weight_argument():
     t, e, r = rng.exponential(size=50), rng.integers(0, 3, 50), rng.normal(size=50)
     with pytest.raises(TypeError, match="tua"):
         concordance_index_ci(e, t, r, cause=1, tua=1.0)
+
+
+@pytest.mark.parametrize("cause", [0, -1])
+def test_cause_must_be_a_positive_event_code(cause):
+    """0 is censoring; ``cause=0`` returned an estimate and an interval for the
+    censored subjects (0.8333 on this example), where ``score_cr`` raises."""
+    event, time, est = [0, 1, 1], [1.0, 2.0, 3.0], [3.0, 2.0, 1.0]
+    with pytest.raises(ValueError, match="cause must be a positive event code"):
+        concordance_index_ci(event, time, est, cause=cause)
+    with pytest.raises(ValueError, match="cause must be a positive event code"):
+        concordance_index_delta_ci(event, time, est, est[::-1], cause=cause)

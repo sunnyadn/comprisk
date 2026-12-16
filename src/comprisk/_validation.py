@@ -108,6 +108,13 @@ def check_event_codes(event, cencode: int = 0) -> np.ndarray:
     event_raw = np.asarray(event)
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
+    if event_raw.dtype.kind == "f" and isinstance(event, (list, tuple)):
+        # A list of integers and floats takes a common float dtype, which can
+        # round 2**53 + 1 to 2**53 and merge two causes: check each value as
+        # given, as for an object array.
+        held = np.empty(event_raw.shape[0], dtype=object)
+        held[:] = list(event)
+        event_raw = held
     if event_raw.dtype.kind == "O" and all(
         isinstance(v, (numbers.Integral, np.bool_, float, np.floating)) for v in event_raw
     ):
@@ -223,6 +230,20 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     return swapped, zero_to if cause == 0 else cause
 
 
+def check_cause(cause) -> None:
+    """Raise unless ``cause`` is a positive event code: 0 is censoring. For the
+    functions that read event codes with 0 as censoring (no ``cencode``)."""
+    if cause < 1:
+        raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
+
+
+def check_finite_X(X: np.ndarray) -> None:
+    """Raise unless every covariate value is finite; every ``fit`` that takes
+    ``X`` calls this (``predict`` keeps NaN rows, which give NaN)."""
+    if not np.all(np.isfinite(X)):
+        raise ValueError("X contains non-finite values (NaN or inf)")
+
+
 def check_inputs(X, time, event):
     """Validate and canonicalize (X, time, event) for a CR forest fit.
 
@@ -257,8 +278,7 @@ def check_inputs(X, time, event):
             f"length mismatch: X has {n} rows, time has {time.shape[0]}, event has {event.shape[0]}"
         )
 
-    if not np.all(np.isfinite(X)):
-        raise ValueError("X contains non-finite values (NaN or inf)")
+    check_finite_X(X)
 
     causes_present = {int(c) for c in event[event > 0]}
     if not causes_present:
