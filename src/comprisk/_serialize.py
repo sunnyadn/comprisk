@@ -59,41 +59,38 @@ _FG_SCALAR_ATTRS = (
     "log_likelihood_null_",
 )
 _FG_ARRAY_ATTRS = ("coef_", "var_", "se_", "score_", "information_")
+# The constructor parameters of 0.11.0's FineGrayRegression. 0.11.0 passes the
+# stored params to the constructor, so a version-1 archive (which it reads)
+# holds only these; a parameter added since (separation_check) is left out and
+# takes its default on load.
+_FG_PARAMS_V1 = ("cause", "cencode", "max_iter", "gtol", "robust_se")
+# State arrays an archive of that format version must carry.
+_FG_BASELINE_V2 = ("baseline_log_cum_hazard",)
+_FG_BASELINE_V3 = (
+    "baseline_log_cum_hazard_offset",
+    "baseline_log_cum_hazard_rel",
+    "baseline_offset_x",
+    "baseline_offset_at",
+)
+
+# Fields a file written by an earlier version, or a fit that centred nothing
+# or kept no offset and remainder, may not have (None on load).
+_FG_STATE_OPTIONAL = (
+    *_FG_BASELINE_V2,
+    "x_centre",
+    *_FG_BASELINE_V3,
+    "var_information",
+    "var_score_factor",
+    "var_shift",
+    "var_basis",
+)
 _FG_STATE_ARRAY_FIELDS = (
     "cengroups",
     "cengroup_event_times",
     "G_at_event_times",
     "baseline_times",
     "baseline_hazard_increments",
-    "baseline_log_cum_hazard",
-    "x_centre",
-    "baseline_log_cum_hazard_offset",
-    "baseline_log_cum_hazard_rel",
-    "baseline_offset_x",
-    "baseline_offset_at",
-    "var_information",
-    "var_score_factor",
-    "var_shift",
-    "var_basis",
-)
-# The constructor parameters of 0.11.0's FineGrayRegression. 0.11.0 passes the
-# stored params to the constructor, so a version-1 archive (which it reads)
-# holds only these; a parameter added since (separation_check) is left out and
-# takes its default on load.
-_FG_PARAMS_V1 = ("cause", "cencode", "max_iter", "gtol", "robust_se")
-# Fields a file written by an earlier version, or a fit that centred nothing
-# or kept no offset and remainder, may not have (None on load).
-_FG_STATE_OPTIONAL = (
-    "baseline_log_cum_hazard",
-    "x_centre",
-    "baseline_log_cum_hazard_offset",
-    "baseline_log_cum_hazard_rel",
-    "baseline_offset_x",
-    "baseline_offset_at",
-    "var_information",
-    "var_score_factor",
-    "var_shift",
-    "var_basis",
+    *_FG_STATE_OPTIONAL,
 )
 
 
@@ -320,18 +317,12 @@ def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
     }
     # Version 1 predates the log baseline. Version 3 stores a split
     # representation. Losing any part must not select an older formula.
-    required = []
-    if meta["format_version"] >= 2:
-        required.append("baseline_log_cum_hazard")
-    if meta["format_version"] == 3:
-        required.extend(
-            (
-                "baseline_log_cum_hazard_offset",
-                "baseline_log_cum_hazard_rel",
-                "baseline_offset_x",
-                "baseline_offset_at",
-            )
-        )
+    version = meta["format_version"]
+    required = ()
+    if version >= 2:
+        required += _FG_BASELINE_V2
+    if version == 3:
+        required += _FG_BASELINE_V3
     for field in required:
         if arrays[field] is None:
             raise ValueError(f"Incomplete FineGrayRegression archive, missing {field}")
