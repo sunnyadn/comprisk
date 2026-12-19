@@ -5,6 +5,27 @@ from __future__ import annotations
 import numpy as np
 
 
+def _finish_cif(cif, n_times: int, n_trees: int = 0):
+    """Check a newly computed NumPy or CuPy CIF and correct upper rounding error.
+
+    The survival product and the cumulative sum can each accumulate rounding
+    error at every grid point. Allow for the hazard, survival update and CIF
+    increment at each step, plus additions in the forest mean. Use the fitted
+    grid length even when a caller asks for just the last point.
+    """
+    if not cif.size:
+        return cif
+    allowance = (4 * n_times + n_trees) * np.finfo(np.float64).eps
+    high = float(cif.max())
+    # Nonnegative increments cannot round below zero. These comparisons also
+    # reject nonfinite values. Never apply this check to hazards or scores.
+    if not (high <= 1.0 + allowance and float(cif.min()) >= 0.0):
+        raise FloatingPointError("Computed cumulative incidence outside [0, 1]")
+    if high > 1.0:
+        cif.clip(0.0, 1.0, out=cif)
+    return cif
+
+
 def reverse_cumsum(arr: np.ndarray) -> np.ndarray:
     """Right-to-left cumulative sum: ``arr[i] = sum(arr[i:])``.
 
@@ -86,7 +107,7 @@ def aalen_johansen_from_counts(
     cif = np.zeros((n_causes, n_times), dtype=np.float64)
     for k in range(n_causes):
         cif[k] = np.cumsum(surv * _hazard(ec[k], ar))
-    return cif
+    return _finish_cif(cif, n_times)
 
 
 def aalen_johansen_from_counts_batched(
@@ -128,7 +149,7 @@ def aalen_johansen_from_counts_batched(
 
     h_k = np.where(ar[:, None, :] > 0, ec / safe_ar[:, None, :], 0.0)  # (L, K, T)
     cif = np.cumsum(surv[:, None, :] * h_k, axis=2)  # (L, K, T)
-    return cif
+    return _finish_cif(cif, n_times)
 
 
 def nelson_aalen_from_counts(

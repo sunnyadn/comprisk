@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Forests correct roundoff above 1 in cumulative incidence estimates.
+  You can pass these predictions to `score_cr` and `calibration_cr`.
 - Reference forests remove the common scale of the cause weights before
   they compute the weighted log-rank statistic. Both forest modes keep
   adjacent feature values apart when a midpoint rounds to an endpoint.

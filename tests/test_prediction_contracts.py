@@ -270,3 +270,67 @@ def test_oob_predictions_keep_the_validated_rows(mode):
     assert np.nanmax(before) > np.nanmin(before)
     x[:] = np.nan
     np.testing.assert_array_equal(fit.predict_oob_risk(), before)
+
+
+@pytest.mark.parametrize("mode", ["default", "reference"])
+@pytest.mark.parametrize("n", [7, 49])
+def test_forest_boundary_cif_can_be_scored(mode, n):
+    # Two subjects in one leaf have different causes. The remaining subjects
+    # all reach cause 1. The two leaves therefore end at 1/2 and 1.
+    x = np.ones((n, 1))
+    x[:2] = 0
+    t = np.arange(1, n + 1, dtype=float)
+    e = np.ones(n, dtype=int)
+    e[0] = 2
+    fit = forest(mode, min_samples_split=2, min_samples_leaf=1, max_depth=1).fit(x, t, e)
+    grid = t[-2:]
+    cif = fit.predict_cif(x, grid)
+    assert np.all((cif >= 0) & (cif <= 1))
+    assert np.all(np.diff(cif, axis=-1) >= 0)
+    assert np.all(cif.sum(axis=1) <= 1 + n * np.finfo(float).eps)
+    np.testing.assert_allclose(cif[2:, 0, -1], 1, rtol=0, atol=1e-14)
+    assert fit.predict_chf(x, grid)[-1, 0, -1] > 1
+    assert fit.predict_risk(x)[-1] > 1
+    pred = {"forest": cif[:, 0, :]}
+    score = cr.score_cr(pred, t, e, grid, metrics=("brier",), n_jobs=1)
+    assert score.brier["Brier"].iloc[-1] == pytest.approx(0.5 / n)
+    assert not cr.calibration_cr(pred, t, e, grid, n_bins=2).empty
+
+
+def test_cif_guard_preserves_valid_values_and_rejects_invalid_results():
+    from comprisk._estimators import _finish_cif
+
+    valid = np.array([0.0, 0.2, np.nextafter(1.0, 0.0), 1.0])
+    np.testing.assert_array_equal(_finish_cif(valid.copy(), 4), valid)
+    for bad in [-1e-16, 1.01, np.inf, -np.inf, np.nan]:
+        with pytest.raises(FloatingPointError):
+            _finish_cif(np.array([0.0, bad]), 100)
+
+
+def test_old_leaf_table_roundoff_checked_at_prediction(monkeypatch):
+    x, t, e = two_groups()
+    fit = forest("default").fit(x, t, e)
+    # Query a single point from a legacy table with a full grid's roundoff.
+    value = 1 + 8 * np.finfo(float).eps
+    monkeypatch.setattr(fit, "_predict_quantity", lambda *args: np.full((len(x), 1, 1), value))
+    assert np.all(fit.predict_cif(x, [10]) == 1)
+    assert np.all(fit.predict_chf(x, [10]) == value)
+    value = 1.01
+    with pytest.raises(FloatingPointError):
+        fit.predict_cif(x, [10])
+
+
+def test_pure_cause_with_censoring_and_empty_tail():
+    from comprisk._estimators import aalen_johansen_from_counts, aalen_johansen_from_counts_batched
+
+    counts = np.array([[1, 1, 1, 1, 1, 0, 0], [0] * 7])
+    at_risk = np.array([5, 4, 3, 2, 1, 0, 0])
+    a = aalen_johansen_from_counts(counts, at_risk, 2)
+    b = aalen_johansen_from_counts_batched(counts[None], at_risk[None], 2)[0]
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(a[0, 4:], 1.0)
+    # If one additional subject is censored later, the CIF must stay below 1.
+    t = np.arange(1.0, 7.0)
+    fit = cr.CumulativeIncidence().fit(t, [1] * 5 + [0])
+    cif, _ = fit.curves_[(None, 1)].evaluate([5, 6, 7])
+    np.testing.assert_allclose(cif, [5 / 6, 5 / 6, np.nan])

@@ -406,3 +406,18 @@ def test_best_split_kernel_rejects_oversized_inputs():
             splitrule_code=0,
             cause=1,
         )
+
+
+def test_gpu_cif_rounding_at_full_incidence():
+    import cupy as cp
+
+    from comprisk._gpu_kernels import aalen_johansen_from_counts_batched_gpu
+
+    ec = cp.ones((1, 1, 47), dtype=cp.uint32)
+    risk = cp.arange(47, 0, -1).astype(cp.uint32)[None]
+    cif = aalen_johansen_from_counts_batched_gpu(ec, risk, 1)
+    assert isinstance(cif, cp.ndarray)
+    assert 1 - 1e-14 <= float(cif[0, 0, -1]) <= 1
+    ec[0, 0, 0] = 94
+    with pytest.raises(FloatingPointError):
+        aalen_johansen_from_counts_batched_gpu(ec, risk, 1)

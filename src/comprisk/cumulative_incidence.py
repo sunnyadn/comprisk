@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.stats import beta, norm
 
+from comprisk._estimators import _finish_cif
 from comprisk._validation import check_time_event, prediction_indices
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
@@ -234,7 +235,7 @@ def _aalen_johansen_curves(
     fitted = {
         k: CIFCurve(
             times=np.asarray(jump_times[k], dtype=np.float64),
-            cif=np.asarray(jump_cif[k], dtype=np.float64),
+            cif=_finish_cif(np.asarray(jump_cif[k], dtype=np.float64), n_t),
             var=np.asarray(jump_var[k], dtype=np.float64),
             last_time=last_time,
         )

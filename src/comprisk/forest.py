@@ -13,6 +13,7 @@ from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._binning import apply_bins, fit_bin_edges
+from comprisk._estimators import _finish_cif
 from comprisk._gpu_detect import detect_cuda
 from comprisk._hist_tree import build_tree_hist, predict_tree_hist, predict_tree_hist_chf
 from comprisk._importance import _OOB_REQUIREMENT, _compute_importance_impl, _integrated_cif
@@ -707,7 +708,9 @@ class CompetingRiskForest(BaseEstimator):
             requested grid (right-continuous step function; 0 before the
             first observed event time).
         """
-        return self._predict_quantity(X, times, predict_tree, predict_tree_hist)
+        cif = self._predict_quantity(X, times, predict_tree, predict_tree_hist)
+        # Also covers stored leaf tables from earlier versions.
+        return _finish_cif(cif, self.unique_times_.size, len(self.trees_))
 
     def predict_chf(self, X, times=None) -> np.ndarray:
         """Predict cause-specific cumulative hazard (Nelson-Aalen), averaged across trees.
