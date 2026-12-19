@@ -393,7 +393,8 @@ def test_reference_forest_saved_by_0_12_0_uses_its_counts(tag):
     np.testing.assert_array_equal(vimp.cause_1_vimp, [0.0])
     values, base = fit.shap_values(q, time_aggregate="integrated_cif", n_jobs=1)
     np.testing.assert_array_equal(values, 0.0)
-    np.testing.assert_array_equal(base, [14.0, 0.0])
+    # The SHAP base sums the same areas in another order; Linux ends 1 ulp low.
+    np.testing.assert_allclose(base, [14.0, 0.0], rtol=4 * np.finfo(float).eps, atol=0)
     again = pickle.loads(pickle.dumps(fit))
     assert again.trees_[0].left._cif is None and again.trees_[0]._flat is None
 
