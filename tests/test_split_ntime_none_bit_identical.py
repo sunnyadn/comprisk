@@ -8,8 +8,11 @@ one run; this is the cross-version guard for default-mode trees.
 
 Through 0.8.1 the anchor was the SHA-256 of the whole pickled forest, which had to
 be re-pinned for every schema or storage change (see git history of this file).
-This digest was pinned from the same fit that still reproduced that last pickle
+The original tree digest used the same fit that reproduced the last pickle
 anchor (``3532d3ef..``), so it describes the same trees.
+The CIF correction changed 328 entries in 5 leaves. To derive the new
+digest from the previous fit, set each probability above 1 to 1 before the
+walk. All 50 trees retain the same splits and raw counts.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import numpy as np
 from comprisk import CompetingRiskForest
 from tests._tree_walkers import walk_tree
 
-ANCHOR_SHA256 = "f6da3384e9f22b43f846f10cea1e11fd9800bb81a678f3e252fc7bd9efc5ac82"
+ANCHOR_SHA256 = "c92cebaf815a680c7d15276078acde297d948a36d88d1366e5025ab9d4ab4c87"
 
 
 def _fit_forest() -> CompetingRiskForest:
