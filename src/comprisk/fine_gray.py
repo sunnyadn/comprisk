@@ -67,6 +67,7 @@ from comprisk._validation import (
     prediction_indices,
     recode_censoring,
     record_feature_names,
+    reject_masked,
     validate_predict_X,
 )
 
@@ -1527,6 +1528,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         """
         _separation_check(self)
         names_from = X
+        reject_masked(X, "X")
         X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")

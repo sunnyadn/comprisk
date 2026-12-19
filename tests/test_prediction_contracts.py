@@ -1,6 +1,8 @@
 """Invariants of the public prediction, scoring and archive interfaces."""
 
+import pickle
 from io import BytesIO
+from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
@@ -288,7 +290,7 @@ def test_forest_boundary_cif_can_be_scored(mode, n):
     assert np.all((cif >= 0) & (cif <= 1))
     assert np.all(np.diff(cif, axis=-1) >= 0)
     assert np.all(cif.sum(axis=1) <= 1 + n * np.finfo(float).eps)
-    np.testing.assert_allclose(cif[2:, 0, -1], 1, rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(cif[2:, 0, -1], 1.0)
     assert fit.predict_chf(x, grid)[-1, 0, -1] > 1
     assert fit.predict_risk(x)[-1] > 1
     pred = {"forest": cif[:, 0, :]}
@@ -334,3 +336,117 @@ def test_pure_cause_with_censoring_and_empty_tail():
     fit = cr.CumulativeIncidence().fit(t, [1] * 5 + [0])
     cif, _ = fit.curves_[(None, 1)].evaluate([5, 6, 7])
     np.testing.assert_allclose(cif, [5 / 6, 5 / 6, np.nan])
+
+
+def one_split(**kwargs):
+    return forest("reference", max_depth=1, min_samples_split=2, min_samples_leaf=1, **kwargs)
+
+
+@pytest.mark.parametrize("weights", [[1.0, 2.0, 3.0], [0.1, 0.2, 0.3], [3e-9, 6e-9, 9e-9]])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_weighted_numerators_that_cancel_give_no_split(weights, sign):
+    # At time 3 each cause contributes 1/2, 1/2 and -1/2 to the numerator,
+    # so the weighted numerator is exactly 0 in decimal.
+    x = sign * np.array([-2.0, -2.0, 4.0, 4.0])[:, None]
+    t = [3.0, 3.0, 3.0, 8.0]
+    e = [1, 2, 3, 0]
+    stat = cause_specific_log_rank_statistic(
+        bin_times(np.array(t), np.array(e)), x[:, 0] < 0, weights=weights, n_causes=3
+    )
+    assert stat == 0
+    fit = one_split(cause_weights=weights).fit(x, t, e)
+    assert fit.trees_[0].is_leaf
+    np.testing.assert_array_equal(fit.predict_cif(x, [3])[:, 0, 0], 0.25)
+
+
+@pytest.mark.parametrize("unit", [1.0, 0.3, 0.1, 0.7, 1.3, 2.9, 0.07, 1e-3, 7e-5, 13.0])
+def test_decimal_weight_units_keep_the_tie_rule(unit):
+    # Both features give the statistic 55/107 at weights 5:1. A tie goes to
+    # the lower feature index, whatever the units of the weights.
+    x = np.array([[0, 0], [1, 0]] + [[0, 1]] * 5 + [[1, 0]] * 4 + [[1, 1]], dtype=float)
+    t = [3.0] * 7 + [8.0] * 5
+    e = [1, 1] + [2] * 5 + [0] * 5
+    fit = one_split(cause_weights=[5 * unit, unit], max_features=None).fit(x, t, e)
+    assert fit.trees_[0].feature == 0
+
+
+@pytest.mark.parametrize("tag", ["cold", "warm"])
+def test_reference_forest_saved_by_0_12_0_uses_its_counts(tag):
+    # Saved by comprisk 0.12.0 before (cold) and after (warm) a prediction,
+    # which stored the leaf tables of that version in the warm file. 0.12.0
+    # gives risks [14.000000000000004, 14] from either file:
+    #   X = np.repeat([0.0, 1.0], [10, 8])[:, None]
+    #   t = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5] + [1] * 7 + [17]
+    #   e = [1] * 17 + [2]
+    #   CompetingRiskForest(mode="reference", device="cpu", n_jobs=1, n_estimators=1,
+    #       max_depth=1, min_samples_split=2, min_samples_leaf=1, sampsize=1.0, nsplit=0,
+    #       random_state=13, splitrule="logrank").fit(X, t, e)
+    path = Path(__file__).parent / "fixtures" / f"reference_forest_0_12_0_{tag}.pkl"
+    fit = pickle.loads(path.read_bytes())
+    q = np.array([[0.0], [1.0]])
+    # Leaf areas are 1/5 + 2/5 + 3/5 + 4/5 + 12 = 14 and (7/8) * 16 = 14.
+    np.testing.assert_array_equal(fit.predict_cif(q)[:, 0, -1], [1.0, 0.875])
+    np.testing.assert_array_equal(fit.predict_risk(q), [14.0, 14.0])
+    assert fit.score(q, [2, 4], [1, 2]) == 0.5
+    y = cr.Surv.from_arrays([1, 2], [2, 4])
+    vimp = fit.compute_importance(q, y, causes=[1], n_jobs=1, n_repeats=1, random_state=0)
+    np.testing.assert_array_equal(vimp.cause_1_vimp, [0.0])
+    values, base = fit.shap_values(q, time_aggregate="integrated_cif", n_jobs=1)
+    np.testing.assert_array_equal(values, 0.0)
+    np.testing.assert_array_equal(base, [14.0, 0.0])
+    again = pickle.loads(pickle.dumps(fit))
+    assert again.trees_[0].left._cif is None and again.trees_[0]._flat is None
+
+
+@pytest.mark.parametrize("mode", ["default", "reference"])
+def test_cause_that_empties_the_leaf_ends_at_exactly_one(mode):
+    # Every subject has cause 1 and nobody is censored, so both leaves end at
+    # exactly 1 and the two subjects are tied.
+    x = np.repeat([0.0, 1.0], [10, 3])[:, None]
+    t = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 12, 12]
+    fit = forest(mode, max_depth=1, min_samples_split=2, min_samples_leaf=1).fit(x, t, [1] * 13)
+    q = np.array([[0.0], [1.0]])
+    np.testing.assert_array_equal(fit.predict_cif(q, [12])[:, 0, 0], [1.0, 1.0])
+    assert fit.score(q, [4, 13], [1, 2], kind="cif_last") == 0.5
+
+
+def test_exact_one_needs_counts_that_prove_it():
+    from comprisk._estimators import aalen_johansen_from_counts
+
+    # Survival reaches 0 at the last time, but two causes have occurred.
+    counts = np.array([[1, 0, 1], [0, 1, 0]])
+    cif = aalen_johansen_from_counts(counts, np.array([3, 2, 1]), 2)
+    np.testing.assert_allclose(cif[:, -1], [2 / 3, 1 / 3])
+    assert cif[0, -1] < 1
+
+
+@pytest.mark.parametrize("weights", [[1.0, 1.0], [1e308, 1e308]])
+def test_composite_importance_with_large_weights(weights):
+    x = np.array([[0.0], [0.0], [1.0], [1.0]])
+    fit = one_split(cause_weights=weights).fit(x, [2, 2, 4, 4], [1, 1, 2, 2])
+    y = cr.Surv.from_arrays([1, 2], [2, 4])
+    vimp = fit.compute_importance(
+        np.array([[0.0], [1.0]]), y, n_jobs=1, n_repeats=1, random_state=0
+    )
+    np.testing.assert_array_equal(vimp.composite_vimp, [0.5])
+
+
+def test_masked_entries_are_rejected():
+    x, t, e = two_groups()
+    fit = forest("reference").fit(x, t, e)
+    with pytest.raises(ValueError, match="masked"):
+        fit.predict_cif(np.ma.array(x, mask=True))
+    with pytest.raises(ValueError, match="masked"):
+        fit.predict_cif(x, np.ma.array([1.0, 2.0], mask=[0, 1]))
+    with pytest.raises(ValueError, match="masked"):
+        forest("reference").fit(x, np.ma.array(t, mask=t > 5), e)
+    with pytest.raises(ValueError, match="masked"):
+        cr.CumulativeIncidence().fit(t, e).timepoints(np.ma.array([1.0], mask=[1]))
+    fg = cr.FineGrayRegression()
+    with pytest.raises(ValueError, match="masked"):
+        fg.fit(np.ma.array(x, mask=x > 5), t, e)
+    fg.fit(x, t, e)
+    with pytest.raises(ValueError, match="masked"):
+        fg.predict_cumulative_incidence(np.ma.array(x[:2], mask=True), [2.0])
+    # A masked array with nothing masked is ordinary data.
+    np.testing.assert_array_equal(fit.predict_cif(np.ma.array(x)), fit.predict_cif(x))

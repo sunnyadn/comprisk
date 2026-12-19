@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from comprisk._binning import split_midpoints
-from comprisk._estimators import reverse_cumsum
+from comprisk._estimators import reverse_cumsum, scale_by_power_of_two
 
 
 @dataclass
@@ -125,8 +125,20 @@ def _logrank_components_std(
 
     Returns ``(numerator, variance_sum)``.
     """
+    num, var, _ = _logrank_parts_std(tb, left_mask, cause)
+    return num, var
+
+
+def _logrank_parts_std(
+    tb: _TimeBinning, left_mask: np.ndarray, cause: int
+) -> tuple[float, float, float]:
+    """``_logrank_components_std`` plus the sum of the absolute terms of the numerator.
+
+    The numerator is a sum of observed-minus-expected counts. Its rounding
+    error is bounded relative to the third value, not relative to itself.
+    """
     if left_mask.all() or (~left_mask).all():
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
 
     left_sorted = left_mask[tb.order].astype(np.float64)
     is_cause = (tb.event_sorted == cause).astype(np.float64)
@@ -140,6 +152,7 @@ def _logrank_components_std(
 
     expected = d * at_risk_left / at_risk  # at_risk >= 1 by construction of time bins
     numerator = float((d_left - expected).sum())
+    magnitude = float((d_left + expected).sum())
 
     valid = at_risk >= 2
     d_v = d[valid]
@@ -149,7 +162,7 @@ def _logrank_components_std(
     variance = d_v * arl_v * (ar_v - arl_v) * (ar_v - d_v) / (ar_v**2 * (ar_v - 1))
     variance_sum = float(variance.sum())
 
-    return numerator, variance_sum
+    return numerator, variance_sum, magnitude
 
 
 def _sum_sorted(parts: list[float]) -> float:
@@ -199,19 +212,46 @@ def cause_specific_log_rank_statistic(
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
+    stat, _ = _weighted_log_rank(tb, left_mask, weights)
+    return stat
+
+
+def _weighted_log_rank(
+    tb: _TimeBinning, left_mask: np.ndarray, weights: np.ndarray
+) -> tuple[float, float]:
+    """Weighted cause-specific log-rank statistic and a bound on its rounding error.
+
+    The weights are scaled by a power of two, which is exact in binary, so
+    the statistic is bit-identical to the unscaled formula wherever that
+    formula does not overflow. A numerator within its rounding bound of zero
+    is zero: the causes cancel and the split has no evidence.
+    """
+    eps = np.finfo(np.float64).eps
     # A cause with no variance contributes no contrast. An arbitrarily
     # large weight on it must not erase the other causes on scaling.
     parts = []
     for k, weight in enumerate(weights, start=1):
-        num, var = _logrank_components_std(tb, left_mask, cause=k)
+        num, var, magnitude = _logrank_parts_std(tb, left_mask, cause=k)
         if var > 0 and weight != 0:
-            parts.append((float(weight), num, var))
+            parts.append((float(weight), num, var, magnitude))
     if not parts:
-        return 0.0
-    scale = max(abs(w) for w, _, _ in parts)
-    num_sum = _sum_sorted([(w / scale) * n for w, n, _ in parts])
-    var_sum = _sum_sorted([(w / scale) ** 2 * v for w, _, v in parts])
-    return float(num_sum * num_sum / var_sum)
+        return 0.0, 0.0
+    weight, num, var, magnitude = (
+        np.array(col, dtype=np.float64) for col in zip(*parts, strict=True)
+    )
+    weight = scale_by_power_of_two(weight)
+    terms = weight * num
+    num_sum = _sum_sorted(terms.tolist())
+    var_sum = _sum_sorted((weight * weight * var).tolist())
+    # Each cause's numerator sums n_times observed-minus-expected terms, then
+    # the weighted numerators are summed across causes.
+    n = tb.n_times + len(parts) + 2
+    num_err = n * eps * float(np.sum(np.abs(weight) * magnitude + np.abs(terms)))
+    if abs(num_sum) <= num_err:
+        return 0.0, 0.0
+    stat = num_sum * num_sum / var_sum
+    err = (2 * abs(num_sum) + num_err) * num_err / var_sum + 2 * n * eps * stat
+    return float(stat), float(err)
 
 
 def composite_log_rank_statistic(tb: _TimeBinning, left_mask: np.ndarray, n_causes: int) -> float:
@@ -267,7 +307,9 @@ def find_best_split(
     threshold is the midpoint between consecutive unique values; statistic
     is the split criterion value at the chosen split.
 
-    Tie-breaking: lower feature index wins, then lower threshold.
+    Tie-breaking: lower feature index wins, then lower threshold. With
+    ``cause_weights``, statistics within their rounding-error bounds of the
+    largest are ties.
     """
     if splitrule not in ("logrankCR", "logrank"):
         raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
@@ -282,13 +324,16 @@ def find_best_split(
     best_threshold = -1.0
 
     tb = bin_times(time, event)
+    weighted = splitrule == "logrank" and cause_weights is not None
+    if weighted:
+        if len(cause_weights) != n_causes:
+            raise ValueError(f"len(weights)={len(cause_weights)} must equal n_causes={n_causes}")
+        candidates_seen: list[tuple[int, float, float, float]] = []
 
     def score(left_mask: np.ndarray) -> float:
         if splitrule == "logrankCR":
             return composite_log_rank_statistic(tb, left_mask, n_causes)
-        return cause_specific_log_rank_statistic(
-            tb, left_mask, cause=cause, weights=cause_weights, n_causes=n_causes
-        )
+        return cause_specific_log_rank_statistic(tb, left_mask, cause=cause)
 
     for feat in range(n_features):
         col = X[:, feat]
@@ -313,10 +358,26 @@ def find_best_split(
             n_right = n_samples - n_left
             if n_left < min_samples_leaf or n_right < min_samples_leaf:
                 continue
+            if weighted:
+                stat, err = _weighted_log_rank(tb, left_mask, cause_weights)
+                if stat > 0.0:
+                    candidates_seen.append((feat, float(t), stat, err))
+                continue
             stat = score(left_mask)
             if stat > best_stat:
                 best_stat = stat
                 best_feature = feat
                 best_threshold = float(t)
+
+    if weighted and candidates_seen:
+        # Statistics within their rounding bounds of the largest one are tied:
+        # which of them is larger depends on how the weights are written
+        # (e.g. [5, 1] or [1.5, 0.3]). Ties go to the first candidate in scan
+        # order, as for an exact tie.
+        top = max(candidates_seen, key=lambda c: c[2])
+        for feat, t, stat, err in candidates_seen:
+            if stat >= top[2] - (err + top[3]):
+                best_feature, best_threshold, best_stat = feat, t, stat
+                break
 
     return best_feature, best_threshold, best_stat

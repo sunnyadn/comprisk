@@ -35,6 +35,7 @@ import pandas as pd
 from joblib import Parallel, delayed
 from sklearn.inspection import permutation_importance
 
+from comprisk._estimators import scale_by_power_of_two
 from comprisk.metrics import (
     concordance_index_cr,
     concordance_index_uno_cr,
@@ -115,7 +116,8 @@ def _weighted_mean(
             raise ValueError(
                 f"cause_weights has shape {all_w.shape}; expected one weight per cause"
             )
-        w = all_w[[k - 1 for k in sorted_causes]]
+        # Scale first: two finite weights can have an infinite sum.
+        w = scale_by_power_of_two(all_w[[k - 1 for k in sorted_causes]])
         total = float(w.sum())
         if total <= 0:
             raise ValueError(f"cause_weights must sum to a positive value; got sum={total}")

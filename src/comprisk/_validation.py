@@ -63,6 +63,13 @@ def warn_if_feature_names_differ(estimator, X):
     )
 
 
+def reject_masked(value, name: str) -> None:
+    """NumPy treats masked entries as missing, but converting to a plain
+    array exposes the hidden values. Refuse them instead."""
+    if np.ma.is_masked(value):
+        raise ValueError(f"{name} contains masked (missing) entries")
+
+
 def validate_predict_X(estimator, X):
     """Check ``X`` against what ``estimator`` was fitted on and return it as float64.
 
@@ -72,6 +79,7 @@ def validate_predict_X(estimator, X):
     this one function.
     """
     warn_if_feature_names_differ(estimator, X)
+    reject_masked(X, "X")
     X = np.asarray(X, dtype=np.float64)
     if X.ndim != 2:
         raise ValueError(f"X must be 2-D; got ndim={X.ndim}")
@@ -91,6 +99,7 @@ def validate_forest_X(estimator, X):
 
 def prediction_indices(grid, times):
     """Last jump at or before each query, or -1 before the first jump."""
+    reject_masked(times, "Prediction times")
     query = np.asarray(times, dtype=np.float64)
     if np.isnan(query).any():
         raise ValueError("Prediction times must not contain NaN")
@@ -112,6 +121,7 @@ def _scalar_code(value, name):
 
 def check_time(time) -> np.ndarray:
     """Return ``time`` as a 1-D float64 array of finite, non-negative values."""
+    reject_masked(time, "time")
     time = np.asarray(time, dtype=np.float64)
     if time.ndim != 1:
         raise ValueError(f"time must be 1-D; got ndim={time.ndim}")
@@ -134,6 +144,7 @@ def check_event_codes(event, cencode: int = 0) -> np.ndarray:
     on a frame of mixed types) is checked element by element, the same way.
     """
     cencode = _scalar_code(cencode, "cencode")
+    reject_masked(event, "event")
     event_raw = np.asarray(event)
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
@@ -299,6 +310,7 @@ def check_inputs(X, time, event):
     event : ndarray, int64, shape (n_samples,)
     n_causes : int
     """
+    reject_masked(X, "X")
     X = np.asarray(X, dtype=np.float64)
     time, event = check_time_event(time, event)
 

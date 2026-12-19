@@ -13,12 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (results can change)
+
+- With cause weights (`splitrule="logrank"`, reference mode), a forest
+  does not split when the weighted causes cancel to within rounding error.
+  Two candidate splits whose statistics agree to within rounding error are
+  a tie, and the forest keeps the first one it found, as for an exact tie.
+  Before, the units of the weights could change the selected split.
+- A cumulative incidence is exactly 1 when the counts show that one cause
+  removed every subject at risk. Before, it could be 1 or 2 units in the
+  last place below 1, which can reverse a ranking between leaves.
+
 ### Fixed
 
 - Forests correct roundoff above 1 in cumulative incidence estimates.
   You can pass these predictions to `score_cr` and `calibration_cr`.
-- Reference forests remove the common scale of the cause weights before
-  they compute the weighted log-rank statistic. Both forest modes keep
+- Reference forests scale the cause weights by a power of two before
+  they compute the weighted log-rank statistic. This scaling is exact, so
+  it adds no rounding error. Both forest modes keep
   adjacent feature values apart when a midpoint rounds to an endpoint.
 - Forests check cause labels without allocating space for missing labels.
   They keep a copy of the training features for out-of-bag prediction.
@@ -38,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the use of `time` for events or `event` for times.
 - `load` rejects a Fine–Gray archive if its format requires a baseline
   array that is missing. Version 1 archives remain readable.
+- Reference forests do not save leaf tables in a pickle. They discard the
+  tables in pickles from earlier versions and compute them again from the
+  stored counts.
+- Composite importance scales the cause weights before it adds them, so
+  very large weights do not overflow.
+- Forests, regression models and the Aalen–Johansen estimator reject
+  NumPy masked entries in features, times and events.
 
 ## [0.12.0] — 2026-12-16
 

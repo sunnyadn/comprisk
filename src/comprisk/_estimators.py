@@ -5,6 +5,23 @@ from __future__ import annotations
 import numpy as np
 
 
+def scale_by_power_of_two(weights) -> np.ndarray:
+    """Scale weights so the largest magnitude lies in [0.5, 1).
+
+    Multiplying by a power of two is exact in binary floating point (until
+    a value underflows), so every product, sum and ratio formed from the
+    scaled weights rounds exactly as it would from the original ones, and
+    sums of the scaled weights cannot overflow.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    if w.size == 0:
+        return w
+    largest = float(np.max(np.abs(w)))
+    if largest == 0.0 or not np.isfinite(largest):
+        return w
+    return np.ldexp(w, -np.frexp(largest)[1])
+
+
 def _finish_cif(cif, n_times: int, n_trees: int = 0):
     """Check a newly computed NumPy or CuPy CIF and correct upper rounding error.
 
@@ -24,6 +41,24 @@ def _finish_cif(cif, n_times: int, n_trees: int = 0):
     if high > 1.0:
         cif.clip(0.0, 1.0, out=cif)
     return cif
+
+
+def _exhausted_by_one_cause(cif, event_counts, at_risk, xp=np):
+    """Set a CIF to exactly 1 where the counts prove it.
+
+    Once every subject still at risk has an event (survival reaches 0) and
+    all events so far are one cause, that cause's CIF is 1 - S = 1 exactly.
+    The products and sums only reach 1 up to rounding (0.9999999999999999
+    or 1.0000000000000002), which can reverse rankings between leaves.
+    Decided from the integer counts, so probabilities that are close to 1
+    but below it are left alone. Works on any leading batch axes.
+    """
+    d_any = event_counts.sum(axis=-2)
+    exhausted = (at_risk > 0) & (d_any == at_risk)
+    seen = xp.cumsum(event_counts, axis=-1) > 0
+    one_cause = seen.sum(axis=-2) == 1
+    done = xp.cumsum(exhausted & one_cause, axis=-1) > 0
+    return xp.where(done[..., None, :] & seen, 1.0, cif)
 
 
 def reverse_cumsum(arr: np.ndarray) -> np.ndarray:
@@ -107,7 +142,7 @@ def aalen_johansen_from_counts(
     cif = np.zeros((n_causes, n_times), dtype=np.float64)
     for k in range(n_causes):
         cif[k] = np.cumsum(surv * _hazard(ec[k], ar))
-    return _finish_cif(cif, n_times)
+    return _finish_cif(_exhausted_by_one_cause(cif, ec, ar), n_times)
 
 
 def aalen_johansen_from_counts_batched(
@@ -149,7 +184,7 @@ def aalen_johansen_from_counts_batched(
 
     h_k = np.where(ar[:, None, :] > 0, ec / safe_ar[:, None, :], 0.0)  # (L, K, T)
     cif = np.cumsum(surv[:, None, :] * h_k, axis=2)  # (L, K, T)
-    return _finish_cif(cif, n_times)
+    return _finish_cif(_exhausted_by_one_cause(cif, ec, ar), n_times)
 
 
 def nelson_aalen_from_counts(

@@ -100,6 +100,7 @@ from comprisk._validation import (
     check_finite_X,
     recode_censoring,
     record_feature_names,
+    reject_masked,
     validate_predict_X,
 )
 from comprisk.fine_gray import (
@@ -3085,6 +3086,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Returns ``(x, ctx)``: the design as floats and its
         :class:`RiskSetContext` (internal event coding, censoring = 0).
         """
+        reject_masked(x, "X")
         x = np.asarray(x, dtype=np.float64)
         if x.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {x.shape}")

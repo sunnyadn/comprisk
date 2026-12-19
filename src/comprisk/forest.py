@@ -31,6 +31,7 @@ from comprisk._validation import (
     check_time_event,
     prediction_indices,
     record_feature_names,
+    reject_masked,
     validate_forest_X,
 )
 from comprisk.metrics import concordance_index_cr
@@ -756,6 +757,7 @@ class CompetingRiskForest(BaseEstimator):
         interpolate (linear indexing commutes with summation).
         """
         X_input, predict_fn = self._prepare_predict_inputs(X, ref_predict_fn, hist_predict_fn)
+        reject_masked(times, "Prediction times")
         project = (
             (lambda arr: arr)
             if times is None

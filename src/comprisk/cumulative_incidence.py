@@ -33,7 +33,7 @@ import numpy as np
 from scipy.stats import beta, norm
 
 from comprisk._estimators import _finish_cif
-from comprisk._validation import check_time_event, prediction_indices
+from comprisk._validation import check_time_event, prediction_indices, reject_masked
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -371,6 +371,7 @@ class CumulativeIncidence:
         if not hasattr(self, "curves_"):
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
 
+        reject_masked(t, "Prediction times")
         t_arr = np.asarray(t, dtype=np.float64)
         keys = sorted(self.curves_.keys(), key=lambda gk: (str(gk[0]), gk[1]))
         self._timepoints_keys_ = keys

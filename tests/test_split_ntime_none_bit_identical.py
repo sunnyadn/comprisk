@@ -13,6 +13,9 @@ anchor (``3532d3ef..``), so it describes the same trees.
 The CIF correction changed 328 entries in 5 leaves. To derive the new
 digest from the previous fit, set each probability above 1 to 1 before the
 walk. All 50 trees retain the same splits and raw counts.
+Setting a CIF to exactly 1 once one cause has exhausted the risk set
+changed a further 228 entries in 4 leaves, each 1 or 2 ulps below 1. To
+derive this digest from the previous one, apply that rule to the counts.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ import numpy as np
 from comprisk import CompetingRiskForest
 from tests._tree_walkers import walk_tree
 
-ANCHOR_SHA256 = "c92cebaf815a680c7d15276078acde297d948a36d88d1366e5025ab9d4ab4c87"
+ANCHOR_SHA256 = "869c2f11f144e2ca12ef39c912f129bb2ac9f43a29fd5e7b6e6ad118fae61f00"
 
 
 def _fit_forest() -> CompetingRiskForest:

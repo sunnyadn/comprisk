@@ -12,7 +12,7 @@ import functools
 import numpy as np
 from numba import njit
 
-from comprisk._estimators import _finish_cif
+from comprisk._estimators import _exhausted_by_one_cause, _finish_cif
 
 # Device-helper buffer caps mirrored as module-level Python constants.
 # Bounds checked at launch time inside ``best_split_kernel_per_node``;
@@ -810,7 +810,7 @@ def aalen_johansen_from_counts_batched_gpu(
     # CIF per cause: cumsum_t(surv * h_k) where h_k = ec[:, k, :] / ar.
     h_k = cp.where(ar[:, None, :] > 0, ec / safe_ar[:, None, :], 0.0)  # (L, K, T)
     cif = cp.cumsum(surv[:, None, :] * h_k, axis=2)  # (L, K, T)
-    return _finish_cif(cif, n_times)
+    return _finish_cif(_exhausted_by_one_cause(cif, ec, ar, cp), n_times)
 
 
 def _partition_inplace(sample_perm, start, end, X_binned, feat, bin_idx):
