@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.stats import beta, norm
 
-from comprisk._validation import check_time_event
+from comprisk._validation import check_time_event, prediction_indices
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -82,11 +82,11 @@ class CIFCurve:
             convention.
         """
         t = np.asarray(t, dtype=np.float64)
+        idx = prediction_indices(self.times, t)
         if self.times.size == 0:
             cif_out, var_out = np.zeros_like(t), np.zeros_like(t)
         else:
             # Right-continuous: index of latest jump time <= q.
-            idx = np.searchsorted(self.times, t, side="right") - 1
             cif_out = np.where(idx >= 0, self.cif[np.clip(idx, 0, None)], 0.0)
             var_out = np.where(idx >= 0, self.var[np.clip(idx, 0, None)], 0.0)
         beyond = t > self.last_time

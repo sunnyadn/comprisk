@@ -204,7 +204,11 @@ def _left_riemann(arr: np.ndarray, time_grid: np.ndarray) -> np.ndarray:
     With a single grid time it is the value at that time.
     """
     dt = np.diff(time_grid)
-    return arr[..., 0] if dt.size == 0 else arr[..., : dt.size] @ dt
+    if dt.size == 0:
+        return arr[..., 0]
+    # Use the same reduction for a single row and a batch. A matrix-vector
+    # product can otherwise break a tie when the batch size changes.
+    return np.einsum("...i,i->...", arr[..., :-1], dt, optimize=False)
 
 
 def _integrated_cif(cif: np.ndarray, cause: int, time_grid: np.ndarray) -> np.ndarray:

@@ -26,7 +26,7 @@ from comprisk._binning import apply_bins
 from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
 from comprisk._tree_flat import FlatTree, flatten_tree
-from comprisk._validation import validate_predict_X
+from comprisk._validation import prediction_indices, validate_forest_X
 
 # ---------------------------------------------------------------------------
 # Tree representation helpers (cover counts, flattening)
@@ -182,7 +182,7 @@ def shap_values(
         raise ValueError(
             f"time_aggregate must be None or one of {_TIME_AGGREGATORS}; got {time_aggregate!r}"
         )
-    X = validate_predict_X(forest, X)
+    X = validate_forest_X(forest, X)
 
     n_features = X.shape[1]
     if times is None:
@@ -362,7 +362,7 @@ def _base_value(flat: FlatTree, covers: np.ndarray) -> np.ndarray:
 
 def _make_time_projection(unique_times: np.ndarray, target_times: np.ndarray):
     """Project ``(..., n_times_full)`` onto ``target_times`` (right-continuous step)."""
-    idx = np.searchsorted(unique_times, target_times, side="right") - 1
+    idx = prediction_indices(unique_times, target_times)
     take = np.clip(idx, 0, None)
     before = idx < 0
     before_any = bool(before.any())

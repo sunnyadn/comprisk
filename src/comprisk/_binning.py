@@ -4,9 +4,8 @@
 midpoints between consecutive unique values (lossless case) or interior
 quantile cutpoints (lossy case). ``apply_bins`` uses those edges to map
 any X to uint8 bin indices via ``searchsorted(side="right")``. The
-midpoint convention matches reference-mode routing (splits at midpoints
-of consecutive unique values), so default and reference modes produce
-identical training-split decisions AND identical test-sample routing.
+two modes place equality on opposite sides of a cut. When the midpoint
+rounds to an endpoint, each mode keeps the two training values apart.
 
 Bin count for feature j = ``len(edges[j]) + 1``.
 """
@@ -14,6 +13,20 @@ Bin count for feature j = ``len(edges[j]) + 1``.
 from __future__ import annotations
 
 import numpy as np
+
+
+def split_midpoints(values, *, left_inclusive):
+    """Separate sorted distinct values under the tree's equality rule."""
+    lo, hi = values[:-1], values[1:]
+    with np.errstate(over="ignore", under="ignore"):
+        mid = (lo + hi) * 0.5
+        overflow = ~np.isfinite(mid)
+        mid[overflow] = lo[overflow] * 0.5 + hi[overflow] * 0.5
+    # At adjacent floats the rounded midpoint may put both rows on
+    # the same side. Equality goes left in reference trees, right in bins.
+    if left_inclusive:
+        return np.where(mid >= hi, lo, mid)
+    return np.where(mid <= lo, hi, mid)
 
 
 def fit_bin_edges(X: np.ndarray, n_bins: int = 256) -> list[np.ndarray]:
@@ -45,7 +58,7 @@ def fit_bin_edges(X: np.ndarray, n_bins: int = 256) -> list[np.ndarray]:
         if len(uniq) <= n_bins:
             # Midpoints between consecutive unique values (empty array if
             # only one unique value, producing a single-bin feature).
-            edges.append((uniq[:-1] + uniq[1:]) / 2.0)
+            edges.append(split_midpoints(uniq, left_inclusive=False))
         else:
             # n_bins - 1 interior quantile cutpoints.
             qs = np.linspace(0.0, 1.0, n_bins + 1)[1:-1]

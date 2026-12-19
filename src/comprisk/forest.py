@@ -28,8 +28,9 @@ from comprisk._tree import build_tree, predict_tree, predict_tree_chf
 from comprisk._validation import (
     check_inputs,
     check_time_event,
+    prediction_indices,
     record_feature_names,
-    validate_predict_X,
+    validate_forest_X,
 )
 from comprisk.metrics import concordance_index_cr
 
@@ -47,6 +48,9 @@ _RISK_KINDS = ("integrated_cif", "integrated_chf", "cif_last")
 
 class CompetingRiskForest(BaseEstimator):
     """Competing risks random forest.
+
+    Both training and prediction require finite features. Trees have no
+    fitted direction for missing values. Query times must not contain NaN.
 
     Both modes store compact per-cause event / at-risk counts at leaves
     and materialize CIF (Aalen-Johansen) / CHF (Nelson-Aalen) tables
@@ -134,7 +138,7 @@ class CompetingRiskForest(BaseEstimator):
         1-based cause index for ``splitrule="logrank"``. Ignored when
         ``splitrule="logrankCR"`` or when ``cause_weights`` is given.
     cause_weights : array-like of float or None, default=None
-        Per-cause weight vector of length ``n_causes`` for
+        Finite per-cause weight vector of length ``n_causes`` for
         ``splitrule="logrank"``. When supplied, uses the weighted
         combination ``(Σ_k w_k num_k)² / (Σ_k w_k² var_k)`` and
         ``cause`` is ignored. Supported in ``mode="reference"`` only;
@@ -338,6 +342,8 @@ class CompetingRiskForest(BaseEstimator):
                     f"cause_weights must be a 1-D vector of length n_causes={n_causes}; "
                     f"got shape {cw.shape}"
                 )
+            if not np.isfinite(cw).all():
+                raise ValueError("cause_weights must be finite")
             self._cause_weights_arr = cw
         else:
             self._cause_weights_arr = None
@@ -347,7 +353,8 @@ class CompetingRiskForest(BaseEstimator):
         else:
             self._fit_default(X, time, event, max_features)
         if self._oob_available_:
-            self._X_train_oob_ = X
+            # Keep the validated training rows, even if the caller reuses X.
+            self._X_train_oob_ = X.copy()
             self._y_train_oob_ = Surv.from_arrays(event=event, time=time)
         else:
             self._X_train_oob_ = None
@@ -720,7 +727,7 @@ class CompetingRiskForest(BaseEstimator):
     def _prepare_predict_inputs(self, X, ref_fn, hist_fn):
         """Validate X, bin if needed, and pick the per-tree predictor for ``mode``."""
         check_is_fitted(self, "trees_")
-        X = validate_predict_X(self, X)
+        X = validate_forest_X(self, X)
         if self.mode == "default":
             return apply_bins(X, self.bin_edges_), hist_fn
         return X, ref_fn
@@ -757,7 +764,7 @@ class CompetingRiskForest(BaseEstimator):
         """Build a closure that projects ``(n, n_causes, n_time_full)`` arrays
         onto ``times`` via right-continuous step interpolation. Indices are
         precomputed once so per-tree projection is a single fancy-index op."""
-        idx = np.searchsorted(self.unique_times_, times, side="right") - 1
+        idx = prediction_indices(self.unique_times_, times)
         take = np.clip(idx, 0, None)
         before = idx < 0
         before_any = bool(before.any())
@@ -796,7 +803,11 @@ class CompetingRiskForest(BaseEstimator):
               al. 2014's "mortality", the expected time lost to the cause).
               It accounts for the competing causes. This is randomForestSRC's
               ``predict$predicted[, cause]`` and the score
-              :meth:`predict_oob_risk` returns. Events at the last grid time
+              :meth:`predict_oob_risk` returns. The endpoint is
+              ``unique_times_[-1]``. Reference mode uses observation times,
+              including censoring. Default mode uses the event grid.
+              A different endpoint can change the order of risks and
+              permutation importance. Events at the last grid time
               add nothing to the left sum, as in randomForestSRC. With a
               single grid time the score is the CIF there (randomForestSRC
               returns 0).
@@ -1005,7 +1016,7 @@ class CompetingRiskForest(BaseEstimator):
         """
         check_is_fitted(self, "trees_")
         if X_eval is not None:
-            validate_predict_X(self, X_eval)
+            validate_forest_X(self, X_eval)
         resolved_causes = (
             list(range(1, self.n_causes_ + 1))
             if causes is None

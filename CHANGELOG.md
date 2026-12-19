@@ -11,6 +11,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [Unreleased]
+
+### Fixed
+
+- Reference forests remove the common scale of the cause weights before
+  they compute the weighted log-rank statistic. Both forest modes keep
+  adjacent feature values apart when a midpoint rounds to an endpoint.
+- Forests check cause labels without allocating space for missing labels.
+  They keep a copy of the training features for out-of-bag prediction.
+- Forests reject missing and infinite features before they route a row.
+  Forests, Fine–Gray models and the Aalen–Johansen estimator reject NaN
+  query times.
+- Forests integrate each curve in the same order for single rows and
+  batches. This keeps batch size from changing ties in permutation importance.
+  The endpoint is the last time on the fitted grid.
+- Regression models preserve distinct integer event codes when they
+  recode censoring. Censoring codes must be finite integers in the signed
+  64-bit range.
+- `score_cr` and `calibration_cr` require probabilities in [0, 1].
+  Calibration uses the same grid time for predictions and outcomes.
+  It accepts an exact match or one unambiguous floating-point step.
+- `Surv.from_arrays` keeps the roles of custom field names. It rejects
+  the use of `time` for events or `event` for times.
+- `load` rejects a Fine–Gray archive if its format requires a baseline
+  array that is missing. Version 1 archives remain readable.
+
 ## [0.12.0] — 2026-12-16
 
 Includes the responses to pyOpenSci review #340 (reviewer 2, third round), among other changes.

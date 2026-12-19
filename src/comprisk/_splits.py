@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from comprisk._binning import split_midpoints
 from comprisk._estimators import reverse_cumsum
 
 
@@ -198,15 +199,18 @@ def cause_specific_log_rank_statistic(
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
-    nums, vars_ = [], []
-    for k in range(1, n_causes + 1):
-        num_k, var_k = _logrank_components_std(tb, left_mask, cause=k)
-        w_k = float(weights[k - 1])
-        nums.append(w_k * num_k)
-        vars_.append(w_k * w_k * var_k)
-    num_sum, var_sum = _sum_sorted(nums), _sum_sorted(vars_)
-    if var_sum < 1e-12:
+    # A cause with no variance contributes no contrast. An arbitrarily
+    # large weight on it must not erase the other causes on scaling.
+    parts = []
+    for k, weight in enumerate(weights, start=1):
+        num, var = _logrank_components_std(tb, left_mask, cause=k)
+        if var > 0 and weight != 0:
+            parts.append((float(weight), num, var))
+    if not parts:
         return 0.0
+    scale = max(abs(w) for w, _, _ in parts)
+    num_sum = _sum_sorted([(w / scale) * n for w, n, _ in parts])
+    var_sum = _sum_sorted([(w / scale) ** 2 * v for w, _, v in parts])
     return float(num_sum * num_sum / var_sum)
 
 
@@ -291,7 +295,7 @@ def find_best_split(
         unique_vals = np.unique(col)
         if len(unique_vals) < 2:
             continue
-        midpoints_all = (unique_vals[:-1] + unique_vals[1:]) / 2.0
+        midpoints_all = split_midpoints(unique_vals, left_inclusive=True)
         if nsplit > 0:
             # rfSRC semantics: sample `nsplit` distinct observed unique values
             # without replacement, excluding the max. We sample from midpoints

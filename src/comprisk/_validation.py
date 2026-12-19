@@ -82,6 +82,34 @@ def validate_predict_X(estimator, X):
     return X
 
 
+def validate_forest_X(estimator, X):
+    """Trees have no fitted branch for missing or infinite features."""
+    values = validate_predict_X(estimator, X)
+    check_finite_X(values)
+    return values
+
+
+def prediction_indices(grid, times):
+    """Last jump at or before each query, or -1 before the first jump."""
+    query = np.asarray(times, dtype=np.float64)
+    if np.isnan(query).any():
+        raise ValueError("Prediction times must not contain NaN")
+    return np.searchsorted(grid, query, side="right") - 1
+
+
+def _scalar_code(value, name):
+    """Convert a scalar code without introducing a common floating dtype."""
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value != np.floor(value):
+            raise ValueError(f"{name} must be a finite integer")
+    elif not isinstance(value, (numbers.Integral, np.bool_)):
+        raise ValueError(f"{name} must be a finite integer")
+    code = int(value)
+    if not -(2**63) <= code < 2**63:
+        raise ValueError(f"{name} must fit in a 64-bit signed integer")
+    return code
+
+
 def check_time(time) -> np.ndarray:
     """Return ``time`` as a 1-D float64 array of finite, non-negative values."""
     time = np.asarray(time, dtype=np.float64)
@@ -105,6 +133,7 @@ def check_event_codes(event, cencode: int = 0) -> np.ndarray:
     choose a negative one. An object array of numbers (from ``df.to_numpy()``
     on a frame of mixed types) is checked element by element, the same way.
     """
+    cencode = _scalar_code(cencode, "cencode")
     event_raw = np.asarray(event)
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
@@ -213,9 +242,11 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     accepts ``cencode`` recodes the events and the cause together through this
     function.
     """
+    cause = _scalar_code(cause, "cause")
+    cencode = _scalar_code(cencode, "cencode")
     if cause == cencode:
         raise ValueError(f"cause ({cause}) and cencode ({cencode}) must differ")
-    event = np.asarray(event)
+    event = np.asarray(event, dtype=np.int64)
     if cencode == 0:
         return event, cause
     # A negative cencode would make the recoded 0 negative, which the internal
@@ -226,7 +257,11 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     else:
         used = np.union1d(event, [cause, cencode])
         zero_to = int(np.setdiff1d(np.arange(1, used.size + 2), used)[0])
-    swapped = np.where(event == cencode, 0, np.where(event == 0, zero_to, event))
+    # Keep int64 labels distinct even if the caller supplied an unsigned
+    # scalar or a whole-number float. Always mask against the original codes.
+    swapped = event.copy()
+    swapped[event == cencode] = 0
+    swapped[event == 0] = zero_to
     return swapped, zero_to if cause == 0 else cause
 
 
@@ -238,8 +273,7 @@ def check_cause(cause) -> None:
 
 
 def check_finite_X(X: np.ndarray) -> None:
-    """Raise unless every covariate value is finite; every ``fit`` that takes
-    ``X`` calls this (``predict`` keeps NaN rows, which give NaN)."""
+    """Require finite features for all training and all forest predictions."""
     if not np.all(np.isfinite(X)):
         raise ValueError("X contains non-finite values (NaN or inf)")
 
@@ -284,11 +318,11 @@ def check_inputs(X, time, event):
     if not causes_present:
         raise ValueError("event must contain at least one event (> 0)")
     n_causes = max(causes_present)
-    expected = set(range(1, n_causes + 1))
-    if causes_present != expected:
+    # The distinct positive integers fill 1..max exactly when their count
+    # equals max. A sparse label must not allocate a set of that size.
+    if len(causes_present) != n_causes:
         raise ValueError(
-            "event codes must be contiguous from 1 to n_causes; "
-            f"got causes {sorted(causes_present)}, expected {sorted(expected)}"
+            f"event codes must be contiguous from 1 to n_causes. Got {sorted(causes_present)}"
         )
 
     return X, time, event, n_causes

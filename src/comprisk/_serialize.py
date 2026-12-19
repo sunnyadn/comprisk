@@ -318,6 +318,23 @@ def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
         else _read_array(zf, f"state_{field}")
         for field in _FG_STATE_ARRAY_FIELDS
     }
+    # Version 1 predates the log baseline. Version 3 stores a split
+    # representation. Losing any part must not select an older formula.
+    required = []
+    if meta["format_version"] >= 2:
+        required.append("baseline_log_cum_hazard")
+    if meta["format_version"] == 3:
+        required.extend(
+            (
+                "baseline_log_cum_hazard_offset",
+                "baseline_log_cum_hazard_rel",
+                "baseline_offset_x",
+                "baseline_offset_at",
+            )
+        )
+    for field in required:
+        if arrays[field] is None:
+            raise ValueError(f"Incomplete FineGrayRegression archive, missing {field}")
     # An archive written by 0.11.0 has no log baseline: it predicts as 0.11.0 did.
     legacy = arrays["baseline_log_cum_hazard"] is None
     model._state = _FGState(**arrays, prediction="0.11.0" if legacy else "log")

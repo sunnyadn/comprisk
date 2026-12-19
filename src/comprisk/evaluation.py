@@ -351,8 +351,8 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
     test_time, test_event = check_time_event(test_time, test_event)
     eval_times = np.asarray(eval_times, dtype=float)
     n, T = test_time.size, eval_times.size
-    if T == 0:
-        raise ValueError("eval_times must be non-empty")
+    if eval_times.ndim != 1 or T == 0:
+        raise ValueError("eval_times must be non-empty and one-dimensional")
     if not np.all(np.isfinite(eval_times)):
         raise ValueError("eval_times must be finite (no NaN or infinite values)")
     if not np.all(np.diff(eval_times) > 0):
@@ -374,6 +374,8 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
             raise ValueError(f"predictions[{name!r}] shape {probs.shape} != expected ({n}, {T})")
         if not np.all(np.isfinite(probs)):
             raise ValueError(f"predictions[{name!r}] contains missing or non-finite values")
+        if np.any((probs < 0.0) | (probs > 1.0)):
+            raise ValueError(f"predictions[{name!r}] must be probabilities in [0, 1]")
         arrays[name] = probs
     return arrays, test_time, test_event, eval_times
 
@@ -424,7 +426,7 @@ def calibration_cr(
     ----------
     predictions : Mapping[str, ndarray]
         ``model_name -> CIF`` array of shape ``(n_test, n_eval_times)``
-        evaluated at the same ``eval_times``.
+        evaluated at the same ``eval_times``. Each value must be a probability in [0, 1].
     test_time, test_event : array-like
         Held-out fold time and event code (``0`` = censoring; ``cause``
         = cause of interest; other positive ints = competing events).
@@ -496,6 +498,27 @@ def calibration_cr(
 # ---------------------------------------------------------------------------
 
 
+def _calibration_columns(grid, times):
+    """Prefer exact matches. Accept one rounding step only if unambiguous."""
+    requested = np.asarray(times, dtype=float)
+    if requested.ndim != 1 or not requested.size or not np.isfinite(requested).all():
+        raise ValueError("calibration_at must be non-empty, finite and one-dimensional")
+    pos = np.searchsorted(grid, requested)
+    left = np.maximum(pos - 1, 0)
+    right = np.minimum(pos, grid.size - 1)
+    exact = grid[right] == requested
+    with np.errstate(over="ignore", under="ignore"):
+        below = (pos > 0) & (grid[left] == np.nextafter(requested, -np.inf))
+        above = (pos < grid.size) & (grid[right] == np.nextafter(requested, np.inf))
+    missing = ~exact & ~(below ^ above)
+    if missing.any():
+        raise ValueError(
+            f"calibration_at entries {requested[missing].tolist()} are not in eval_times "
+            "or have two adjacent grid points as possible matches"
+        )
+    return np.where(exact | above, right, left)
+
+
 def score_cr(
     predictions: Mapping[str, np.ndarray],
     test_time: np.ndarray,
@@ -523,7 +546,7 @@ def score_cr(
     ----------
     predictions : Mapping[str, ndarray]
         ``model_name -> CIF`` array of shape ``(n_test, n_eval_times)``
-        evaluated at the same ``eval_times``.
+        evaluated at the same ``eval_times``. Each value must be a probability in [0, 1].
     test_time : array-like of float
         Observed time per test subject.
     test_event : array-like of int
@@ -551,7 +574,9 @@ def score_cr(
         delegating to :func:`calibration_cr` at these times. The
         prediction columns at each ``calibration_at`` time are taken from
         the matching ``eval_times`` column; every entry of
-        ``calibration_at`` must be present in ``eval_times``.
+        ``calibration_at`` must be present in ``eval_times``. An exact match
+        takes precedence. If only one neighbour is one floating-point step
+        away, both prediction and observation use that grid time.
     calibration_n_bins : int, default 10
         Number of quantile bins for the calibration block.
     calibration_ci_method : {"loglog", "conservative"}, default "loglog"
@@ -756,16 +781,9 @@ def score_cr(
     if calibration_at is None:
         calib_df = pd.DataFrame(columns=_CALIB_COLS)
     else:
-        calib_at = np.asarray(calibration_at, dtype=float)
-        if calib_at.size == 0:
-            raise ValueError("calibration_at must be non-empty when supplied")
-        # Each calibration time must be one of the eval_times (so we can
-        # reuse the matching prediction column without re-querying the model).
-        col_idx = np.searchsorted(eval_times, calib_at)
-        in_range = (col_idx < T) & np.isclose(eval_times[np.clip(col_idx, 0, T - 1)], calib_at)
-        if not np.all(in_range):
-            missing = calib_at[~in_range].tolist()
-            raise ValueError(f"calibration_at entries {missing} are not in eval_times")
+        col_idx = _calibration_columns(eval_times, calibration_at)
+        # A column and its observed outcomes must refer to the same time.
+        calib_at = eval_times[col_idx]
         calib_preds = {name: pred_arrs[m][:, col_idx] for m, name in enumerate(model_names)}
         calib_df = calibration_cr(
             calib_preds,

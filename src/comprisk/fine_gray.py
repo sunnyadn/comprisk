@@ -64,6 +64,7 @@ from comprisk._sklearn_compat import (
 )
 from comprisk._validation import (
     check_finite_X,
+    prediction_indices,
     recode_censoring,
     record_feature_names,
     validate_predict_X,
@@ -748,7 +749,7 @@ def _baseline_at(times, baseline_times, values, before):
     ahead of the first time); the values themselves if ``times`` is None."""
     if times is None:
         return values
-    idx = np.searchsorted(baseline_times, np.asarray(times, dtype=np.float64), side="right") - 1
+    idx = prediction_indices(baseline_times, times)
     return np.where(idx >= 0, values[np.clip(idx, 0, None)], before)
 
 

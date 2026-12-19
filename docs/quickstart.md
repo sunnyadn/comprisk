@@ -67,13 +67,16 @@ After `.fit()`:
 |---|---|
 | `forest.n_causes_` | number of causes inferred from training event labels |
 | `forest.n_features_in_` | number of features at fit time |
-| `forest.unique_times_` | union of training event times (used as the prediction time grid) |
+| `forest.unique_times_` | prediction grid of event times in default mode or all observation times in reference mode |
 | `forest.time_grid_` | the histogram-mode internal grid (≤ `time_grid` points; `unique_times_` is identical to it in default mode) |
 | `forest.trees_` | list of fitted trees; each is a flat-tree node array (default mode) or a tree-node object graph (reference mode) |
 
 ## 3. Prediction
 
-Three call shapes covering the standard CR-survival outputs:
+Use finite features for forest predictions. A missing or infinite value
+in any row raises `ValueError`. Query times must not contain NaN.
+The forest keeps a copy of the training features for out-of-bag prediction
+when it has out-of-bag samples.
 
 ```python
 # (a) Cumulative incidence (Aalen-Johansen). Shape: (n_samples, n_causes, n_times).
@@ -100,6 +103,11 @@ risk_cif_last = forest.predict_risk(X, cause=1, kind="cif_last")  # CIF at t_max
   default before 0.11.
 - `"cif_last"` — single-time-point summary (`CIF[k, t_max]`). Simpler but
   loses signal when CIF saturates near 1.
+
+The integral ends at `forest.unique_times_[-1]`. In reference mode this
+can be a censoring time after the last event. The endpoint can change
+the order of risks and the permutation importance of features. To compare
+models at one horizon, evaluate their CIFs at the same time.
 
 If you need raw per-tree CIFs, walk `forest.trees_` directly — each tree's
 predict function lives in `comprisk._tree.predict_tree` (reference mode) or
