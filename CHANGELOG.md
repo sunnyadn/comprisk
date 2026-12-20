@@ -82,6 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the use of `time` for events or `event` for times.
 - `load` rejects a Fine–Gray archive if its format requires a baseline
   array that is missing. Version 1 archives remain readable.
+- A `FineGrayRegression` fitted by this version is saved as `.crm` format
+  version 4, which 0.12.0 refuses. The file lists the optional arrays the
+  model does not have, and `load` rejects a version 4 file that lacks any
+  other array. Fits now always keep their centre, with 0 for columns they
+  did not centre, so a file that lost the centre is rejected instead of
+  loading as a model that centred nothing. Predictions do not change, and
+  versions 1 to 3 remain readable.
 - Reference forests do not save leaf tables in a pickle. They discard the
   tables in pickles from earlier versions and compute them again from the
   stored counts.

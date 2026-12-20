@@ -116,6 +116,7 @@ from comprisk.fine_gray import (
     _predict_cif_v0_11_0,
     _relative_linear,
     _restore_prediction_mode,
+    _stored_centre,
     _undefined_baseline,
     _working_units,
 )
@@ -2759,8 +2760,8 @@ class _PFGState:
     # "log" for models fitted now; "0.11.0" predicts exactly as 0.11.0 did. A
     # pickled state without it gets it from __setstate__ (see _FGState).
     prediction: str = "log"
-    # The covariate values the baseline is at (None: zero); as in _FGState,
-    # predictions use X - x_centre.
+    # The covariate values the baseline is at; as in _FGState, predictions
+    # use X - x_centre.
     x_centre: np.ndarray | None = None
     # log Λ_0 = rel - offset where baseline_log_cum_hazard cannot hold its
     # O(1) part (None otherwise); as in _FGState.
@@ -3541,7 +3542,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             baseline_cum_hazard=_cumsum_ignoring_overflow(bdl),
             baseline_log_cum_hazard=log_cum,
             prediction="log",
-            x_centre=centre if centre.any() else None,
+            x_centre=centre,
             **_log_cum_parts_fields(parts),
         )
 
@@ -3981,7 +3982,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         check_is_fitted(self, "coef_")
         X = validate_predict_X(self, X)
         state = self._state
-        centre = state.x_centre
+        centre = _stored_centre(state.x_centre)
         if state.prediction == "0.11.0":
             return _predict_cif_v0_11_0(
                 X @ self.coef_, times, state.baseline_times, state.baseline_cum_hazard

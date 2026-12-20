@@ -45,7 +45,8 @@ comprisk can load in an older one without an error and predict differently
 (a Fine-Gray model fitted by 0.12.0 on covariates far from zero predicts 0 or
 NaN cumulative incidence in 0.11.0). `.crm` files carry a format version,
 and an older comprisk refuses one it cannot read (0.11.0 refuses every
-Fine-Gray model fitted by 0.12.0), so use `.crm` to move models between
+Fine-Gray model fitted by 0.12.0, and 0.12.0 refuses every one fitted by
+this version), so use `.crm` to move models between
 comprisk versions. A `.crm` file keeps the trees and their counts, not the
 predictions. A forest predicts with the comprisk version that loads it. For
 example, a forest saved by this version and loaded by 0.12.0 computes its

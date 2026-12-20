@@ -19,8 +19,12 @@ from comprisk._tree_flat import FlatTree
 # remainder (linear predictors too large for one float), which readers that
 # would predict from the rounded log baseline refuse. A model loaded from a
 # 0.11.0 file still predicts as 0.11.0 did and is written as version 1, with
-# only the constructor parameters 0.11.0 has.
-FORMAT_VERSION = 3
+# only the constructor parameters 0.11.0 has. A model fitted by this version
+# is written as version 4: its meta lists the optional state fields the model
+# does not have ("absent_state"), and every other one must be in the file, so
+# a file that lost an array is refused instead of loading as a model that,
+# for example, centred nothing. Versions 2 and 3 are still read.
+FORMAT_VERSION = 4
 _TREE_STATE_VERSION = 2  # the FlatTree.__getstate__ layout this container encodes
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)  # fixed timestamp -> deterministic bytes
 
@@ -73,8 +77,9 @@ _FG_BASELINE_V3 = (
     "baseline_offset_at",
 )
 
-# Fields a file written by an earlier version, or a fit that centred nothing
-# or kept no offset and remainder, may not have (None on load).
+# Fields a model may not have (None on load): a file written by an earlier
+# version, or a fit that kept no offset and remainder or no variance parts.
+# A version 4 file lists the ones its model lacks.
 _FG_STATE_OPTIONAL = (
     *_FG_BASELINE_V2,
     "x_centre",
@@ -282,13 +287,12 @@ def _save_fine_gray(model, zf: zipfile.ZipFile) -> None:
 
     check_is_fitted(model, "coef_")
     state = model._state
-    if state.prediction == "0.11.0":
-        version = 1
-    else:
-        version = 3 if state.baseline_log_cum_hazard_offset is not None else 2
+    version = 1 if state.prediction == "0.11.0" else FORMAT_VERSION
     meta = _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS, version)
     if version == 1:
         meta["params"] = {k: v for k, v in meta["params"].items() if k in _FG_PARAMS_V1}
+    else:
+        meta["absent_state"] = [f for f in _FG_STATE_OPTIONAL if getattr(state, f, None) is None]
     _write_meta(zf, meta)
     for attr in _FG_ARRAY_ATTRS:
         _write_array(zf, attr, np.asarray(getattr(model, attr)))
@@ -316,13 +320,24 @@ def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
         for field in _FG_STATE_ARRAY_FIELDS
     }
     # Version 1 predates the log baseline. Version 3 stores a split
-    # representation. Losing any part must not select an older formula.
+    # representation. Version 4 lists the optional fields the model does not
+    # have; every other one must be present. Losing any part must not select
+    # an older formula.
     version = meta["format_version"]
     required = ()
     if version >= 2:
         required += _FG_BASELINE_V2
     if version == 3:
         required += _FG_BASELINE_V3
+    if version >= 4:
+        absent = meta.get("absent_state")
+        if (
+            not isinstance(absent, list)
+            or not set(absent) <= set(_FG_STATE_OPTIONAL)
+            or any(arrays[f] is not None for f in absent)
+        ):
+            raise ValueError(f"Incomplete FineGrayRegression archive, absent_state is {absent!r}")
+        required += tuple(f for f in _FG_STATE_OPTIONAL if f not in absent and f not in required)
     for field in required:
         if arrays[field] is None:
             raise ValueError(f"Incomplete FineGrayRegression archive, missing {field}")

@@ -237,9 +237,14 @@ def test_version_two_requires_log_baseline(tmp_path):
     model.save(path)
     buf = BytesIO()
     with ZipFile(path) as src, ZipFile(buf, "w") as dst:
-        assert json.loads(src.read("meta.json"))["format_version"] == 2
+        meta = json.loads(src.read("meta.json"))
+        assert meta["format_version"] == 4
+        # As 0.12.0 wrote it: version 2, no list of absent fields.
+        meta["format_version"] = 2
+        del meta["absent_state"]
+        dst.writestr("meta.json", json.dumps(meta))
         for name in src.namelist():
-            if name != "arrays/state_baseline_log_cum_hazard.npy":
+            if name not in ("meta.json", "arrays/state_baseline_log_cum_hazard.npy"):
                 dst.writestr(name, src.read(name))
     buf.seek(0)
     with pytest.raises(ValueError, match="baseline_log_cum_hazard"):

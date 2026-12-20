@@ -785,6 +785,13 @@ def _exact_linear(x_row, subtract_rows, coef) -> float:
         return math.inf if total > 0 else -math.inf
 
 
+def _stored_centre(centre: np.ndarray | None) -> np.ndarray | None:
+    """The training centre predictions subtract: ``None`` when nothing was
+    centred (no vector, as in models saved before every fit kept one, or an
+    all-zero one), so those predictions are formed as before."""
+    return None if centre is None or not centre.any() else centre
+
+
 def _relative_linear(X: np.ndarray, subtract: list, coef: np.ndarray) -> np.ndarray:
     """Per row, ``sum_j (X_j - s1_j - s2_j ...) * coef_j`` for the vectors in
     ``subtract`` (the training centre, an offset subject's row).
@@ -1314,7 +1321,9 @@ class _FGState:
     # they did then. Set by the fit and the archive loader; for a pickled state
     # without it, by __setstate__ from whether a log baseline is present.
     prediction: str = "log"
-    # The covariate values the baseline is at (None: zero). The fit centres
+    # The covariate values the baseline is at, zero for columns not centred;
+    # None only in a model fitted or saved before every fit kept the vector
+    # (also zero). The fit centres
     # columns far from zero (_shift_centre) and predictions use X - x_centre,
     # since moving the baseline to X = 0 would cost the precision of a
     # linear predictor of the size of x_centre @ coef_.
@@ -1670,7 +1679,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             baseline_hazard_increments=bdL,
             baseline_log_cum_hazard=log_cum,
             prediction="log",
-            x_centre=centre if centre.any() else None,
+            x_centre=centre,
             **_log_cum_parts_fields(parts),
             **var_parts,
         )
@@ -1806,7 +1815,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         """
         X = validate_predict_X(self, X)
         state = self._state
-        centre = state.x_centre
+        centre = _stored_centre(state.x_centre)
         cum_haz = _cumsum_ignoring_overflow(state.baseline_hazard_increments)
         if state.prediction == "0.11.0":
             return _predict_cif_v0_11_0(X @ self.coef_, times, state.baseline_times, cum_haz)
