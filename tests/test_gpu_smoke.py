@@ -417,7 +417,8 @@ def test_gpu_cif_rounding_at_full_incidence():
     risk = cp.arange(47, 0, -1).astype(cp.uint32)[None]
     cif = aalen_johansen_from_counts_batched_gpu(ec, risk, 1)
     assert isinstance(cif, cp.ndarray)
-    assert 1 - 1e-14 <= float(cif[0, 0, -1]) <= 1
+    # Every subject has an event of the one cause, so the counts give exactly 1.
+    assert float(cif[0, 0, -1]) == 1
     ec[0, 0, 0] = 94
     with pytest.raises(FloatingPointError):
         aalen_johansen_from_counts_batched_gpu(ec, risk, 1)

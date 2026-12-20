@@ -265,6 +265,21 @@ class CompetingRiskForest(BaseEstimator):
         self.equivalence = equivalence
         self.device = device
 
+    # Raise when a release changes the predictions of saved forests. Importance
+    # cached by an earlier release no longer matches them and is dropped on load.
+    _PICKLE_VERSION = 1
+
+    def __getstate__(self):
+        """Mark the pickle with the version of its predictions."""
+        return {**super().__getstate__(), "_pickle_version": self._PICKLE_VERSION}
+
+    def __setstate__(self, state):
+        """Drop importance cached by a release that predicted differently."""
+        state = dict(state)
+        if state.pop("_pickle_version", None) != self._PICKLE_VERSION:
+            state.pop("_feature_importances_cache", None)
+        super().__setstate__(state)
+
     def fit(self, X, time=None, event=None, *, y=None):
         """Grow the forest on competing-risks training data.
 

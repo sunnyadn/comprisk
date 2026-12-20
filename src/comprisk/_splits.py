@@ -21,7 +21,9 @@ remains on the standard parent at-risk count ``nP(m) >= 2``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -212,19 +214,26 @@ def cause_specific_log_rank_statistic(
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
-    stat, _ = _weighted_log_rank(tb, left_mask, weights)
+    stat, _, _, nonzero = _weighted_log_rank(tb, left_mask, weights)
+    if nonzero is None and _exact_weighted_log_rank(tb, left_mask, weights) is None:
+        return 0.0
     return stat
+
+
+# Weights whose entries differ by at most this relative amount are treated as
+# the same weights, so [5, 1] and [1.5, 0.3] give the same splits.
+_SAME_WEIGHTS = 2.0**-40
 
 
 def _weighted_log_rank(
     tb: _TimeBinning, left_mask: np.ndarray, weights: np.ndarray
-) -> tuple[float, float]:
-    """Weighted cause-specific log-rank statistic and a bound on its rounding error.
+) -> tuple[float, float, float, bool | None]:
+    """Weighted cause-specific log-rank statistic with bounds for split selection.
 
-    The weights are scaled by a power of two, which is exact in binary, so
-    the statistic is bit-identical to the unscaled formula wherever that
-    formula does not overflow. A numerator within its rounding bound of zero
-    is zero: the causes cancel and the split has no evidence.
+    Returns ``(stat, lo, hi, nonzero)``. The exact statistic lies in
+    ``[lo, hi]``, and ``hi`` also covers a change of every weight by
+    ``_SAME_WEIGHTS``. ``nonzero`` is None when only `_exact_weighted_log_rank`
+    can tell whether the numerator is zero within that change.
     """
     eps = np.finfo(np.float64).eps
     # A cause with no variance contributes no contrast. An arbitrarily
@@ -235,23 +244,86 @@ def _weighted_log_rank(
         if var > 0 and weight != 0:
             parts.append((float(weight), num, var, magnitude))
     if not parts:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0, False
     weight, num, var, magnitude = (
         np.array(col, dtype=np.float64) for col in zip(*parts, strict=True)
     )
     weight = scale_by_power_of_two(weight)
+    if np.min(np.abs(weight)) < 2.0**-400:  # w * w may underflow
+        return 0.0, 0.0, math.inf, None
     terms = weight * num
     num_sum = _sum_sorted(terms.tolist())
     var_sum = _sum_sorted((weight * weight * var).tolist())
-    # Each cause's numerator sums n_times observed-minus-expected terms, then
-    # the weighted numerators are summed across causes.
-    n = tb.n_times + len(parts) + 2
-    num_err = n * eps * float(np.sum(np.abs(weight) * magnitude + np.abs(terms)))
-    if abs(num_sum) <= num_err:
-        return 0.0, 0.0
-    stat = num_sum * num_sum / var_sum
-    err = (2 * abs(num_sum) + num_err) * num_err / var_sum + 2 * n * eps * stat
-    return float(stat), float(err)
+    cancel = _sum_sorted(np.abs(terms).tolist())
+    # Rounding bounds: n operations per numerator term, relative for sums of
+    # positive terms. Twice the usual unit roundoff, to stay conservative.
+    n = tb.n_times + len(parts) + 16
+    num_err = n * eps * float(np.sum(np.abs(weight) * magnitude))
+    var_rel = n * eps
+    d = _SAME_WEIGHTS
+    slack = d * (cancel + num_err)
+    if abs(num_sum) - num_err > slack:
+        nonzero: bool | None = True
+    elif abs(num_sum) + num_err <= d * (cancel - num_err):
+        return 0.0, 0.0, 0.0, False
+    else:
+        nonzero = None
+    low = max(abs(num_sum) - num_err - slack, 0.0)
+    high = abs(num_sum) + num_err + slack
+    lo = low * low / (var_sum * (1 + var_rel) * (1 + d) ** 2)
+    hi = high * high / (var_sum * (1 - var_rel) * (1 - d) ** 2)
+    return float(num_sum * num_sum / var_sum), lo, hi, nonzero
+
+
+def _exact_weighted_log_rank(
+    tb: _TimeBinning, left_mask: np.ndarray, weights
+) -> tuple[Fraction, Fraction] | None:
+    """Exact statistic and its upper end under a ``_SAME_WEIGHTS`` change of
+    the weights, from the integer counts. None when the numerator is zero
+    within that change."""
+    left = left_mask[tb.order]
+    ar_all = reverse_cumsum(tb.n_total).astype(np.int64)
+    arl_all = reverse_cumsum(np.bincount(tb.inverse, weights=left, minlength=tb.n_times)).astype(
+        np.int64
+    )
+    num_sum = var_sum = cancel = Fraction(0)
+    for k, weight in enumerate(weights, start=1):
+        is_cause = tb.event_sorted == k
+        d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
+        d_left = np.bincount(tb.inverse, weights=is_cause & left, minlength=tb.n_times)
+        m = d > 0
+        rows = zip(
+            d[m].astype(np.int64).tolist(),
+            d_left[m].astype(np.int64).tolist(),
+            ar_all[m].tolist(),
+            arl_all[m].tolist(),
+            strict=True,
+        )
+        num, var = [], []
+        for dk, dl, ar, arl in rows:
+            num.append((dl * ar - dk * arl, ar))
+            if ar >= 2:
+                var.append((dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1)))
+        variance = _exact_sum(var)
+        if variance > 0 and weight != 0:
+            w = Fraction(float(weight))
+            term = w * _exact_sum(num)
+            num_sum += term
+            cancel += abs(term)
+            var_sum += w * w * variance
+    d = Fraction(_SAME_WEIGHTS)
+    if var_sum == 0 or abs(num_sum) <= d * cancel:
+        return None
+    high = abs(num_sum) + d * cancel
+    return num_sum * num_sum / var_sum, high * high / (var_sum * (1 - d) ** 2)
+
+
+def _exact_sum(fractions: list[tuple[int, int]]) -> Fraction:
+    """Sum of p/q over (p, q) pairs over one common denominator."""
+    if not fractions:
+        return Fraction(0)
+    common = math.lcm(*(q for _, q in fractions))
+    return Fraction(sum(p * (common // q) for p, q in fractions), common)
 
 
 def composite_log_rank_statistic(tb: _TimeBinning, left_mask: np.ndarray, n_causes: int) -> float:
@@ -308,8 +380,8 @@ def find_best_split(
     is the split criterion value at the chosen split.
 
     Tie-breaking: lower feature index wins, then lower threshold. With
-    ``cause_weights``, statistics within their rounding-error bounds of the
-    largest are ties.
+    ``cause_weights``, a split ties with the best one if a change of every
+    weight by ``_SAME_WEIGHTS`` lets it reach the best statistic.
     """
     if splitrule not in ("logrankCR", "logrank"):
         raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
@@ -328,7 +400,7 @@ def find_best_split(
     if weighted:
         if len(cause_weights) != n_causes:
             raise ValueError(f"len(weights)={len(cause_weights)} must equal n_causes={n_causes}")
-        candidates_seen: list[tuple[int, float, float, float]] = []
+        candidates_seen: list[tuple[int, float, float, float, float, bool | None]] = []
 
     def score(left_mask: np.ndarray) -> float:
         if splitrule == "logrankCR":
@@ -359,9 +431,9 @@ def find_best_split(
             if n_left < min_samples_leaf or n_right < min_samples_leaf:
                 continue
             if weighted:
-                stat, err = _weighted_log_rank(tb, left_mask, cause_weights)
-                if stat > 0.0:
-                    candidates_seen.append((feat, float(t), stat, err))
+                stat, lo, hi, nonzero = _weighted_log_rank(tb, left_mask, cause_weights)
+                if nonzero is not False:
+                    candidates_seen.append((feat, float(t), stat, lo, hi, nonzero))
                 continue
             stat = score(left_mask)
             if stat > best_stat:
@@ -370,14 +442,32 @@ def find_best_split(
                 best_threshold = float(t)
 
     if weighted and candidates_seen:
-        # Statistics within their rounding bounds of the largest one are tied:
-        # which of them is larger depends on how the weights are written
-        # (e.g. [5, 1] or [1.5, 0.3]). Ties go to the first candidate in scan
-        # order, as for an exact tie.
-        top = max(candidates_seen, key=lambda c: c[2])
-        for feat, t, stat, err in candidates_seen:
-            if stat >= top[2] - (err + top[3]):
-                best_feature, best_threshold, best_stat = feat, t, stat
-                break
+        best = _select_weighted(candidates_seen, X, tb, cause_weights)
+        if best is not None:
+            best_feature, best_threshold, best_stat = best
 
     return best_feature, best_threshold, best_stat
+
+
+def _select_weighted(candidates, X, tb, weights) -> tuple[int, float, float] | None:
+    """The split with the largest exact statistic, or the first in scan order
+    that reaches it when every weight may change by ``_SAME_WEIGHTS``.
+
+    Bounds from floating point settle the usual case. Candidates they cannot
+    separate are compared exactly, so the choice does not depend on the units
+    of the weights.
+    """
+    floor = max((c[3] for c in candidates if c[5]), default=0.0)
+    close = [c for c in candidates if c[4] >= floor]
+    if len(close) == 1 and close[0][5]:
+        return close[0][0], close[0][1], close[0][2]
+    exact = []
+    for feat, t, stat, *_ in close:
+        result = _exact_weighted_log_rank(tb, X[:, feat] <= t, weights)
+        if result is not None:
+            exact.append((feat, t, stat, *result))
+    if not exact:
+        return None
+    top = max(c[3] for c in exact)
+    feat, t, stat, *_ = next(c for c in exact if c[4] >= top)
+    return feat, t, stat

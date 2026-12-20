@@ -449,5 +449,44 @@ def test_masked_entries_are_rejected():
     fg.fit(x, t, e)
     with pytest.raises(ValueError, match="masked"):
         fg.predict_cumulative_incidence(np.ma.array(x[:2], mask=True), [2.0])
+    # Masked arrays inside a list lose their mask in a plain conversion.
+    for model in (fit, forest("default").fit(x, t, e)):
+        with pytest.raises(ValueError, match="masked"):
+            model.predict_cif([np.ma.array([3.0], mask=True)], [2.0])
     # A masked array with nothing masked is ordinary data.
     np.testing.assert_array_equal(fit.predict_cif(np.ma.array(x)), fit.predict_cif(x))
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5, 2.0**-60, 1e-7])
+def test_rescaled_weights_settle_near_zero_and_near_ties_the_same_way(scale):
+    # The weights differ from equal weights by far less than _SAME_WEIGHTS.
+    # The causes cancel exactly at equal weights, so no split is made.
+    a = 1 + 24 * 2.0**-52
+    x = np.array([0.0] * 2 + [1.0] * 5)[:, None]
+    fit = one_split(cause_weights=[a * scale, scale], max_features=None)
+    fit.fit(x, np.full(7, 4.0), [1, 1, 2, 2, 2, 2, 2])
+    assert fit.trees_[0].is_leaf
+    # Both features give 1.6 at equal weights, so the tie goes to feature 0.
+    a = 1 + 30 * 2.0**-52
+    x = np.array([[0, 1], [1, 0]] + [[1, 1]] * 4, dtype=float)
+    fit = one_split(cause_weights=[scale, a * scale], max_features=None)
+    fit.fit(x, [4.0] * 6, [1, 2, 0, 0, 0, 0])
+    assert fit.trees_[0].feature == 0
+    np.testing.assert_array_equal(fit.predict_cif(x[:2], [4])[:, 0, 0], [1, 0])
+
+
+@pytest.mark.parametrize("mode", ["default", "reference"])
+def test_importance_cached_by_an_earlier_release_is_dropped_on_load(mode):
+    x, t, e = two_groups()
+    fit = forest(mode).fit(x, t, e)
+    fit.compute_importance(x, cr.Surv.from_arrays(e, t), n_jobs=1, n_repeats=1, random_state=0)
+    again = pickle.loads(pickle.dumps(fit))
+    assert again.feature_importances_.equals(fit.feature_importances_)
+    # Files from 0.12.0 have no version mark, and their trees now predict
+    # with this release, so the importance they cached is stale.
+    state = fit.__getstate__()
+    del state["_pickle_version"]
+    old = cr.CompetingRiskForest.__new__(cr.CompetingRiskForest)
+    old.__setstate__(state)
+    with pytest.raises(AttributeError, match="compute_importance"):
+        _ = old.feature_importances_

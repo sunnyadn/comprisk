@@ -15,11 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (results can change)
 
-- With cause weights (`splitrule="logrank"`, reference mode), a forest
-  does not split when the weighted causes cancel to within rounding error.
-  Two candidate splits whose statistics agree to within rounding error are
-  a tie, and the forest keeps the first one it found, as for an exact tie.
-  Before, the units of the weights could change the selected split.
+- With cause weights (`splitrule="logrank"`, reference mode), the forest
+  treats weights that differ by less than 2^-40 (relative) as the same
+  weights. It does not split when the weighted causes cancel within such a
+  change of the weights. A candidate split ties with the best one when such
+  a change lets it reach the best statistic, and the forest keeps the first
+  of these it found. These decisions use exact rational arithmetic from the
+  counts, so the units of the weights, for example [5, 1] or [1.5, 0.3], do
+  not change the selected split.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
@@ -56,7 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Composite importance scales the cause weights before it adds them, so
   very large weights do not overflow.
 - Forests, regression models and the Aalen–Johansen estimator reject
-  NumPy masked entries in features, times and events.
+  NumPy masked entries in features, times and events, also when the masked
+  arrays are inside a list.
+- A forest pickled by an earlier version drops its cached importance on
+  load, because its predictions now come from this version.
 
 ## [0.12.0] — 2026-12-16
 

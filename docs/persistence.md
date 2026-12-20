@@ -37,7 +37,10 @@ persist via pickle instead.
 Standard pickling works as always and remains the right choice for
 sklearn-ecosystem plumbing (`joblib` caching, `GridSearchCV`, model
 registries that expect pickles). Old pickles from earlier comprisk versions
-load unchanged. The reverse is not checked: a pickle written by a newer
+load without an error. They predict with the current version, so fixes to the
+estimators can change their predictions, scores and importance. A forest
+pickled by an earlier version drops its cached `feature_importances_` on
+load; call `compute_importance` again. The reverse is not checked: a pickle written by a newer
 comprisk can load in an older one without an error and predict differently
 (a Fine-Gray model fitted by 0.12.0 on covariates far from zero predicts 0 or
 NaN cumulative incidence in 0.11.0). `.crm` files carry a format version,

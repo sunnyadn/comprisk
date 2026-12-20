@@ -65,8 +65,14 @@ def warn_if_feature_names_differ(estimator, X):
 
 def reject_masked(value, name: str) -> None:
     """NumPy treats masked entries as missing, but converting to a plain
-    array exposes the hidden values. Refuse them instead."""
-    if np.ma.is_masked(value):
+    array exposes the hidden values. Refuse them, also inside lists."""
+    if isinstance(value, np.ndarray) and not np.ma.isMaskedArray(value):
+        return
+    try:
+        masked = np.ma.is_masked(np.ma.asarray(value))
+    except (TypeError, ValueError):  # not array-like; the caller's conversion reports it
+        masked = False
+    if masked:
         raise ValueError(f"{name} contains masked (missing) entries")
 
 
