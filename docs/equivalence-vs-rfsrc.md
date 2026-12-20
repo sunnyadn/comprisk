@@ -50,10 +50,15 @@ output?
 
 | dataset    | `cross_p95_cif` at G cell | note |
 |------------|---------------------------|------|
-| pbc        | **0.0000**                | bit-identical |
+| pbc        | **0.0000**                | bit-identical in 0.12.0 (see below) |
 | hd         | **0.0000**                | bit-identical |
 | follic     | 0.0366                    | small-n tiebreak residual (~4pp) |
 | synthetic  | 0.5635                    | **stopping-rule semantic mismatch** (see below); not a kernel gap |
+
+From the release after 0.12.0, a cumulative incidence is exactly 1 when
+the counts show that one cause removed every subject at risk. At this cell
+on pbc, this changes 1,206 of 111,760 values, from 1 plus or minus at most
+2 units in the last place to exactly 1. On hd, no value changes.
 
 On pbc and hd this proves the underlying log-rank computation, split
 selection given identical candidates, tree construction given
