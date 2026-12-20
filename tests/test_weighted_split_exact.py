@@ -124,8 +124,9 @@ def test_weighted_split_matches_exact_oracle_for_any_weights(d, weights):
 
 
 def test_statistic_is_exact_for_weights_far_apart():
-    # 2^-450 squared underflows in floating point. The statistic is then
-    # computed exactly, and is the cause 1 statistic to rounding.
+    # A weight below 2^-400 sends the statistic to the exact computation,
+    # because its square times a small variance can underflow. The result is
+    # the cause 1 statistic to rounding.
     time = np.array([2, 2, 6, 2, 2, 6] + [6] * 6, dtype=float)
     event = np.array([1, 1, 0, 2, 2, 0] + [0] * 6)
     left = np.arange(12) % 3 == 0

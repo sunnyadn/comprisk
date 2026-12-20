@@ -478,8 +478,14 @@ def test_weights_that_differ_slightly_are_not_a_tie(unit):
     fit = one_split(cause_weights=[unit * a, unit], max_features=None).fit(x, t, e)
     assert fit.trees_[0].feature == 1
     np.testing.assert_allclose(fit.predict_cif(x[[1, 4]], [2])[:, 0, 0], [2 / 3, 0])
-    # Weights 1 + 2^-39 and 1 do not cancel, so the causes give a split.
-    fit = one_split(cause_weights=[unit * (1 + 2.0**-39), unit]).fit(x[:6, :1], t[:6], e[:6])
+    # One cause 1 event on the left and one cause 2 event on the right at the
+    # same time: equal weights cancel exactly, and weights 1 + 2^-39 and 1
+    # do not, so only they give a split.
+    xc = np.repeat([0.0, 1.0], 3)[:, None]
+    tc = [2.0, 6, 6, 2, 6, 6]
+    ec = [1, 0, 0, 2, 0, 0]
+    assert one_split(cause_weights=[unit, unit]).fit(xc, tc, ec).trees_[0].is_leaf
+    fit = one_split(cause_weights=[unit * (1 + 2.0**-39), unit]).fit(xc, tc, ec)
     assert not fit.trees_[0].is_leaf
 
 
