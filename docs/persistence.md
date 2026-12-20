@@ -46,7 +46,10 @@ comprisk can load in an older one without an error and predict differently
 NaN cumulative incidence in 0.11.0). `.crm` files carry a format version,
 and an older comprisk refuses one it cannot read (0.11.0 refuses every
 Fine-Gray model fitted by 0.12.0), so use `.crm` to move models between
-comprisk versions.
+comprisk versions. A `.crm` file keeps the trees and their counts, not the
+predictions. A forest predicts with the comprisk version that loads it. For
+example, a forest saved by this version and loaded by 0.12.0 computes its
+cumulative incidence with the 0.12.0 estimators.
 
 Models saved by 0.11.0 load in 0.12.0 without a warning and predict the
 values 0.11.0 does on the same machine and numpy build (float64 `exp` can

@@ -63,11 +63,11 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    as_array,
     check_finite_X,
     prediction_indices,
     recode_censoring,
     record_feature_names,
-    reject_masked,
     validate_predict_X,
 )
 
@@ -1528,8 +1528,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         """
         _separation_check(self)
         names_from = X
-        reject_masked(X, "X")
-        X = np.asarray(X, dtype=np.float64)
+        X = as_array(X, "X", np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
         check_finite_X(X)
@@ -1543,7 +1542,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if cengroup is None:
             cengroup_arr = np.zeros(n, dtype=np.int64)
         else:
-            cengroup_arr = np.asarray(cengroup)  # any labels; strata by np.unique
+            cengroup_arr = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
             if cengroup_arr.shape[0] != n:
                 raise ValueError("cengroup length must match X")
 
@@ -1724,7 +1723,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         this returns ``C @ var_ @ C.T``. NaN where ``var_`` is NaN.
         """
         check_is_fitted(self, "coef_")
-        C = np.asarray(contrast, dtype=np.float64)
+        C = as_array(contrast, "contrast", np.float64)
         one = C.ndim == 1
         C = np.atleast_2d(C)
         if C.ndim != 2 or C.shape[1] != self.coef_.shape[0]:

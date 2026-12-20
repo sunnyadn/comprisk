@@ -63,15 +63,30 @@ def warn_if_feature_names_differ(estimator, X):
     )
 
 
-def reject_masked(value, name: str) -> None:
-    """NumPy treats masked entries as missing, but converting to a plain
-    array exposes the hidden values. Refuse them, also inside lists."""
+def as_array(value, name: str, dtype=None) -> np.ndarray:
+    """Convert a user input to an ndarray, refusing NumPy masked entries.
+
+    NumPy treats masked entries as missing, but converting to a plain array
+    exposes the hidden values. Every public input goes through this function,
+    so that no entry point converts first and checks later.
+    """
+    _reject_masked(value, name)
+    return np.asarray(value, dtype=dtype)
+
+
+def _reject_masked(value, name: str) -> None:
+    """Refuse masked entries, also inside lists."""
     if isinstance(value, np.ndarray) and not np.ma.isMaskedArray(value):
         return
     try:
-        masked = np.ma.is_masked(np.ma.asarray(value))
+        mask = np.ma.getmask(np.ma.asarray(value))
     except (TypeError, ValueError):  # not array-like; the caller's conversion reports it
-        masked = False
+        return
+    if mask is np.ma.nomask:
+        return
+    # A structured array has one mask per field.
+    fields = mask.dtype.names or ()
+    masked = any(mask[f].any() for f in fields) if fields else mask.any()
     if masked:
         raise ValueError(f"{name} contains masked (missing) entries")
 
@@ -85,8 +100,7 @@ def validate_predict_X(estimator, X):
     this one function.
     """
     warn_if_feature_names_differ(estimator, X)
-    reject_masked(X, "X")
-    X = np.asarray(X, dtype=np.float64)
+    X = as_array(X, "X", np.float64)
     if X.ndim != 2:
         raise ValueError(f"X must be 2-D; got ndim={X.ndim}")
     if X.shape[1] != estimator.n_features_in_:
@@ -105,8 +119,7 @@ def validate_forest_X(estimator, X):
 
 def prediction_indices(grid, times):
     """Last jump at or before each query, or -1 before the first jump."""
-    reject_masked(times, "Prediction times")
-    query = np.asarray(times, dtype=np.float64)
+    query = as_array(times, "Prediction times", np.float64)
     if np.isnan(query).any():
         raise ValueError("Prediction times must not contain NaN")
     return np.searchsorted(grid, query, side="right") - 1
@@ -127,8 +140,7 @@ def _scalar_code(value, name):
 
 def check_time(time) -> np.ndarray:
     """Return ``time`` as a 1-D float64 array of finite, non-negative values."""
-    reject_masked(time, "time")
-    time = np.asarray(time, dtype=np.float64)
+    time = as_array(time, "time", np.float64)
     if time.ndim != 1:
         raise ValueError(f"time must be 1-D; got ndim={time.ndim}")
     if not np.all(np.isfinite(time)):
@@ -150,8 +162,7 @@ def check_event_codes(event, cencode: int = 0) -> np.ndarray:
     on a frame of mixed types) is checked element by element, the same way.
     """
     cencode = _scalar_code(cencode, "cencode")
-    reject_masked(event, "event")
-    event_raw = np.asarray(event)
+    event_raw = as_array(event, "event")
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
     if event_raw.dtype.kind == "f" and isinstance(event, (list, tuple)):
@@ -316,8 +327,7 @@ def check_inputs(X, time, event):
     event : ndarray, int64, shape (n_samples,)
     n_causes : int
     """
-    reject_masked(X, "X")
-    X = np.asarray(X, dtype=np.float64)
+    X = as_array(X, "X", np.float64)
     time, event = check_time_event(time, event)
 
     if X.ndim != 2:

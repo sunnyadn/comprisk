@@ -27,11 +27,11 @@ from comprisk._sklearn_compat import (
 from comprisk._time_grid import coarsen_time_grid, fit_time_grid
 from comprisk._tree import build_tree, predict_tree, predict_tree_chf
 from comprisk._validation import (
+    as_array,
     check_inputs,
     check_time_event,
     prediction_indices,
     record_feature_names,
-    reject_masked,
     validate_forest_X,
 )
 from comprisk.metrics import concordance_index_cr
@@ -353,7 +353,7 @@ class CompetingRiskForest(BaseEstimator):
         max_features = self._resolve_max_features(self.n_features_in_)
 
         if self.cause_weights is not None:
-            cw = np.asarray(self.cause_weights, dtype=np.float64)
+            cw = as_array(self.cause_weights, "cause_weights", np.float64)
             if cw.ndim != 1 or len(cw) != n_causes:
                 raise ValueError(
                     f"cause_weights must be a 1-D vector of length n_causes={n_causes}; "
@@ -772,11 +772,10 @@ class CompetingRiskForest(BaseEstimator):
         interpolate (linear indexing commutes with summation).
         """
         X_input, predict_fn = self._prepare_predict_inputs(X, ref_predict_fn, hist_predict_fn)
-        reject_masked(times, "Prediction times")
         project = (
             (lambda arr: arr)
             if times is None
-            else self._make_time_projection(np.asarray(times, dtype=np.float64))
+            else self._make_time_projection(as_array(times, "Prediction times", np.float64))
         )
         return self._ensemble_mean(X_input, predict_fn, project)
 
@@ -1057,7 +1056,7 @@ class CompetingRiskForest(BaseEstimator):
             raise ValueError("X_eval is None but y_eval is not; pass both or neither.")
         if y_eval is None:
             raise ValueError("y_eval is None but X_eval is not; pass both or neither.")
-        y_arr = np.asarray(y_eval)
+        y_arr = as_array(y_eval, "y_eval")
         if not is_structured_survival_y(y_arr):
             raise TypeError(
                 "y_eval must be a structured array with 'time' and 'event' fields; "
@@ -1067,7 +1066,7 @@ class CompetingRiskForest(BaseEstimator):
         feature_names = self._importance_feature_names()
         df = _compute_importance_impl(
             self,
-            np.asarray(X_eval, dtype=np.float64),
+            as_array(X_eval, "X_eval", np.float64),
             y_arr,
             feature_names=feature_names,
             causes=resolved_causes,

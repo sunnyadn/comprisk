@@ -1,6 +1,7 @@
 """Invariants of the public prediction, scoring and archive interfaces."""
 
 import pickle
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -362,11 +363,14 @@ def test_weighted_numerators_that_cancel_give_no_split(weights, sign):
 @pytest.mark.parametrize("unit", [1.0, 0.3, 0.1, 0.7, 1.3, 2.9, 0.07, 1e-3, 7e-5, 13.0])
 def test_decimal_weight_units_keep_the_tie_rule(unit):
     # Both features give the statistic 55/107 at weights 5:1. A tie goes to
-    # the lower feature index, whatever the units of the weights.
+    # the lower feature index, whatever the units of the weights. The weights
+    # are written as decimals, for example [0.35, 0.07]. In floating point,
+    # 5 * 0.07 is 0.35000000000000003, which are other weights.
     x = np.array([[0, 0], [1, 0]] + [[0, 1]] * 5 + [[1, 0]] * 4 + [[1, 1]], dtype=float)
     t = [3.0] * 7 + [8.0] * 5
     e = [1, 1] + [2] * 5 + [0] * 5
-    fit = one_split(cause_weights=[5 * unit, unit], max_features=None).fit(x, t, e)
+    weights = [float(5 * Decimal(repr(unit))), unit]
+    fit = one_split(cause_weights=weights, max_features=None).fit(x, t, e)
     assert fit.trees_[0].feature == 0
 
 
@@ -457,22 +461,23 @@ def test_masked_entries_are_rejected():
     np.testing.assert_array_equal(fit.predict_cif(np.ma.array(x)), fit.predict_cif(x))
 
 
-@pytest.mark.parametrize("scale", [1.0, 1.5, 2.0**-60, 1e-7])
-def test_rescaled_weights_settle_near_zero_and_near_ties_the_same_way(scale):
-    # The weights differ from equal weights by far less than _SAME_WEIGHTS.
-    # The causes cancel exactly at equal weights, so no split is made.
-    a = 1 + 24 * 2.0**-52
-    x = np.array([0.0] * 2 + [1.0] * 5)[:, None]
-    fit = one_split(cause_weights=[a * scale, scale], max_features=None)
-    fit.fit(x, np.full(7, 4.0), [1, 1, 2, 2, 2, 2, 2])
-    assert fit.trees_[0].is_leaf
-    # Both features give 1.6 at equal weights, so the tie goes to feature 0.
-    a = 1 + 30 * 2.0**-52
-    x = np.array([[0, 1], [1, 0]] + [[1, 1]] * 4, dtype=float)
-    fit = one_split(cause_weights=[scale, a * scale], max_features=None)
-    fit.fit(x, [4.0] * 6, [1, 2, 0, 0, 0, 0])
-    assert fit.trees_[0].feature == 0
-    np.testing.assert_array_equal(fit.predict_cif(x[:2], [4])[:, 0, 0], [1, 0])
+@pytest.mark.parametrize("unit", [1.0, 0.6, 0.7, 1.5, 2.0**-30, 3e-170, 7e200])
+def test_weights_that_differ_slightly_are_not_a_tie(unit):
+    # The two weights differ by a relative 4 * 2^-40. Feature 1 is then
+    # strictly better, so it must win in any units, also with weights this
+    # close to each other.
+    x = np.ones((12, 2))
+    x[[0, 3, 4], 0] = 0
+    x[[0, 1, 3], 1] = 0
+    t = [2.0, 2, 6, 2, 2, 6] + [6.0] * 6
+    e = [1, 1, 0, 2, 2, 0] + [0] * 6
+    a = 1 + 4 * 2.0**-40
+    fit = one_split(cause_weights=[unit * a, unit], max_features=None).fit(x, t, e)
+    assert fit.trees_[0].feature == 1
+    np.testing.assert_allclose(fit.predict_cif(x[[1, 4]], [2])[:, 0, 0], [2 / 3, 0])
+    # Weights 1 + 2^-39 and 1 do not cancel, so the causes give a split.
+    fit = one_split(cause_weights=[unit * (1 + 2.0**-39), unit]).fit(x[:6, :1], t[:6], e[:6])
+    assert not fit.trees_[0].is_leaf
 
 
 @pytest.mark.parametrize("mode", ["default", "reference"])
@@ -490,3 +495,50 @@ def test_importance_cached_by_an_earlier_release_is_dropped_on_load(mode):
     old.__setstate__(state)
     with pytest.raises(AttributeError, match="compute_importance"):
         _ = old.feature_importances_
+
+
+def test_every_public_input_rejects_masked_entries():
+    x, t, e = two_groups()
+    me = np.ma.array(e, mask=np.arange(8) < 2)
+    mt = np.ma.array([1.0, 2.0, 6.0], mask=[0, 1, 0])
+    ym = np.ma.array(cr.Surv.from_arrays(e, t))
+    ym["event"].mask[:2] = True
+    aj = cr.CumulativeIncidence().fit(t, e)
+    fit = forest("reference").fit(x, t, e)
+    p = np.full((8, 2), 0.5)
+    calls = {
+        "Surv": lambda: cr.Surv.from_arrays(me, t),
+        "structured y": lambda: forest("reference").fit(x, y=ym),
+        "CIFCurve.evaluate": lambda: aj.curves_[None, 1].evaluate(mt),
+        "group": lambda: cr.CumulativeIncidence().fit(t, e, group=np.ma.array(e, mask=True)),
+        "cause_weights": lambda: one_split(cause_weights=np.ma.array([1.0, 1.0], mask=[1, 0])).fit(
+            x, t, e
+        ),
+        "importance y": lambda: fit.compute_importance(x, ym, n_jobs=1, n_repeats=1),
+        "score predictions": lambda: cr.score_cr(
+            {"m": np.ma.array(p, mask=True)}, t, e, [2.0, 3.0], n_jobs=1
+        ),
+        "calibration times": lambda: cr.score_cr(
+            {"m": p}, t, e, [2.0, 3.0], n_jobs=1, calibration_at=np.ma.array([2.0], mask=True)
+        ),
+        "concordance": lambda: cr.concordance_index_cr(e, t, np.ma.array(t, mask=t > 5)),
+        "gray_test": lambda: cr.gray_test(t, e, np.ma.array(e, mask=True)),
+        "cengroup": lambda: cr.FineGrayRegression().fit(
+            x, t, e, cengroup=np.ma.array(e, mask=True)
+        ),
+    }
+    for name, call in calls.items():
+        with pytest.raises(ValueError, match="masked"):
+            call()
+            pytest.fail(name)
+
+
+def test_risk_integration_does_not_depend_on_memory_layout():
+    from comprisk._importance import _left_riemann
+
+    rng = np.random.default_rng(0)
+    grid = np.cumsum(rng.random(200))
+    values = rng.random((7, 200))
+    expected = np.array([_left_riemann(row, grid) for row in values])
+    for layout in (values, np.asfortranarray(values), values[::-1][::-1], values.T.copy().T):
+        np.testing.assert_array_equal(_left_riemann(layout, grid), expected)

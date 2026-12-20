@@ -30,10 +30,10 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    as_array,
     check_finite_X,
     recode_censoring,
     record_feature_names,
-    reject_masked,
     validate_predict_X,
 )
 from comprisk.fine_gray import (
@@ -200,8 +200,7 @@ class CauseSpecificCox(ConcordanceScoreMixin, BaseEstimator):
         """
         _separation_check(self)
         names_from = X
-        reject_masked(X, "X")
-        X = np.asarray(X, dtype=np.float64)
+        X = as_array(X, "X", np.float64)
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {X.shape}")
         check_finite_X(X)

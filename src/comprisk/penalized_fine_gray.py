@@ -97,10 +97,10 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
+    as_array,
     check_finite_X,
     recode_censoring,
     record_feature_names,
-    reject_masked,
     validate_predict_X,
 )
 from comprisk.fine_gray import (
@@ -3066,7 +3066,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     def _explicit_lambdas(self) -> np.ndarray:
         """``lambdas`` as a descending float64 grid: a non-empty 1-D array of
         finite, non-negative values."""
-        lambdas = np.asarray(self.lambdas, dtype=np.float64)
+        lambdas = as_array(self.lambdas, "lambdas", np.float64)
         if lambdas.ndim != 1:
             raise ValueError(f"lambdas must be a 1-D array; got shape {lambdas.shape}")
         if lambdas.size < 1:
@@ -3086,8 +3086,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Returns ``(x, ctx)``: the design as floats and its
         :class:`RiskSetContext` (internal event coding, censoring = 0).
         """
-        reject_masked(x, "X")
-        x = np.asarray(x, dtype=np.float64)
+        x = as_array(x, "X", np.float64)
         if x.ndim != 2:
             raise ValueError(f"X must be 2-D; got shape {x.shape}")
         check_finite_X(x)
@@ -3099,7 +3098,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if cengroup is None:
             cengroup_arr = np.zeros(n, dtype=np.int64)
         else:
-            cengroup_arr = np.asarray(cengroup)  # any labels; strata by np.unique
+            cengroup_arr = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
             if cengroup_arr.shape[0] != n:
                 raise ValueError("cengroup length must match X")
 
@@ -3738,7 +3737,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         rng.shuffle(fold_of)
 
         n_lambda = lambdas.shape[0]
-        cengroup_arr = None if cengroup is None else np.asarray(cengroup)
+        cengroup_arr = None if cengroup is None else as_array(cengroup, "cengroup")
         template = clone(self).set_params(lambdas=lambdas, cv=None)
         cause_rows = ctx_full.is_cause
         # A model can be fitted only with cause-of-interest events in the

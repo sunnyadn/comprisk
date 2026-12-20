@@ -215,14 +215,25 @@ def cause_specific_log_rank_statistic(
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
     stat, _, _, nonzero = _weighted_log_rank(tb, left_mask, weights)
-    if nonzero is None and _exact_weighted_log_rank(tb, left_mask, weights) is None:
-        return 0.0
-    return stat
+    if nonzero:
+        return stat
+    exact = _exact_weighted_log_rank(tb, left_mask, weights)
+    return 0.0 if exact is None else float(exact)
 
 
-# Weights whose entries differ by at most this relative amount are treated as
-# the same weights, so [5, 1] and [1.5, 0.3] give the same splits.
-_SAME_WEIGHTS = 2.0**-40
+def _decimal_weight(weight) -> Fraction:
+    """The shortest decimal that rounds to ``weight``, as an exact fraction.
+
+    This is the value the user wrote: 0.3 is read as 3/10, not as the binary
+    number nearest to it. So [5, 1] and [1.5, 0.3] are the same weights, and
+    0.1 + 0.2 - 0.3 is zero.
+    """
+    return Fraction(repr(float(weight)))
+
+
+# A float and the shortest decimal that rounds to it differ by at most half
+# a unit in the last place, which is at most this relative amount.
+_DECIMAL_GAP = 2.0**-52
 
 
 def _weighted_log_rank(
@@ -230,10 +241,10 @@ def _weighted_log_rank(
 ) -> tuple[float, float, float, bool | None]:
     """Weighted cause-specific log-rank statistic with bounds for split selection.
 
-    Returns ``(stat, lo, hi, nonzero)``. The exact statistic lies in
-    ``[lo, hi]``, and ``hi`` also covers a change of every weight by
-    ``_SAME_WEIGHTS``. ``nonzero`` is None when only `_exact_weighted_log_rank`
-    can tell whether the numerator is zero within that change.
+    Returns ``(stat, lo, hi, nonzero)``. The statistic for the decimal
+    weights (see `_decimal_weight`) lies in ``[lo, hi]``. ``nonzero`` is True
+    when its numerator is certainly not zero, and None when only
+    `_exact_weighted_log_rank` can tell.
     """
     eps = np.finfo(np.float64).eps
     # A cause with no variance contributes no contrast. An arbitrarily
@@ -260,14 +271,9 @@ def _weighted_log_rank(
     n = tb.n_times + len(parts) + 16
     num_err = n * eps * float(np.sum(np.abs(weight) * magnitude))
     var_rel = n * eps
-    d = _SAME_WEIGHTS
+    d = _DECIMAL_GAP
     slack = d * (cancel + num_err)
-    if abs(num_sum) - num_err > slack:
-        nonzero: bool | None = True
-    elif abs(num_sum) + num_err <= d * (cancel - num_err):
-        return 0.0, 0.0, 0.0, False
-    else:
-        nonzero = None
+    nonzero = True if abs(num_sum) - num_err > slack else None
     low = max(abs(num_sum) - num_err - slack, 0.0)
     high = abs(num_sum) + num_err + slack
     lo = low * low / (var_sum * (1 + var_rel) * (1 + d) ** 2)
@@ -275,18 +281,15 @@ def _weighted_log_rank(
     return float(num_sum * num_sum / var_sum), lo, hi, nonzero
 
 
-def _exact_weighted_log_rank(
-    tb: _TimeBinning, left_mask: np.ndarray, weights
-) -> tuple[Fraction, Fraction] | None:
-    """Exact statistic and its upper end under a ``_SAME_WEIGHTS`` change of
-    the weights, from the integer counts. None when the numerator is zero
-    within that change."""
+def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -> Fraction | None:
+    """Exact statistic for the decimal weights, from the integer counts.
+    None when the numerator is zero."""
     left = left_mask[tb.order]
     ar_all = reverse_cumsum(tb.n_total).astype(np.int64)
     arl_all = reverse_cumsum(np.bincount(tb.inverse, weights=left, minlength=tb.n_times)).astype(
         np.int64
     )
-    num_sum = var_sum = cancel = Fraction(0)
+    num_sum = var_sum = Fraction(0)
     for k, weight in enumerate(weights, start=1):
         is_cause = tb.event_sorted == k
         d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
@@ -306,16 +309,12 @@ def _exact_weighted_log_rank(
                 var.append((dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1)))
         variance = _exact_sum(var)
         if variance > 0 and weight != 0:
-            w = Fraction(float(weight))
-            term = w * _exact_sum(num)
-            num_sum += term
-            cancel += abs(term)
+            w = _decimal_weight(weight)
+            num_sum += w * _exact_sum(num)
             var_sum += w * w * variance
-    d = Fraction(_SAME_WEIGHTS)
-    if var_sum == 0 or abs(num_sum) <= d * cancel:
+    if var_sum == 0 or num_sum == 0:
         return None
-    high = abs(num_sum) + d * cancel
-    return num_sum * num_sum / var_sum, high * high / (var_sum * (1 - d) ** 2)
+    return num_sum * num_sum / var_sum
 
 
 def _exact_sum(fractions: list[tuple[int, int]]) -> Fraction:
@@ -380,8 +379,9 @@ def find_best_split(
     is the split criterion value at the chosen split.
 
     Tie-breaking: lower feature index wins, then lower threshold. With
-    ``cause_weights``, a split ties with the best one if a change of every
-    weight by ``_SAME_WEIGHTS`` lets it reach the best statistic.
+    ``cause_weights``, each weight is read as the shortest decimal that
+    rounds to it, and statistics are compared exactly, so the choice does
+    not depend on the units of the weights.
     """
     if splitrule not in ("logrankCR", "logrank"):
         raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
@@ -450,24 +450,22 @@ def find_best_split(
 
 
 def _select_weighted(candidates, X, tb, weights) -> tuple[int, float, float] | None:
-    """The split with the largest exact statistic, or the first in scan order
-    that reaches it when every weight may change by ``_SAME_WEIGHTS``.
+    """The first split in scan order with the largest exact statistic.
 
     Bounds from floating point settle the usual case. Candidates they cannot
-    separate are compared exactly, so the choice does not depend on the units
-    of the weights.
+    separate are compared exactly.
     """
     floor = max((c[3] for c in candidates if c[5]), default=0.0)
     close = [c for c in candidates if c[4] >= floor]
     if len(close) == 1 and close[0][5]:
         return close[0][0], close[0][1], close[0][2]
     exact = []
-    for feat, t, stat, *_ in close:
+    for feat, t, *_ in close:
         result = _exact_weighted_log_rank(tb, X[:, feat] <= t, weights)
         if result is not None:
-            exact.append((feat, t, stat, *result))
+            exact.append((feat, t, result))
     if not exact:
         return None
-    top = max(c[3] for c in exact)
-    feat, t, stat, *_ = next(c for c in exact if c[4] >= top)
-    return feat, t, stat
+    top = max(c[2] for c in exact)
+    feat, t, _ = next(c for c in exact if c[2] == top)
+    return feat, t, float(top)

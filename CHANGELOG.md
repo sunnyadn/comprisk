@@ -16,13 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (results can change)
 
 - With cause weights (`splitrule="logrank"`, reference mode), the forest
-  treats weights that differ by less than 2^-40 (relative) as the same
-  weights. It does not split when the weighted causes cancel within such a
-  change of the weights. A candidate split ties with the best one when such
-  a change lets it reach the best statistic, and the forest keeps the first
-  of these it found. These decisions use exact rational arithmetic from the
-  counts, so the units of the weights, for example [5, 1] or [1.5, 0.3], do
-  not change the selected split.
+  reads each weight as the shortest decimal that gives the same float, for
+  example 0.3 as 3/10. It compares candidate splits on exact values from
+  the counts. It does not split when the weighted causes cancel exactly,
+  for example with weights [0.1, 0.2, 0.3]. When two splits have the same
+  statistic, it keeps the first one it found. So weights written in other
+  units, for example [5, 1] or [1.5, 0.3], select the same split. Weights
+  that come from floating-point arithmetic can be other decimals. For
+  example, 5 * 0.07 is 0.35000000000000003, not 0.35.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
@@ -41,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Forests, Fine–Gray models and the Aalen–Johansen estimator reject NaN
   query times.
 - Forests integrate each curve in the same order for single rows and
-  batches. This keeps batch size from changing ties in permutation importance.
+  batches, in any memory layout. This keeps batch size from changing ties in permutation importance.
   The endpoint is the last time on the fitted grid.
 - Regression models preserve distinct integer event codes when they
   recode censoring. Censoring codes must be finite integers in the signed
@@ -58,9 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored counts.
 - Composite importance scales the cause weights before it adds them, so
   very large weights do not overflow.
-- Forests, regression models and the Aalen–Johansen estimator reject
-  NumPy masked entries in features, times and events, also when the masked
-  arrays are inside a list.
+- Estimators and evaluation functions reject NumPy masked entries in
+  features, times, events, groups, cause weights and predicted
+  probabilities. This includes structured outcome arrays and masked arrays
+  inside a list. All these inputs go through one conversion function.
 - A forest pickled by an earlier version drops its cached importance on
   load, because its predictions now come from this version.
 

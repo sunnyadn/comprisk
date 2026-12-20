@@ -33,7 +33,7 @@ import numpy as np
 from scipy.stats import beta, norm
 
 from comprisk._estimators import _finish_cif
-from comprisk._validation import check_time_event, prediction_indices, reject_masked
+from comprisk._validation import as_array, check_time_event, prediction_indices
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -82,7 +82,7 @@ class CIFCurve:
             Pointwise variance at the query times, with the same step
             convention.
         """
-        t = np.asarray(t, dtype=np.float64)
+        t = as_array(t, "Prediction times", np.float64)
         idx = prediction_indices(self.times, t)
         if self.times.size == 0:
             cif_out, var_out = np.zeros_like(t), np.zeros_like(t)
@@ -332,7 +332,7 @@ class CumulativeIncidence:
             group_arr: np.ndarray | None = None
             group_keys: list = [None]
         else:
-            group_arr = np.asarray(group)
+            group_arr = as_array(group, "group")
             group_keys = sorted({g.item() if hasattr(g, "item") else g for g in group_arr})
 
         curves: dict[tuple, CIFCurve] = {}
@@ -371,8 +371,7 @@ class CumulativeIncidence:
         if not hasattr(self, "curves_"):
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
 
-        reject_masked(t, "Prediction times")
-        t_arr = np.asarray(t, dtype=np.float64)
+        t_arr = as_array(t, "Prediction times", np.float64)
         keys = sorted(self.curves_.keys(), key=lambda gk: (str(gk[0]), gk[1]))
         self._timepoints_keys_ = keys
 

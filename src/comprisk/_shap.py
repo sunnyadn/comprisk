@@ -26,7 +26,7 @@ from comprisk._binning import apply_bins
 from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
 from comprisk._tree_flat import FlatTree, flatten_tree
-from comprisk._validation import prediction_indices, reject_masked, validate_forest_X
+from comprisk._validation import as_array, prediction_indices, validate_forest_X
 
 # ---------------------------------------------------------------------------
 # Tree representation helpers (cover counts, flattening)
@@ -189,8 +189,7 @@ def shap_values(
         times_out = forest.unique_times_
         time_projection = None
     else:
-        reject_masked(times, "Prediction times")
-        times_out = np.asarray(times, dtype=np.float64)
+        times_out = as_array(times, "Prediction times", np.float64)
         time_projection = _make_time_projection(forest.unique_times_, times_out)
     n_times_out = len(times_out)
     n_causes = forest.n_causes_

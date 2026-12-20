@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from comprisk._validation import check_cause, check_time_event
+from comprisk._validation import as_array, check_cause, check_time_event
 from comprisk.cumulative_incidence import CI_METHODS, _cif_interval
 from comprisk.metrics import _ghat_at, _ghat_minus, _km_censoring_cr
 
@@ -349,7 +349,7 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
     ``(n_test, n_eval_times)`` matrix.
     """
     test_time, test_event = check_time_event(test_time, test_event)
-    eval_times = np.asarray(eval_times, dtype=float)
+    eval_times = as_array(eval_times, "eval_times", float)
     n, T = test_time.size, eval_times.size
     if eval_times.ndim != 1 or T == 0:
         raise ValueError("eval_times must be non-empty and one-dimensional")
@@ -369,7 +369,7 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
         )
     arrays = {}
     for name, arr in predictions.items():
-        probs = np.asarray(arr, dtype=float)
+        probs = as_array(arr, f"predictions[{name!r}]", float)
         if probs.shape != (n, T):
             raise ValueError(f"predictions[{name!r}] shape {probs.shape} != expected ({n}, {T})")
         if not np.all(np.isfinite(probs)):
@@ -500,7 +500,7 @@ def calibration_cr(
 
 def _calibration_columns(grid, times):
     """Prefer exact matches. Accept one rounding step only if unambiguous."""
-    requested = np.asarray(times, dtype=float)
+    requested = as_array(times, "calibration_at", float)
     if requested.ndim != 1 or not requested.size or not np.isfinite(requested).all():
         raise ValueError("calibration_at must be non-empty, finite and one-dimensional")
     pos = np.searchsorted(grid, requested)

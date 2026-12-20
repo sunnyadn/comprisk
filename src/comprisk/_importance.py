@@ -208,9 +208,11 @@ def _left_riemann(arr: np.ndarray, time_grid: np.ndarray) -> np.ndarray:
     dt = np.diff(time_grid)
     if dt.size == 0:
         return arr[..., 0]
-    # Use the same reduction for a single row and a batch. A matrix-vector
-    # product can otherwise break a tie when the batch size changes.
-    return np.einsum("...i,i->...", arr[..., :-1], dt, optimize=False)
+    # Use the same reduction for a single row and a batch, in any memory
+    # layout. A matrix-vector product can otherwise break a tie when the
+    # batch size changes, and einsum sums other layouts in another order.
+    values = np.ascontiguousarray(arr[..., :-1])
+    return np.einsum("...i,i->...", values, dt, optimize=False)
 
 
 def _integrated_cif(cif: np.ndarray, cause: int, time_grid: np.ndarray) -> np.ndarray:

@@ -21,6 +21,7 @@ import numpy as np
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._validation import (
+    as_array,
     check_int64_range,
     check_time_event,
     recode_censoring,
@@ -74,8 +75,8 @@ class Surv:
             Fields ``(name_event, name_time)``, dtypes ``int64`` and
             ``float64``.
         """
-        event_arr = np.asarray(event)
-        time_arr = np.asarray(time, dtype=np.float64)
+        event_arr = as_array(event, "event")
+        time_arr = as_array(time, "time", np.float64)
         if event_arr.ndim != 1 or time_arr.ndim != 1:
             raise ValueError("event and time must be 1-D arrays")
         if len(event_arr) != len(time_arr):
@@ -125,7 +126,7 @@ def unpack_structured_y(y) -> tuple[np.ndarray, np.ndarray]:
             "Build it via comprisk.Surv.from_arrays(event=..., time=...) or "
             "use the legacy three-argument form fit(X, time, event)."
         )
-    return np.asarray(y["time"]), np.asarray(y["event"])
+    return as_array(y["time"], "time"), as_array(y["event"], "event")
 
 
 def resolve_time_event(time, event, y=None, cencode: int = 0) -> tuple[np.ndarray, np.ndarray]:
