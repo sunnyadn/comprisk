@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
+- `predict_risk` with `kind="integrated_cif"` (the default),
+  `predict_oob_risk`, `score`, `oob_score` and permutation importance
+  integrate each leaf's cumulative incidence
+  exactly from the counts and round once. Before, two leaves with the same
+  integrated risk could differ in the last place, for example 0.6 and
+  0.6000000000000001, so tied subjects were ranked apart and the C-index
+  and importance changed. Trees saved without counts use the old sum.
 
 - `cause_weights` must be non-negative, with at least one positive
   weight. Before, the forest accepted negative weights, and all-zero

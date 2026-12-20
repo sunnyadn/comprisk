@@ -24,6 +24,7 @@ from comprisk._sparse_leaves import (
 from comprisk._tree_flat import FlatTree, flatten_tree, predict_leaf_indices, predict_with_flat
 
 _TRANSIENT_CACHE_ATTRS = (
+    "_flat_icif",
     "_event_counts_dense",
     "_at_risk_dense",
     "_cif",
@@ -60,6 +61,7 @@ class HistTreeNode:
     _chf: np.ndarray | None = field(default=None, repr=False, compare=False)
     _flat: FlatTree | None = field(default=None, repr=False, compare=False)
     _flat_chf: FlatTree | None = field(default=None, repr=False, compare=False)
+    _flat_icif: FlatTree | None = field(default=None, repr=False, compare=False)
 
     @property
     def event_counts_dense(self) -> np.ndarray:

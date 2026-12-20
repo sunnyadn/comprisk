@@ -506,3 +506,67 @@ def test_risk_integration_does_not_depend_on_memory_layout():
     expected = np.array([_left_riemann(row, grid) for row in values])
     for layout in (values, np.asfortranarray(values), values[::-1][::-1], values.T.copy().T):
         np.testing.assert_array_equal(_left_riemann(layout, grid), expected)
+
+
+@pytest.mark.parametrize("mode", ["reference", "default"])
+def test_equal_integrated_risks_stay_tied(mode):
+    """Both leaves integrate to exactly 0.6; a float sum gave 0.6000000000000001."""
+    X = np.array([[0.0]] * 10 + [[3.0]] * 5)
+    t = [1, 3] + [7] * 8 + [6] * 3 + [7] * 2
+    e = [1] + [2] * 9 + [1] * 3 + [2] * 2
+    f = cr.CompetingRiskForest(
+        mode=mode,
+        splitrule="logrank",
+        n_estimators=1,
+        n_jobs=1,
+        nsplit=0,
+        max_features=None,
+        random_state=19,
+        sampsize=1.0,
+        max_depth=1,
+        min_samples_split=2,
+        min_samples_leaf=1,
+    ).fit(X, t, e)
+    q = X[[0, 10]]
+    y = cr.Surv.from_arrays([1, 1], [2, 5])
+    risk = f.predict_risk(q)
+    assert risk[0] == risk[1] == 0.6
+    assert f.score(q, y) == 0.5
+    imp = f.compute_importance(q, y, causes=[1], n_jobs=1, n_repeats=1, random_state=0)
+    assert imp.cause_1_vimp.tolist() == [0.0]
+
+
+def test_exact_integrated_cif_matches_a_rational_oracle():
+    from fractions import Fraction
+
+    from comprisk._estimators import integrated_cif_exact
+
+    rng = np.random.default_rng(3)
+    for _ in range(200):
+        n_times = int(rng.integers(1, 9))
+        grid = np.sort(rng.choice(rng.random(20) * 10, n_times, replace=False))
+        per_time = rng.integers(0, 4, size=n_times)
+        events = np.zeros((2, n_times), dtype=np.int64)
+        for j, m in enumerate(per_time):
+            events[:, j] = np.bincount(rng.integers(0, 3, m), minlength=3)[1:]
+        at_risk = np.cumsum((per_time + rng.integers(0, 2, n_times))[::-1])[::-1]
+        surv, cif = Fraction(1), [Fraction(0), Fraction(0)]
+        curve = []
+        for j in range(n_times):
+            n, d = int(at_risk[j]), int(events[:, j].sum())
+            if n:
+                cif = [c + surv * int(events[k, j]) / n for k, c in enumerate(cif)]
+                surv *= Fraction(n - d, n)
+            curve.append(cif)
+        if n_times == 1:
+            want = curve[0]
+        else:
+            want = [
+                sum(
+                    curve[q][k] * (Fraction(grid[q + 1]) - Fraction(grid[q]))
+                    for q in range(n_times - 1)
+                )
+                for k in range(2)
+            ]
+        got = integrated_cif_exact(events, at_risk, grid)
+        assert got.tolist() == [float(w) for w in want]

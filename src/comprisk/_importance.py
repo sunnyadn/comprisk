@@ -30,6 +30,8 @@ Lau, B.M. (2014). "Random survival forests for competing risks."
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
@@ -224,6 +226,62 @@ def _integrated_cif(cif: np.ndarray, cause: int, time_grid: np.ndarray) -> np.nd
     return _left_riemann(cif[:, cause - 1, :], time_grid)
 
 
+def _integrated_leaf_flat(tree, time_grid: np.ndarray):
+    """The tree with each leaf's table replaced by its exact integrated CIF,
+    shape ``(n_leaves, n_causes, 1)``; None for a tree saved without counts."""
+    from comprisk._estimators import integrated_cif_exact_leaves
+    from comprisk._hist_tree import HistTreeNode
+    from comprisk._tree_flat import FlatTree, flatten_tree
+
+    cached = getattr(tree, "_flat_icif", None)
+    if cached is not None:
+        return cached
+    if isinstance(tree, FlatTree):
+        if tree.leaf_event_counts is None or tree.leaf_at_risk is None:
+            return None
+        table = integrated_cif_exact_leaves(tree.leaf_event_counts, tree.leaf_at_risk, time_grid)
+        tree._flat_icif = dataclasses.replace(tree, leaf_table=table[:, :, None])
+        return tree._flat_icif
+    if isinstance(tree, HistTreeNode):
+        split_value, split_dtype = (lambda n: n.bin_idx), np.int64
+        counts = lambda n: (n.event_counts_dense, n.at_risk_dense)  # noqa: E731
+    else:
+        split_value, split_dtype = (lambda n: n.threshold), np.float64
+        counts = lambda n: (n.event_counts, n.at_risk)  # noqa: E731
+    # Fill every leaf's table before flattening: flatten_tree caches its result,
+    # so no reader can see a tree with unfilled tables.
+    leaves, stack = [], [tree]
+    while stack:  # left to right, the order flatten_tree visits leaves
+        node = stack.pop()
+        if node.is_leaf:
+            leaves.append(node)
+        else:
+            stack += [node.right, node.left]
+    pairs = [counts(n) for n in leaves]
+    table = integrated_cif_exact_leaves(
+        np.stack([ec for ec, _ in pairs]), np.stack([ar for _, ar in pairs]), time_grid
+    )
+    rows = iter(table[:, :, None])
+    return flatten_tree(
+        tree,
+        get_split_value=split_value,
+        get_leaf_table=lambda n: next(rows),
+        split_dtype=split_dtype,
+        cache_attr="_flat_icif",
+    )
+
+
+def _tree_integrated_cif(tree, X_input, cause: int, time_grid: np.ndarray, predict_fn):
+    """One tree's integrated CIF for ``cause``, exact per leaf when the tree
+    has its counts; ``X_input`` is binned already in default mode."""
+    from comprisk._tree_flat import predict_with_flat
+
+    flat = _integrated_leaf_flat(tree, time_grid)
+    if flat is None:
+        return _integrated_cif(predict_fn(tree, X_input), cause, time_grid)
+    return predict_with_flat(flat, X_input)[:, cause - 1, 0]
+
+
 def _predict_tree_mortality(
     tree,
     X,
@@ -246,15 +304,14 @@ def _predict_tree_mortality(
         from comprisk._binning import apply_bins
         from comprisk._hist_tree import predict_tree_hist
 
-        X_binned = apply_bins(X, bin_edges)
-        cif = predict_tree_hist(tree, X_binned)  # (n, n_causes, n_time_bins)
-    elif mode == "reference":
+        return _tree_integrated_cif(
+            tree, apply_bins(X, bin_edges), cause, time_grid, predict_tree_hist
+        )
+    if mode == "reference":
         from comprisk._tree import predict_tree
 
-        cif = predict_tree(tree, X)
-    else:
-        raise ValueError(f"unknown mode {mode!r}")
-    return _integrated_cif(cif, cause, time_grid)
+        return _tree_integrated_cif(tree, X, cause, time_grid, predict_tree)
+    raise ValueError(f"unknown mode {mode!r}")
 
 
 def _ensemble_oob_predictions(

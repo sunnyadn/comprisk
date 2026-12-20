@@ -39,6 +39,7 @@ class RefTreeNode:
     _chf: np.ndarray | None = field(default=None, repr=False, compare=False)
     _flat: FlatTree | None = field(default=None, repr=False, compare=False)
     _flat_chf: FlatTree | None = field(default=None, repr=False, compare=False)
+    _flat_icif: FlatTree | None = field(default=None, repr=False, compare=False)
 
     # Leaf CIFs and CHFs, and every table derived from them, are computed
     # from the counts on demand. Save only the declared node fields, and keep

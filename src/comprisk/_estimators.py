@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
+
 import numpy as np
 
 
@@ -281,3 +283,68 @@ def aalen_johansen(
     """
     event_counts, at_risk = leaf_counts_from_time_event(time, event, unique_times, n_causes)
     return aalen_johansen_from_counts(event_counts, at_risk, n_causes)
+
+
+def _integer_spans(time_grid) -> tuple[list[int], int]:
+    """``(spans, scale)`` with ``spans[j] / scale`` exactly the time from grid
+    time j to the last one. With one grid time the span is 1."""
+    grid = [Fraction(float(t)) for t in np.asarray(time_grid)]
+    if len(grid) == 1:
+        return [1], 1
+    widths = [grid[-1] - t for t in grid]
+    scale = max(w.denominator for w in widths)
+    return [int(w * scale) for w in widths], scale
+
+
+def _integrate_steps(events, at_risk, deaths, spans, n_causes) -> list[int]:
+    """Numerators of the integrated CIFs over den = scale times the product of
+    the at-risk counts so far; no gcd per step. Returns ``acc + [den]``."""
+    acc = [0] * n_causes
+    surv, den = 1, 1
+    for ev, n, d, span in zip(events, at_risk, deaths, spans, strict=True):
+        w = surv * span
+        for k in range(n_causes):
+            acc[k] = acc[k] * n + w * ev[k]
+        surv *= n - d
+        den *= n
+        if surv == 0:
+            break
+    return [*acc, den]
+
+
+def integrated_cif_exact(event_counts, at_risk, time_grid) -> np.ndarray:
+    """Aalen-Johansen CIF of each cause integrated over ``time_grid``, rounded once.
+
+    Same value as the left Riemann sum of :func:`aalen_johansen_from_counts`,
+    computed exactly from the integer counts and the grid floats.
+    """
+    return integrated_cif_exact_leaves(
+        np.asarray(event_counts)[None], np.asarray(at_risk)[None], time_grid
+    )[0]
+
+
+def integrated_cif_exact_leaves(event_counts, at_risk, time_grid) -> np.ndarray:
+    """:func:`integrated_cif_exact` for each leaf: counts of shape
+    ``(n_leaves, n_causes, n_times)`` and ``(n_leaves, n_times)``, result
+    ``(n_leaves, n_causes)``."""
+    ec = np.asarray(event_counts, dtype=np.int64)
+    ar = np.asarray(at_risk, dtype=np.int64)
+    n_leaves, n_causes, _ = ec.shape
+    out = np.zeros((n_leaves, n_causes), dtype=np.float64)
+    spans, scale = _integer_spans(time_grid)
+    d_any = ec.sum(axis=1)
+    # A jump at grid index j counts for the time from t_j to the last grid time.
+    leaf_of, col = np.nonzero((ar > 0) & (d_any > 0))
+    if leaf_of.size == 0:
+        return out
+    events = ec[leaf_of, :, col].tolist()
+    risk = ar[leaf_of, col].tolist()
+    deaths = d_any[leaf_of, col].tolist()
+    span = [spans[j] for j in col.tolist()]
+    leaves, starts = np.unique(leaf_of, return_index=True)
+    bounds = [*starts.tolist(), leaf_of.size]
+    for leaf, a, b in zip(leaves.tolist(), bounds[:-1], bounds[1:], strict=True):
+        *acc, den = _integrate_steps(events[a:b], risk[a:b], deaths[a:b], span[a:b], n_causes)
+        den *= scale
+        out[leaf] = [x / den for x in acc]
+    return out

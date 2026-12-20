@@ -16,7 +16,11 @@ from comprisk._binning import apply_bins, fit_bin_edges
 from comprisk._estimators import _finish_cif
 from comprisk._gpu_detect import detect_cuda
 from comprisk._hist_tree import build_tree_hist, predict_tree_hist, predict_tree_hist_chf
-from comprisk._importance import _OOB_REQUIREMENT, _compute_importance_impl, _integrated_cif
+from comprisk._importance import (
+    _OOB_REQUIREMENT,
+    _compute_importance_impl,
+    _tree_integrated_cif,
+)
 from comprisk._shap import shap_values as _shap_values_impl
 from comprisk._sklearn_compat import (
     Surv,
@@ -848,11 +852,12 @@ class CompetingRiskForest(BaseEstimator):
         # Per-tree projection to (n,) keeps the accumulator small instead of
         # materialising the (n, n_causes, n_time) ensemble tensor.
         if kind == "integrated_cif":  # the predict_oob_risk / rfSRC score
-            fns = (predict_tree, predict_tree_hist)
+            X_input, predict_fn = self._prepare_predict_inputs(X, predict_tree, predict_tree_hist)
             grid = self.unique_times_
-
-            def project(arr):
-                return _integrated_cif(arr, cause, grid)
+            total = _tree_integrated_cif(self.trees_[0], X_input, cause, grid, predict_fn).copy()
+            for tree in self.trees_[1:]:
+                total += _tree_integrated_cif(tree, X_input, cause, grid, predict_fn)
+            return total / len(self.trees_)
         else:
             fns = (predict_tree_chf, predict_tree_hist_chf)
 
