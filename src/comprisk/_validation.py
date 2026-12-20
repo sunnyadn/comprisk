@@ -78,6 +78,13 @@ def _reject_masked(value, name: str) -> None:
     """Refuse masked entries, also inside lists."""
     if isinstance(value, np.ndarray) and not np.ma.isMaskedArray(value):
         return
+    if isinstance(value, (list, tuple)):
+        # NumPy turns a masked float element of a list into NaN with only a warning.
+        for item in value:
+            _reject_masked(item, name)
+        return
+    if value is np.ma.masked:
+        raise ValueError(f"{name} contains masked (missing) entries")
     try:
         mask = np.ma.getmask(np.ma.asarray(value))
     except (TypeError, ValueError):  # not array-like; the caller's conversion reports it

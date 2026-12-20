@@ -497,42 +497,6 @@ def test_importance_cached_by_an_earlier_release_is_dropped_on_load(mode):
         _ = old.feature_importances_
 
 
-def test_every_public_input_rejects_masked_entries():
-    x, t, e = two_groups()
-    me = np.ma.array(e, mask=np.arange(8) < 2)
-    mt = np.ma.array([1.0, 2.0, 6.0], mask=[0, 1, 0])
-    ym = np.ma.array(cr.Surv.from_arrays(e, t))
-    ym["event"].mask[:2] = True
-    aj = cr.CumulativeIncidence().fit(t, e)
-    fit = forest("reference").fit(x, t, e)
-    p = np.full((8, 2), 0.5)
-    calls = {
-        "Surv": lambda: cr.Surv.from_arrays(me, t),
-        "structured y": lambda: forest("reference").fit(x, y=ym),
-        "CIFCurve.evaluate": lambda: aj.curves_[None, 1].evaluate(mt),
-        "group": lambda: cr.CumulativeIncidence().fit(t, e, group=np.ma.array(e, mask=True)),
-        "cause_weights": lambda: one_split(cause_weights=np.ma.array([1.0, 1.0], mask=[1, 0])).fit(
-            x, t, e
-        ),
-        "importance y": lambda: fit.compute_importance(x, ym, n_jobs=1, n_repeats=1),
-        "score predictions": lambda: cr.score_cr(
-            {"m": np.ma.array(p, mask=True)}, t, e, [2.0, 3.0], n_jobs=1
-        ),
-        "calibration times": lambda: cr.score_cr(
-            {"m": p}, t, e, [2.0, 3.0], n_jobs=1, calibration_at=np.ma.array([2.0], mask=True)
-        ),
-        "concordance": lambda: cr.concordance_index_cr(e, t, np.ma.array(t, mask=t > 5)),
-        "gray_test": lambda: cr.gray_test(t, e, np.ma.array(e, mask=True)),
-        "cengroup": lambda: cr.FineGrayRegression().fit(
-            x, t, e, cengroup=np.ma.array(e, mask=True)
-        ),
-    }
-    for name, call in calls.items():
-        with pytest.raises(ValueError, match="masked"):
-            call()
-            pytest.fail(name)
-
-
 def test_risk_integration_does_not_depend_on_memory_layout():
     from comprisk._importance import _left_riemann
 

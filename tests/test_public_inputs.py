@@ -1,0 +1,250 @@
+"""Every public entry point refuses masked array inputs. Entry points are listed
+from ``comprisk.__all__``, so a new one fails until it has a valid call here."""
+
+import inspect
+
+import numpy as np
+import pytest
+
+import comprisk as cr
+from comprisk.cumulative_incidence import CIFCurve
+
+# Methods that take no array input: nothing to mask.
+NO_ARRAY_INPUT = {
+    "CompetingRiskForest.minimal_depth",
+    "CompetingRiskForest.oob_score",
+    "CompetingRiskForest.predict_oob_risk",
+    "CompetingRiskForest.save",
+    "FineGrayRegression.save",
+    "PenalizedFineGrayRegression.coef_at",
+    "load",
+}
+
+# Result containers the library builds; users read them, not construct them.
+RESULT_TYPES = {
+    "CIFCurve()",
+    "ConcordanceCI()",
+    "DeltaConcordanceCI()",
+    "GrayTestResult()",
+    "ScoreResult()",
+}
+
+
+def _public_classes():
+    classes = [getattr(cr, name) for name in cr.__all__ if inspect.isclass(getattr(cr, name))]
+    # Returned by a public estimator but not exported by name.
+    return [*classes, CIFCurve]
+
+
+def public_entry_points():
+    names = set()
+    for name in cr.__all__:
+        obj = getattr(cr, name)
+        if inspect.isfunction(obj):
+            names.add(name)
+    for cls in _public_classes():
+        for klass in cls.__mro__:
+            if not klass.__module__.startswith("comprisk"):
+                continue
+            for attr, value in vars(klass).items():
+                if attr.startswith("_"):
+                    continue
+                if inspect.isfunction(value) or isinstance(value, (classmethod, staticmethod)):
+                    names.add(f"{cls.__name__}.{attr}")
+        init = vars(cls).get("__init__")
+        if inspect.isfunction(init) and len(inspect.signature(init).parameters) > 1:
+            names.add(f"{cls.__name__}()")
+    return names
+
+
+@pytest.fixture(scope="module")
+def data():
+    rng = np.random.default_rng(7)
+    n = 60
+    x = rng.normal(size=(n, 2))
+    t = rng.exponential(1.0, n) + 0.01
+    e = rng.integers(0, 3, n)
+    e[:6] = [1, 2, 1, 2, 0, 0]
+    return x, t, e
+
+
+@pytest.fixture(scope="module")
+def fitted(data):
+    x, t, e = data
+    forest = cr.CompetingRiskForest(
+        n_estimators=2, mode="reference", random_state=0, n_jobs=1, sampsize=0.6
+    ).fit(x, t, e)
+    return {
+        "forest": forest,
+        "fg": cr.FineGrayRegression().fit(x, t, e),
+        "pfg": cr.PenalizedFineGrayRegression(n_lambda=3).fit(x, t, e),
+        "csc": cr.CauseSpecificCox().fit(x, t, e),
+        "aj": cr.CumulativeIncidence().fit(t, e),
+    }
+
+
+def valid_calls(data, fitted):
+    """name -> (callable, keyword arguments) that succeeds as given."""
+    x, t, e = data
+    y = cr.Surv.from_arrays(e, t)
+    times = np.array([0.5, 1.0])
+    p = np.clip(np.random.default_rng(0).random((len(t), 2)), 0.01, 0.99)
+    est = np.random.default_rng(1).random(len(t))
+    f = fitted
+    calls = {
+        "Surv.from_arrays": (cr.Surv.from_arrays, {"event": e, "time": t}),
+        "calibration_cr": (
+            cr.calibration_cr,
+            {"predictions": {"m": p}, "test_time": t, "test_event": e, "eval_times": times},
+        ),
+        "score_cr": (
+            cr.score_cr,
+            {
+                "predictions": {"m": p},
+                "test_time": t,
+                "test_event": e,
+                "eval_times": times,
+                "n_jobs": 1,
+                "calibration_at": np.array([1.0]),
+            },
+        ),
+        "concordance_index_ci": (
+            cr.concordance_index_ci,
+            {"event": e, "time": t, "estimate": est, "cause": 1},
+        ),
+        "concordance_index_cr": (
+            cr.concordance_index_cr,
+            {"event": e, "time": t, "estimate": est, "cause": 1},
+        ),
+        "concordance_index_delta_ci": (
+            cr.concordance_index_delta_ci,
+            {"event": e, "time": t, "estimate_a": est, "estimate_b": est[::-1].copy(), "cause": 1},
+        ),
+        "concordance_index_uno_cr": (
+            cr.concordance_index_uno_cr,
+            {"event": e, "time": t, "estimate": est, "cause": 1},
+        ),
+        "gray_test": (cr.gray_test, {"time": t, "event": e, "group": (x[:, 0] > 0).astype(int)}),
+        "CauseSpecificCox()": (cr.CauseSpecificCox, {}),
+        "CauseSpecificCox.fit": (cr.CauseSpecificCox().fit, {"X": x, "y": y}),
+        "CauseSpecificCox.predict": (f["csc"].predict, {"X": x}),
+        "CauseSpecificCox.score": (f["csc"].score, {"X": x, "time": t, "event": e}),
+        "CompetingRiskForest()": (
+            lambda **kw: cr.CompetingRiskForest(
+                mode="reference", n_estimators=1, n_jobs=1, splitrule="logrank", **kw
+            ).fit(x, t, e),
+            {"cause_weights": np.array([1.0, 2.0])},
+        ),
+        "CompetingRiskForest.fit": (
+            cr.CompetingRiskForest(mode="reference", n_estimators=1, n_jobs=1).fit,
+            {"X": x, "y": y},
+        ),
+        "CompetingRiskForest.predict": (f["forest"].predict, {"X": x}),
+        "CompetingRiskForest.predict_chf": (f["forest"].predict_chf, {"X": x, "times": times}),
+        "CompetingRiskForest.predict_cif": (f["forest"].predict_cif, {"X": x, "times": times}),
+        "CompetingRiskForest.predict_risk": (f["forest"].predict_risk, {"X": x}),
+        "CompetingRiskForest.score": (f["forest"].score, {"X": x, "time": t, "event": e}),
+        "CompetingRiskForest.compute_importance": (
+            f["forest"].compute_importance,
+            {"X_eval": x, "y_eval": y, "n_repeats": 1, "n_jobs": 1},
+        ),
+        "CompetingRiskForest.shap_values": (
+            f["forest"].shap_values,
+            {"X": x[:3], "times": times, "n_jobs": 1},
+        ),
+        "CumulativeIncidence()": (cr.CumulativeIncidence, {"cause_codes": [1, 2]}),
+        "CumulativeIncidence.fit": (
+            cr.CumulativeIncidence().fit,
+            {"time": t, "event": e, "group": (x[:, 0] > 0).astype(int)},
+        ),
+        "CumulativeIncidence.timepoints": (f["aj"].timepoints, {"t": times}),
+        "CIFCurve.evaluate": (f["aj"].curves_[None, 1].evaluate, {"t": times}),
+        "FineGrayRegression()": (cr.FineGrayRegression, {}),
+        "FineGrayRegression.fit": (
+            cr.FineGrayRegression().fit,
+            {"X": x, "time": t, "event": e, "cengroup": (x[:, 1] > 0).astype(int)},
+        ),
+        "FineGrayRegression.predict": (f["fg"].predict, {"X": x}),
+        "FineGrayRegression.predict_cumulative_incidence": (
+            f["fg"].predict_cumulative_incidence,
+            {"X": x, "times": times},
+        ),
+        "FineGrayRegression.score": (f["fg"].score, {"X": x, "time": t, "event": e}),
+        "FineGrayRegression.contrast_var": (
+            f["fg"].contrast_var,
+            {"contrast": np.array([1.0, -1.0])},
+        ),
+        "PenalizedFineGrayRegression()": (
+            lambda **kw: cr.PenalizedFineGrayRegression(**kw).fit(x, t, e),
+            {"lambdas": np.array([0.1, 0.01])},
+        ),
+        "PenalizedFineGrayRegression.fit": (
+            cr.PenalizedFineGrayRegression(n_lambda=3).fit,
+            {"X": x, "time": t, "event": e, "cengroup": (x[:, 1] > 0).astype(int)},
+        ),
+        "PenalizedFineGrayRegression.predict": (f["pfg"].predict, {"X": x}),
+        "PenalizedFineGrayRegression.predict_cumulative_incidence": (
+            f["pfg"].predict_cumulative_incidence,
+            {"X": x, "times": times},
+        ),
+        "PenalizedFineGrayRegression.score": (f["pfg"].score, {"X": x, "time": t, "event": e}),
+    }
+    return calls
+
+
+def masked_copies(value):
+    """Masked versions of an array argument: first entry masked."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            for masked in masked_copies(inner):
+                yield {**value, key: masked}
+        return
+    if not isinstance(value, np.ndarray):
+        return
+    if value.dtype.names:
+        for field in value.dtype.names:
+            m = np.ma.array(value)
+            m[field].mask[0] = True
+            yield m
+        return
+    mask = np.zeros(value.shape, dtype=bool)
+    mask.flat[0] = True
+    yield np.ma.array(value, mask=mask)
+    # The same masked array inside a list.
+    if value.ndim >= 1:
+        yield [
+            np.ma.array(row, mask=np.atleast_1d(mrow))
+            for row, mrow in zip(value, mask, strict=True)
+        ]
+
+
+def test_every_public_entry_point_has_a_valid_call(data, fitted):
+    listed = set(valid_calls(data, fitted)) | NO_ARRAY_INPUT | RESULT_TYPES
+    missing = public_entry_points() - listed
+    assert not missing, f"add a valid call for {sorted(missing)}"
+
+
+def test_valid_calls_succeed(data, fitted):
+    for name, (fn, kwargs) in valid_calls(data, fitted).items():
+        try:
+            fn(**kwargs)
+        except Exception as exc:  # pragma: no cover - names the failing entry
+            pytest.fail(f"{name}: {exc!r}")
+
+
+def test_every_array_input_rejects_masked_entries(data, fitted):
+    failures = []
+    for name, (fn, kwargs) in valid_calls(data, fitted).items():
+        for key, value in kwargs.items():
+            for masked in masked_copies(value):
+                try:
+                    fn(**{**kwargs, key: masked})
+                except ValueError as exc:
+                    if "masked" in str(exc):
+                        continue
+                    failures.append(f"{name}({key}): {exc!r}")
+                except Exception as exc:
+                    failures.append(f"{name}({key}): {exc!r}")
+                else:
+                    failures.append(f"{name}({key}): accepted")
+    assert not failures, "\n".join(failures)
