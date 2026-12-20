@@ -21,6 +21,7 @@ remains on the standard parent at-risk count ``nP(m) >= 2``.
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from fractions import Fraction
@@ -214,6 +215,7 @@ def cause_specific_log_rank_statistic(
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
+    weights = _weight_ratio(weights)
     stat, _, _, nonzero = _weighted_log_rank(tb, left_mask, weights)
     if nonzero:
         return stat
@@ -221,19 +223,98 @@ def cause_specific_log_rank_statistic(
     return 0.0 if exact is None else float(exact)
 
 
-def _decimal_weight(weight) -> Fraction:
-    """The shortest decimal that rounds to ``weight``, as an exact fraction.
+# A ratio whose largest whole number would exceed this is not looked for;
+# such weights are used as the floats they are.
+_RATIO_LIMIT = 2**20
 
-    This is the value the user wrote: 0.3 is read as 3/10, not as the binary
-    number nearest to it. So [5, 1] and [1.5, 0.3] are the same weights, and
-    0.1 + 0.2 - 0.3 is zero.
+
+def _rounding_interval(x: float) -> tuple[Fraction, Fraction, bool]:
+    """The reals that round to the positive float ``x``: ``(low, high,
+    closed)``, where the end points belong to it when ``closed`` (ties go
+    to the even float)."""
+    value = Fraction(x)
+    low = (value + Fraction(math.nextafter(x, 0.0))) / 2
+    return low, value + Fraction(math.ulp(x)) / 2, int(x / math.ulp(x)) % 2 == 0
+
+
+def _intersect(pieces, low, high, closed):
+    """Intersect a list of ``(low, high, low_in, high_in)`` intervals with one."""
+    out = []
+    for a, b, a_in, b_in in pieces:
+        if low > a or (low == a and not closed):
+            a, a_in = low, closed and (low != a or a_in)
+        if high < b or (high == b and not closed):
+            b, b_in = high, closed and (high != b or b_in)
+        if a < b or (a == b and a_in and b_in):
+            out.append((a, b, a_in, b_in))
+    return out
+
+
+def _scales_for(n_max: int, intervals, top: int) -> list | None:
+    """The common scales s for which the largest weight is s * n_max and
+    every other weight is s times some whole number, or None."""
+    low, high, closed = intervals[top]
+    pieces = [(low / n_max, high / n_max, closed, closed)]
+    for i, (lo_i, hi_i, closed_i) in enumerate(intervals):
+        if i == top:
+            continue
+        s_lo, s_hi = pieces[0][0], pieces[-1][1]
+        union = []
+        for n in range(max(1, math.ceil(lo_i / s_hi)), math.floor(hi_i / s_lo) + 1):
+            union += _intersect(pieces, lo_i / n, hi_i / n, closed_i)
+        if not union:
+            return None
+        pieces = sorted(union)
+    return pieces
+
+
+@functools.lru_cache(maxsize=64)
+def _weight_ratio_cached(weights: tuple[float, ...]) -> tuple[float, ...]:
+    positive = [i for i, w in enumerate(weights) if w != 0]
+    if not positive:
+        return weights
+    top = max(positive, key=lambda i: abs(weights[i]))
+    intervals = [_rounding_interval(abs(weights[i])) for i in positive]
+    top_pos = positive.index(top)
+    # Cheap float screen of the candidate n_max: every ratio must admit a
+    # whole number. Widened so that it never drops a true candidate.
+    n_max = np.arange(1, _RATIO_LIMIT + 1, dtype=np.float64)
+    keep = np.ones(_RATIO_LIMIT, dtype=bool)
+    low_top, high_top, _ = intervals[top_pos]
+    for k, (lo_i, hi_i, _) in enumerate(intervals):
+        if k != top_pos:
+            a = n_max * float(lo_i / high_top) * (1 - 1e-9)
+            b = n_max * float(hi_i / low_top) * (1 + 1e-9)
+            keep &= np.floor(b) >= np.maximum(np.ceil(a), 1)
+    for n in (np.flatnonzero(keep) + 1).tolist():
+        pieces = _scales_for(n, intervals, top_pos)
+        if pieces is None:
+            continue
+        a, b, a_in, _ = pieces[0]
+        scale = a if a_in else (a + b) / 2
+        ratio = [0.0] * len(weights)
+        for i, (lo_i, _, closed_i) in zip(positive, intervals, strict=True):
+            # The whole number whose admissible scales hold this one.
+            n = math.ceil(lo_i / scale)
+            if not closed_i and n * scale == lo_i:
+                n += 1
+            ratio[i] = math.copysign(n, weights[i])
+        return tuple(ratio)
+    return weights
+
+
+def _weight_ratio(weights) -> np.ndarray:
+    """The cause weights as the simplest ratio of whole numbers they allow.
+
+    Each weight is taken to be the float nearest to a common scale times a
+    whole number, with the largest whole number as small as possible: 0.3
+    and 0.1 become 3 and 1, and so do 3e-322 and 1e-322. A negative weight
+    keeps its sign (the forest refuses them; tests of the statistic use
+    them). So weights that
+    differ only by a scale, decimal or binary, give the same ratio. Weights
+    with no such ratio up to ``_RATIO_LIMIT`` are returned as they are.
     """
-    return Fraction(repr(float(weight)))
-
-
-# A float and the shortest decimal that rounds to it differ by at most half
-# a unit in the last place, which is at most this relative amount.
-_DECIMAL_GAP = 2.0**-52
+    return np.array(_weight_ratio_cached(tuple(float(w) for w in weights)), dtype=np.float64)
 
 
 def _weighted_log_rank(
@@ -241,8 +322,8 @@ def _weighted_log_rank(
 ) -> tuple[float, float, float, bool | None]:
     """Weighted cause-specific log-rank statistic with bounds for split selection.
 
-    Returns ``(stat, lo, hi, nonzero)``. The statistic for the decimal
-    weights (see `_decimal_weight`) lies in ``[lo, hi]``. ``nonzero`` is True
+    ``weights`` come from `_weight_ratio`, so they are exact. Returns
+    ``(stat, lo, hi, nonzero)``. The exact statistic lies in ``[lo, hi]``. ``nonzero`` is True
     when its numerator is certainly not zero, and None when only
     `_exact_weighted_log_rank` can tell.
     """
@@ -265,24 +346,21 @@ def _weighted_log_rank(
     terms = weight * num
     num_sum = _sum_sorted(terms.tolist())
     var_sum = _sum_sorted((weight * weight * var).tolist())
-    cancel = _sum_sorted(np.abs(terms).tolist())
     # Rounding bounds: n operations per numerator term, relative for sums of
     # positive terms. Twice the usual unit roundoff, to stay conservative.
     n = tb.n_times + len(parts) + 16
     num_err = n * eps * float(np.sum(np.abs(weight) * magnitude))
     var_rel = n * eps
-    d = _DECIMAL_GAP
-    slack = d * (cancel + num_err)
-    nonzero = True if abs(num_sum) - num_err > slack else None
-    low = max(abs(num_sum) - num_err - slack, 0.0)
-    high = abs(num_sum) + num_err + slack
-    lo = low * low / (var_sum * (1 + var_rel) * (1 + d) ** 2)
-    hi = high * high / (var_sum * (1 - var_rel) * (1 - d) ** 2)
+    nonzero = True if abs(num_sum) > num_err else None
+    low = max(abs(num_sum) - num_err, 0.0)
+    high = abs(num_sum) + num_err
+    lo = low * low / (var_sum * (1 + var_rel))
+    hi = high * high / (var_sum * (1 - var_rel))
     return float(num_sum * num_sum / var_sum), lo, hi, nonzero
 
 
 def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -> Fraction | None:
-    """Exact statistic for the decimal weights, from the integer counts.
+    """Exact statistic for the weights from `_weight_ratio`, from the integer counts.
     None when the numerator is zero."""
     left = left_mask[tb.order]
     ar_all = reverse_cumsum(tb.n_total).astype(np.int64)
@@ -309,7 +387,7 @@ def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -
                 var.append((dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1)))
         variance = _exact_sum(var)
         if variance > 0 and weight != 0:
-            w = _decimal_weight(weight)
+            w = Fraction(float(weight))
             num_sum += w * _exact_sum(num)
             var_sum += w * w * variance
     if var_sum == 0 or num_sum == 0:
@@ -379,9 +457,9 @@ def find_best_split(
     is the split criterion value at the chosen split.
 
     Tie-breaking: lower feature index wins, then lower threshold. With
-    ``cause_weights``, each weight is read as the shortest decimal that
-    rounds to it, and statistics are compared exactly, so the choice does
-    not depend on the units of the weights.
+    ``cause_weights``, the weights are read as their simplest whole-number
+    ratio (see `_weight_ratio`) and statistics are compared exactly, so the
+    choice does not depend on the units of the weights.
     """
     if splitrule not in ("logrankCR", "logrank"):
         raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
@@ -400,6 +478,7 @@ def find_best_split(
     if weighted:
         if len(cause_weights) != n_causes:
             raise ValueError(f"len(weights)={len(cause_weights)} must equal n_causes={n_causes}")
+        cause_weights = _weight_ratio(cause_weights)
         candidates_seen: list[tuple[int, float, float, float, float, bool | None]] = []
 
     def score(left_mask: np.ndarray) -> float:

@@ -360,16 +360,19 @@ def test_weighted_numerators_that_cancel_give_no_split(weights, sign):
     np.testing.assert_array_equal(fit.predict_cif(x, [3])[:, 0, 0], 0.25)
 
 
-@pytest.mark.parametrize("unit", [1.0, 0.3, 0.1, 0.7, 1.3, 2.9, 0.07, 1e-3, 7e-5, 13.0])
-def test_decimal_weight_units_keep_the_tie_rule(unit):
+@pytest.mark.parametrize(
+    "unit", [1.0, 0.3, 0.1, 0.7, 1.3, 2.9, 0.07, 1e-3, 7e-5, 13.0, 2.0**-40, 1e-322]
+)
+@pytest.mark.parametrize("written", [True, False])
+def test_weight_units_keep_the_tie_rule(unit, written):
     # Both features give the statistic 55/107 at weights 5:1. A tie goes to
-    # the lower feature index, whatever the units of the weights. The weights
-    # are written as decimals, for example [0.35, 0.07]. In floating point,
-    # 5 * 0.07 is 0.35000000000000003, which are other weights.
+    # the lower feature index, whatever the units of the weights: written as
+    # decimals, for example [0.35, 0.07], or computed, for example
+    # [5 * 0.07, 0.07], where 5 * 0.07 is 0.35000000000000003.
     x = np.array([[0, 0], [1, 0]] + [[0, 1]] * 5 + [[1, 0]] * 4 + [[1, 1]], dtype=float)
     t = [3.0] * 7 + [8.0] * 5
     e = [1, 1] + [2] * 5 + [0] * 5
-    weights = [float(5 * Decimal(repr(unit))), unit]
+    weights = [float(5 * Decimal(repr(unit))) if written else 5 * unit, unit]
     fit = one_split(cause_weights=weights, max_features=None).fit(x, t, e)
     assert fit.trees_[0].feature == 0
 
