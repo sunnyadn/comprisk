@@ -18,6 +18,8 @@ from dataclasses import dataclass
 import numpy as np
 from numba import njit
 
+from comprisk._sparse_leaves import time_index_dtype
+
 
 @dataclass
 class FlatTree:
@@ -187,10 +189,10 @@ def pack_leaf_counts(leaf_event_counts: np.ndarray, leaf_at_risk: np.ndarray) ->
         "shape": (int(n_leaves), int(n_causes), int(n_time_bins)),
         "ec_indptr": ec_indptr,
         "ec_cause": c_ec.astype(np.uint8),
-        "ec_time": t_ec.astype(np.uint16),
+        "ec_time": t_ec.astype(time_index_dtype(n_time_bins)),
         "ec_val": vals_ec.astype(ec_val_dtype),
         "ar_indptr": ar_indptr,
-        "ar_time": t_ar.astype(np.uint16),
+        "ar_time": t_ar.astype(time_index_dtype(n_time_bins)),
         "ar_val": vals_ar.astype(np.uint32),
     }
 

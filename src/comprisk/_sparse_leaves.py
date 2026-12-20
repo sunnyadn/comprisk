@@ -14,7 +14,10 @@ Densification promotes to uint32 so downstream arithmetic dtype in
 ``_estimators`` is unchanged, preserving bit-identity.
 
 Dtype selection happens at ``to_sparse_*``:
-- ``event_counts.values`` — ``uint8`` if max cell ≤ 255 else ``uint16``.
+- ``time`` — ``uint16`` if the grid has at most 65,536 times, else ``uint32``
+  (``equivalence="rfsrc"`` keeps every event time, so the grid can be longer).
+- ``event_counts.values`` — ``uint8`` if max cell ≤ 255, ``uint16`` if
+  ≤ 65,535, else ``uint32``.
 - ``at_risk.values`` — ``uint16`` if max ≤ 65_535 else ``uint32``.
 """
 
@@ -28,14 +31,26 @@ import numpy as np
 @dataclass(frozen=True)
 class SparseEventCounts:
     cause: np.ndarray  # (k,) uint8
-    time: np.ndarray  # (k,) uint16
-    values: np.ndarray  # (k,) uint8 or uint16
+    time: np.ndarray  # (k,) uint16 or uint32
+    values: np.ndarray  # (k,) uint8, uint16 or uint32
 
 
 @dataclass(frozen=True)
 class SparseAtRisk:
-    time: np.ndarray  # (m,) uint16
+    time: np.ndarray  # (m,) uint16 or uint32
     values: np.ndarray  # (m,) uint16 or uint32
+
+
+def time_index_dtype(n_time_bins: int) -> type:
+    """The smallest unsigned type that holds every index of the grid."""
+    return np.uint16 if n_time_bins <= 1 << 16 else np.uint32
+
+
+def _count_dtype(max_val: int) -> type:
+    for dtype in (np.uint8, np.uint16):
+        if max_val <= np.iinfo(dtype).max:
+            return dtype
+    return np.uint32
 
 
 def to_sparse_event_counts(dense: np.ndarray) -> SparseEventCounts:
@@ -45,11 +60,10 @@ def to_sparse_event_counts(dense: np.ndarray) -> SparseEventCounts:
     causes, times = np.nonzero(dense)
     vals = dense[causes, times]
     max_val = int(vals.max()) if len(vals) > 0 else 0
-    values_dtype = np.uint8 if max_val <= 255 else np.uint16
     return SparseEventCounts(
         cause=causes.astype(np.uint8),
-        time=times.astype(np.uint16),
-        values=vals.astype(values_dtype),
+        time=times.astype(time_index_dtype(dense.shape[1])),
+        values=vals.astype(_count_dtype(max_val)),
     )
 
 
@@ -77,7 +91,7 @@ def to_sparse_at_risk(dense: np.ndarray) -> SparseAtRisk:
     change_mask = np.empty(len(dense), dtype=bool)
     change_mask[0] = True
     change_mask[1:] = dense[1:] != dense[:-1]
-    times = np.flatnonzero(change_mask).astype(np.uint16)
+    times = np.flatnonzero(change_mask).astype(time_index_dtype(len(dense)))
     vals = dense[times]
     max_val = int(vals.max()) if len(vals) > 0 else 0
     values_dtype = np.uint16 if max_val <= 65_535 else np.uint32
@@ -89,7 +103,7 @@ def to_dense_at_risk(sparse: SparseAtRisk, n_time_bins: int) -> np.ndarray:
     if len(sparse.time) == 0:
         return np.zeros(n_time_bins, dtype=np.uint32)
     # Encoder guarantees times[0] == 0, so widths sum to n_time_bins.
-    times = sparse.time
+    times = sparse.time.astype(np.int64)
     widths = np.empty(len(times), dtype=np.int64)
     widths[:-1] = np.diff(times)
     widths[-1] = n_time_bins - int(times[-1])

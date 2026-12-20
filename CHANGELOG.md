@@ -46,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Forests with `equivalence="rfsrc"` or `rng_mode="rfsrc_aligned"` store
+  leaf counts in types wide enough for them. Their leaves stored a time
+  index and an event count in 16 bits. With `equivalence="rfsrc"` the time
+  grid keeps every event time, so with more than 65,536 distinct event
+  times prediction failed. A leaf with more than 65,535 events of one cause
+  at one time got a wrapped count: 70,000 tied events gave a cumulative
+  incidence of 0.064 instead of 1. Other forests already used wide enough
+  types and are unchanged.
 - `predict_oob_risk`, `oob_score` and out-of-bag importance refuse a
   forest whose saved training data are not finite, and say to refit.
   comprisk 0.12.0 kept a reference to the caller's array instead of a
