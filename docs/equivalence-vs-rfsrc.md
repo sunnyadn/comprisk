@@ -44,13 +44,14 @@ Holding the data constant and removing all sources of randomness, do
 the two tree-construction + CIF-estimation kernels produce the same
 output?
 
-**Yes on 2 of 4 gate datasets at full deterministic config**
+**Yes on 2 of 4 gate datasets at full deterministic config, measured with
+0.12.0**
 (`samptype="swor", sampsize=1.0`, `max_features=p`, `nsplit=0`,
 `n_estimators=1`, `split_ntime=None`, rfSRC `ntime=0`):
 
 | dataset    | `cross_p95_cif` at G cell | note |
 |------------|---------------------------|------|
-| pbc        | **0.0000**                | bit-identical in 0.12.0 (see below) |
+| pbc        | **0.0000**                | bit-identical in 0.12.0; now 1,206 values differ in the last bits (see below) |
 | hd         | **0.0000**                | bit-identical |
 | follic     | 0.0366                    | small-n tiebreak residual (~4pp) |
 | synthetic  | 0.5635                    | **stopping-rule semantic mismatch** (see below); not a kernel gap |
@@ -60,10 +61,11 @@ the counts show that one cause removed every subject at risk. At this cell
 on pbc, this changes 1,206 of 111,760 values, from 1 plus or minus at most
 2 units in the last place to exactly 1. On hd, no value changes.
 
-On pbc and hd this proves the underlying log-rank computation, split
-selection given identical candidates, tree construction given
-identical data, and leaf-level Aalen–Johansen CIF estimation are
-mathematically equivalent. The default-config gap cannot be a kernel
+On hd, and on pbc for 0.12.0, this shows that the underlying log-rank
+computation, split selection given identical candidates, tree
+construction given identical data, and leaf-level Aalen–Johansen CIF
+estimation are mathematically equivalent. The current pbc difference is
+the exact 1 described above, which does not change the trees. The default-config gap cannot be a kernel
 bug on these datasets.
 
 Follic's 0.037 is a small-n split-tiebreak residual (single-tree,
