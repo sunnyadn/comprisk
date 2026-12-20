@@ -248,3 +248,29 @@ def test_every_array_input_rejects_masked_entries(data, fitted):
                 else:
                     failures.append(f"{name}({key}): accepted")
     assert not failures, "\n".join(failures)
+
+
+def test_every_tau_rejects_nan_and_negative_times(data, fitted):
+    with_tau = [
+        name
+        for name in cr.__all__
+        if inspect.isfunction(getattr(cr, name))
+        and "tau" in inspect.signature(getattr(cr, name)).parameters
+    ]
+    assert with_tau
+    calls = valid_calls(data, fitted)
+    for name in with_tau:
+        fn, kwargs = calls[name]
+        for bad in (float("nan"), -1.0, "1", True):
+            with pytest.raises(ValueError, match="tau"):
+                fn(**kwargs, tau=bad)
+
+
+@pytest.mark.parametrize("weights", [[-1.0, 2.0], [0.0, 0.0], [1.0, -0.0 - 1e-300]])
+def test_cause_weights_must_be_non_negative_and_not_all_zero(data, weights):
+    x, t, e = data
+    forest = cr.CompetingRiskForest(
+        mode="reference", n_estimators=1, n_jobs=1, splitrule="logrank", cause_weights=weights
+    )
+    with pytest.raises(ValueError, match="cause_weights"):
+        forest.fit(x, t, e)

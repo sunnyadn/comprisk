@@ -27,7 +27,7 @@ from typing import NamedTuple
 import numpy as np
 from numba import njit
 
-from comprisk._validation import as_array, check_cause, check_time_event
+from comprisk._validation import as_array, check_cause, check_tau, check_time_event
 
 __all__ = [
     "concordance_index_cr",
@@ -382,6 +382,7 @@ def _wolbers_setup(time, event, estimate, cause, tau, ipcw) -> _WolbersSetup:
     drop rows with a NaN estimate, then build the censoring weights, score ranks
     and time order. No case is usable when fewer than two rows remain."""
     time, event = check_time_event(time, event)
+    tau = check_tau(tau)
     est = as_array(estimate, "estimate", np.float64)
     _check_one_estimate_per_subject(est.shape, time.shape[0])
     keep = ~np.isnan(est)

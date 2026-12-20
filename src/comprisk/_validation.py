@@ -307,6 +307,35 @@ def check_cause(cause) -> None:
         raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
 
 
+def check_cause_weights(value, n_causes: int) -> np.ndarray:
+    """Per-cause split weights: finite, non-negative, and not all zero."""
+    weights = as_array(value, "cause_weights", np.float64)
+    if weights.ndim != 1 or len(weights) != n_causes:
+        raise ValueError(
+            f"cause_weights must be a 1-D vector of length n_causes={n_causes}; "
+            f"got shape {weights.shape}"
+        )
+    if not np.isfinite(weights).all():
+        raise ValueError("cause_weights must be finite")
+    if (weights < 0).any():
+        raise ValueError("cause_weights must be non-negative")
+    if not (weights > 0).any():
+        raise ValueError("cause_weights must have at least one positive weight")
+    return weights
+
+
+def check_tau(tau) -> float | None:
+    """A truncation time: None, or a number that is not NaN and not negative."""
+    if tau is None:
+        return None
+    if isinstance(tau, (bool, np.bool_)) or not isinstance(tau, numbers.Real):
+        raise ValueError(f"tau must be a number or None; got {tau!r}")
+    tau = float(tau)
+    if math.isnan(tau) or tau < 0:
+        raise ValueError(f"tau must be a non-negative time; got {tau}")
+    return tau
+
+
 def check_finite_X(X: np.ndarray) -> None:
     """Require finite features for all training and all forest predictions."""
     if not np.all(np.isfinite(X)):

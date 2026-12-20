@@ -28,6 +28,7 @@ from comprisk._time_grid import coarsen_time_grid, fit_time_grid
 from comprisk._tree import build_tree, predict_tree, predict_tree_chf
 from comprisk._validation import (
     as_array,
+    check_cause_weights,
     check_inputs,
     check_time_event,
     prediction_indices,
@@ -353,14 +354,7 @@ class CompetingRiskForest(BaseEstimator):
         max_features = self._resolve_max_features(self.n_features_in_)
 
         if self.cause_weights is not None:
-            cw = as_array(self.cause_weights, "cause_weights", np.float64)
-            if cw.ndim != 1 or len(cw) != n_causes:
-                raise ValueError(
-                    f"cause_weights must be a 1-D vector of length n_causes={n_causes}; "
-                    f"got shape {cw.shape}"
-                )
-            if not np.isfinite(cw).all():
-                raise ValueError("cause_weights must be finite")
+            cw = check_cause_weights(self.cause_weights, n_causes)
             self._cause_weights_arr = cw
         else:
             self._cause_weights_arr = None

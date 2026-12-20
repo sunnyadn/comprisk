@@ -28,8 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
 
+- `cause_weights` must be non-negative, with at least one positive
+  weight. Before, the forest accepted negative weights, and all-zero
+  weights gave a tree with one leaf.
+- `tau` in `concordance_index_ci`, `concordance_index_delta_ci` and
+  `concordance_index_uno_cr` must be a non-negative number or None.
+  Before, a NaN `tau` gave a NaN result.
+
 ### Fixed
 
+- `concordance_index_delta_ci` refuses masked estimates. Before, it
+  used the hidden values. A list that holds masked values is also
+  refused in every public input. Before, NumPy changed masked float
+  values in a list to NaN.
 - Forests correct roundoff above 1 in cumulative incidence estimates.
   You can pass these predictions to `score_cr` and `calibration_cr`.
 - Reference forests scale the cause weights by a power of two before
