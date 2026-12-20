@@ -885,15 +885,13 @@ class CompetingRiskForest(BaseEstimator):
         if not getattr(self, "_oob_available_", False):
             raise ValueError(f"predict_oob_risk needs {_OOB_REQUIREMENT}")
         cause = self._resolve_cause(cause)
-        X_train = getattr(self, "_X_train_oob_", None)
-        if X_train is None:
-            raise ValueError(f"training cache missing — refit; needs {_OOB_REQUIREMENT}")
-        from comprisk._importance import _ensemble_oob_predictions
+        from comprisk._importance import _ensemble_oob_predictions, _oob_training_data
 
+        X_train = _oob_training_data(self)
         bin_edges = getattr(self, "bin_edges_", None)
         pred, count = _ensemble_oob_predictions(
             self,
-            np.asarray(X_train, dtype=np.float64),
+            X_train,
             causes=[cause],
             bin_edges=bin_edges,
             time_grid=self.unique_times_,

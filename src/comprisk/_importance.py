@@ -47,6 +47,27 @@ from comprisk.metrics import (
 # Tests match on the "out-of-bag rows" substring.
 _OOB_REQUIREMENT = "out-of-bag rows — fit with samptype='swr' or samptype='swor' with sampsize < n"
 
+
+def _oob_training_data(forest) -> np.ndarray:
+    """The training covariates the forest kept for out-of-bag scoring.
+
+    Raises when they are missing, or not finite: fit refuses such values, so
+    they were changed after the fit. comprisk 0.12.0 kept a reference to the
+    caller's array instead of a copy, so changes to it went into the forest
+    and into files saved from it.
+    """
+    X_train = getattr(forest, "_X_train_oob_", None)
+    if X_train is None:
+        raise ValueError(f"training cache missing — refit; needs {_OOB_REQUIREMENT}")
+    X_train = np.asarray(X_train, dtype=np.float64)
+    if not np.isfinite(X_train).all():
+        raise ValueError(
+            "the training data kept for out-of-bag scoring are not finite, so they "
+            "were changed after the fit; refit the forest"
+        )
+    return X_train
+
+
 __all__ = [
     "_assemble_df",
     "_compute_importance_impl",
@@ -410,11 +431,7 @@ def _compute_importance_oob_impl(
     # OOB scoring needs an out-of-bag set per tree.
     if not getattr(forest, "_oob_available_", False):
         raise ValueError(f"OOB importance scoring needs {_OOB_REQUIREMENT}")
-    cached_X = getattr(forest, "_X_train_oob_", None)
-    if cached_X is None:
-        raise RuntimeError("forest has no cached training data; refit with a current build")
-
-    X_train = cached_X
+    X_train = _oob_training_data(forest)
     cached_y = forest._y_train_oob_
     time_train = cached_y["time"]
     event_train = cached_y["event"]

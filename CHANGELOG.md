@@ -46,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `predict_oob_risk`, `oob_score` and out-of-bag importance refuse a
+  forest whose saved training data are not finite, and say to refit.
+  comprisk 0.12.0 kept a reference to the caller's array instead of a
+  copy, so values changed after the fit, for example set to NaN, went into
+  the forest and into files saved from it, and these methods used them.
+  Forests fitted by this version keep a copy. A change to other finite
+  values cannot be detected, so refit forests saved by 0.12.0 if their
+  training array may have changed after the fit.
 - `concordance_index_delta_ci` refuses masked estimates. Before, it
   used the hidden values. A list that holds masked values is also
   refused in every public input. Before, NumPy changed masked float

@@ -573,3 +573,24 @@ def test_exact_integrated_cif_matches_a_rational_oracle():
             ]
         got = integrated_cif_exact(events, at_risk, grid)
         assert got.tolist() == [float(w) for w in want]
+
+
+@pytest.mark.parametrize("mode", ["reference", "default"])
+def test_out_of_bag_data_changed_after_the_fit_are_refused(mode):
+    # comprisk 0.12.0 kept the caller's array for out-of-bag scoring, so
+    # setting it to NaN after the fit reached the forest and its files.
+    X = np.array([[-2.0]] * 5 + [[5.0]] * 5)
+    t, e = [2] * 5 + [5] * 5, [1] * 5 + [2] * 5
+    f = cr.CompetingRiskForest(
+        mode=mode, n_estimators=1, sampsize=0.6, n_jobs=1, random_state=11, max_depth=1
+    ).fit(X, t, e)
+    X[:] = np.nan
+    assert np.isfinite(f.predict_oob_risk()).any()
+    f._X_train_oob_[0, 0] = np.nan  # what a 0.12.0 file holds
+    f = pickle.loads(pickle.dumps(f))
+    with pytest.raises(ValueError, match="changed after the fit"):
+        f.predict_oob_risk()
+    with pytest.raises(ValueError, match="changed after the fit"):
+        f.oob_score()
+    with pytest.raises(ValueError, match="changed after the fit"):
+        f.compute_importance(n_jobs=1)
