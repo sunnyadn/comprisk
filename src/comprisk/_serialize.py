@@ -11,19 +11,21 @@ import numpy as np
 
 from comprisk._tree_flat import FlatTree
 
-# The newest format this version reads. The version is set by how the model
-# predicts, not by its data: a FineGrayRegression fitted by this version
-# predicts from its log baseline, which 0.11.0 ignores (it would read such a
-# file and predict differently), so it is written as version 2, which 0.11.0
-# refuses, or as version 3 when the log baseline is kept as offset and
-# remainder (linear predictors too large for one float), which readers that
-# would predict from the rounded log baseline refuse. A model loaded from a
-# 0.11.0 file still predicts as 0.11.0 did and is written as version 1, with
-# only the constructor parameters 0.11.0 has. A model fitted by this version
-# is written as version 4: its meta lists the optional state fields the model
-# does not have ("absent_state"), and every other one must be in the file, so
-# a file that lost an array is refused instead of loading as a model that,
-# for example, centred nothing. Versions 2 and 3 are still read.
+# The newest format this version reads and writes. The version is set by how
+# the model predicts, not by its data.
+#   1: a model loaded from a 0.11.0 file still predicts as 0.11.0 did, and is
+#      written as version 1 with only the constructor parameters 0.11.0 has.
+#   2: written by earlier versions. The model predicts from its log baseline,
+#      which 0.11.0 ignores, so 0.11.0 refuses the file instead of predicting
+#      differently.
+#   3: written by earlier versions. As 2, with the log baseline kept as offset
+#      and remainder (linear predictors too large for one float), so readers
+#      that would predict from the rounded log baseline refuse it.
+#   4: written for every model this version fits. The meta lists the optional
+#      state fields the model does not have ("absent_state"), and every other
+#      one must be in the file, so a file that lost an array is refused
+#      instead of loading as a model that, for example, centred nothing.
+# Versions 1 to 3 are still read.
 FORMAT_VERSION = 4
 _TREE_STATE_VERSION = 2  # the FlatTree.__getstate__ layout this container encodes
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)  # fixed timestamp -> deterministic bytes

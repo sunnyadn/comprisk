@@ -38,7 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was rounded before the average, between subjects in different leaves
   with the same forest mean. Trees saved without counts use their stored
   values.
-
+- Forests reject missing and infinite features before they route a row.
+  Before, such a row followed one branch and got a finite prediction.
+  Forests, Fine–Gray models and the Aalen–Johansen estimator reject NaN
+  query times. Before, a NaN time gave a finite estimate.
 - `cause_weights` must be non-negative, with at least one positive
   weight. Before, the forest accepted negative weights, and all-zero
   weights gave a tree with one leaf.
@@ -53,9 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index and an event count in 16 bits. With `equivalence="rfsrc"` the time
   grid keeps every event time, so with more than 65,536 distinct event
   times prediction failed. A leaf with more than 65,535 events of one cause
-  at one time got a wrapped count: 70,000 tied events gave a cumulative
-  incidence of 0.064 instead of 1. Other forests already used wide enough
-  types and are unchanged.
+  at one time got a wrapped count: in a leaf with 70,000 tied events of
+  one cause and 2 later events of another, the cumulative incidence was
+  0.064 instead of 70,000/70,002. Other forests already used wide enough
+  types and are unchanged. A forest saved by an earlier version with such
+  a leaf already holds the wrapped count, which loading cannot repair:
+  refit it.
 - `predict_oob_risk`, `oob_score` and out-of-bag importance refuse a
   forest whose saved training data are not finite, and say to refit.
   comprisk 0.12.0 kept a reference to the caller's array instead of a
@@ -76,9 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adjacent feature values apart when a midpoint rounds to an endpoint.
 - Forests check cause labels without allocating space for missing labels.
   They keep a copy of the training features for out-of-bag prediction.
-- Forests reject missing and infinite features before they route a row.
-  Forests, Fine–Gray models and the Aalen–Johansen estimator reject NaN
-  query times.
 - Forests integrate each curve in the same order for single rows and
   batches, in any memory layout. This keeps batch size from changing ties in permutation importance.
   The endpoint is the last time on the fitted grid.
@@ -107,7 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Estimators and evaluation functions reject NumPy masked entries in
   features, times, events, groups, cause weights and predicted
   probabilities. This includes structured outcome arrays and masked arrays
-  inside a list. All these inputs go through one conversion function.
+  inside a list. All these inputs go through one conversion function. A
+  masked element stored inside an ordinary NumPy object array is not
+  detected: NumPy converts it to NaN, as in 0.12.0.
 - A forest pickled by an earlier version drops its cached importance on
   load, because its predictions now come from this version.
 

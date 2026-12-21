@@ -184,10 +184,10 @@ def _compute_importance_impl(
     """Held-out permutation VIMP, one outer ``permutation_importance`` per cause.
 
     See module docstring for references. The inner ``n_jobs=1`` is intentional:
-    ``estimator.predict_risk`` already parallelises across trees via joblib,
-    and nesting sklearn's process pool over that both oversubscribes the
-    machine and breaks the bit-equivalence-under-``n_jobs`` invariant the
-    test suite relies on.
+    ``estimator.predict_risk`` evaluates the trees in this process, and
+    sklearn's process pool would copy the forest to every worker. Running
+    serially also keeps the result independent of ``n_jobs``, which the test
+    suite checks.
     """
     vimp_by_cause: dict[int, np.ndarray] = {}
     for cause_k in causes:

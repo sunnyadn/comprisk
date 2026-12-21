@@ -202,7 +202,8 @@ def test_time_indices_past_16_bits_roundtrip(n_time_bins: int) -> None:
 
 def test_rfsrc_forest_keeps_more_than_65535_tied_events() -> None:
     """A leaf with 70,000 events of one cause at one time stored the count as
-    uint16 (4,464), so the cumulative incidence was 0.064 instead of 1."""
+    uint16 (4,464), so with the 2 later events of cause 2 the cumulative
+    incidence of cause 1 was 0.064 instead of 70,000/70,002."""
     import comprisk
 
     n = 70_000
