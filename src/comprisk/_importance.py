@@ -248,8 +248,10 @@ def _integrated_cif(cif: np.ndarray, cause: int, time_grid: np.ndarray) -> np.nd
 
 
 def _integrated_leaf_flat(tree, time_grid: np.ndarray):
-    """The tree with each leaf's table replaced by its exact integrated CIF,
-    shape ``(n_leaves, n_causes, 1)``; None for a tree saved without counts."""
+    """The tree with each leaf's table replaced by its exact integrated CIF
+    in two parts, shape ``(n_leaves, n_causes, 2)`` (see
+    :func:`~comprisk._estimators.integrated_cif_exact_leaves`); None for a
+    tree saved without counts."""
     from comprisk._estimators import integrated_cif_exact_leaves
     from comprisk._hist_tree import HistTreeNode
     from comprisk._tree_flat import FlatTree, flatten_tree
@@ -260,8 +262,10 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
     if isinstance(tree, FlatTree):
         if tree.leaf_event_counts is None or tree.leaf_at_risk is None:
             return None
-        table = integrated_cif_exact_leaves(tree.leaf_event_counts, tree.leaf_at_risk, time_grid)
-        tree._flat_icif = dataclasses.replace(tree, leaf_table=table[:, :, None])
+        table = integrated_cif_exact_leaves(
+            tree.leaf_event_counts, tree.leaf_at_risk, time_grid, parts=True
+        )
+        tree._flat_icif = dataclasses.replace(tree, leaf_table=table)
         return tree._flat_icif
     if isinstance(tree, HistTreeNode):
         split_value, split_dtype = (lambda n: n.bin_idx), np.int64
@@ -271,18 +275,11 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
         counts = lambda n: (n.event_counts, n.at_risk)  # noqa: E731
     # Fill every leaf's table before flattening: flatten_tree caches its result,
     # so no reader can see a tree with unfilled tables.
-    leaves, stack = [], [tree]
-    while stack:  # left to right, the order flatten_tree visits leaves
-        node = stack.pop()
-        if node.is_leaf:
-            leaves.append(node)
-        else:
-            stack += [node.right, node.left]
-    pairs = [counts(n) for n in leaves]
+    pairs = [counts(n) for n in _leaves_in_order(tree)]
     table = integrated_cif_exact_leaves(
-        np.stack([ec for ec, _ in pairs]), np.stack([ar for _, ar in pairs]), time_grid
+        np.stack([ec for ec, _ in pairs]), np.stack([ar for _, ar in pairs]), time_grid, parts=True
     )
-    rows = iter(table[:, :, None])
+    rows = iter(table)
     return flatten_tree(
         tree,
         get_split_value=split_value,
@@ -290,6 +287,31 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
         split_dtype=split_dtype,
         cache_attr="_flat_icif",
     )
+
+
+def _leaves_in_order(tree) -> list:
+    """Leaves from left to right, the order flatten_tree numbers them."""
+    leaves, stack = [], [tree]
+    while stack:
+        node = stack.pop()
+        if node.is_leaf:
+            leaves.append(node)
+        else:
+            stack += [node.right, node.left]
+    return leaves
+
+
+def _leaf_counts(tree, leaf: int):
+    """Event and at-risk counts of a tree's leaf, numbered as in its flat form."""
+    from comprisk._hist_tree import HistTreeNode
+    from comprisk._tree_flat import FlatTree
+
+    if isinstance(tree, FlatTree):
+        return tree.leaf_event_counts[leaf], tree.leaf_at_risk[leaf]
+    node = _leaves_in_order(tree)[leaf]
+    if isinstance(node, HistTreeNode):
+        return node.event_counts_dense, node.at_risk_dense
+    return node.event_counts, node.at_risk
 
 
 def _tree_integrated_cif(tree, X_input, cause: int, time_grid: np.ndarray, predict_fn):
@@ -301,6 +323,143 @@ def _tree_integrated_cif(tree, X_input, cause: int, time_grid: np.ndarray, predi
     if flat is None:
         return _integrated_cif(predict_fn(tree, X_input), cause, time_grid)
     return predict_with_flat(flat, X_input)[:, cause - 1, 0]
+
+
+def _two_sum(a, b):
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+
+
+def _fast_two_sum(a, b):
+    s = a + b
+    return s, b - (s - a)
+
+
+def _dd_add(xh, xl, yh, yl):
+    """Double-double sum, relative error below 4 * 2**-106 (Joldes, Muller
+    and Popescu 2017, Algorithm 6)."""
+    sh, sl = _two_sum(xh, yh)
+    th, tl = _two_sum(xl, yl)
+    vh, vl = _fast_two_sum(sh, sl + th)
+    return _fast_two_sum(vh, tl + vl)
+
+
+def _two_product(a, b):
+    """``a * b`` as an exact sum of two floats (Dekker), for normal values
+    well inside the float range."""
+
+    def split(x):
+        t = 134217729.0 * x
+        hi = t - (t - x)
+        return hi, x - hi
+
+    p = a * b
+    ah, al = split(a)
+    bh, bl = split(b)
+    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
+
+
+def _round_mean(hi, lo, count, nonzero):
+    """Round ``(hi + lo) / count`` where the exact sum of ``count``
+    non-negative terms is within the error bound of :func:`_dd_add` of
+    ``hi + lo``. Returns the rounded means and the entries the bound cannot
+    decide, which need the exact sum."""
+    shape = hi.shape
+    hi, lo = hi.ravel(), lo.ravel()
+    nonzero = nonzero.ravel()
+    u2 = 2.0**-106
+    n = np.broadcast_to(count, shape).astype(np.float64).ravel()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = hi / n
+    # Leaf remainders and each addition: below (4T + 2) u^2 of the sum, plus
+    # an absolute 2**-1074 for each subnormal remainder; doubled.
+    bound = (8.0 * n + 8.0) * u2 * hi + nonzero * 2.0**-1070
+    pending = (nonzero > 0) & (hi >= 2.0**-900) & (hi <= 2.0**900)
+    unsure = (nonzero > 0) & ~pending
+    for _ in range(3):
+        if not pending.any():
+            break
+        c, h, low, t, e = mean[pending], hi[pending], lo[pending], n[pending], bound[pending]
+        p, pe = _two_product(c, t)
+        dh = h - p
+        d = dh + (low - pe)
+        margin = (8.0 * 2.0**-53 * (np.abs(dh) + np.abs(low) + np.abs(pe)) + e) * (1 + 2.0**-40)
+        below = t * (c - np.nextafter(c, -np.inf)) * 0.5
+        above = t * (np.nextafter(c, np.inf) - c) * 0.5
+        inside = (d - margin > -below) & (d + margin < above)
+        step = np.where(d + margin < -below, -np.inf, np.where(d - margin > above, np.inf, c))
+        moved = ~inside & (step != c)
+        mean[pending] = np.where(moved, np.nextafter(c, step), c)
+        idx = np.flatnonzero(pending)
+        unsure[idx[~inside & ~moved]] = True
+        pending[idx[inside | ~moved]] = False
+    unsure |= pending
+    mean[nonzero == 0] = 0.0
+    return mean.reshape(shape), unsure.reshape(shape)
+
+
+def _mean_integrated_risk(tree_inputs, n_rows: int, causes, time_grid, predict_fn):
+    """Each row's integrated CIF for each cause, averaged over the trees
+    that ``tree_inputs()`` yields for it, rounded once from the exact mean.
+
+    ``tree_inputs()`` yields ``(tree, rows, X_rows)``: the rows of the output
+    that the tree predicts and their inputs, binned in default mode. Each
+    row's value depends only on its own leaves, so a row gets the same value
+    alone, in a batch or in any order. Rounding each tree's value before
+    averaging could break a tie between equal exact means. Returns
+    ``(mean, count)``, NaN where ``count`` is 0.
+    """
+    from fractions import Fraction
+
+    from comprisk._estimators import integrated_cif_exact_fractions
+    from comprisk._tree_flat import predict_leaf_indices
+
+    cols = [c - 1 for c in causes]
+    hi = np.zeros((len(cols), n_rows))
+    lo = np.zeros((len(cols), n_rows))
+    nonzero = np.zeros((len(cols), n_rows), dtype=np.int64)
+    count = np.zeros(n_rows, dtype=np.int64)
+
+    def tree_values(tree, X_rows):
+        flat = _integrated_leaf_flat(tree, time_grid)
+        if flat is None:  # saved without counts: its float values are all there is
+            v = np.stack([_integrated_cif(predict_fn(tree, X_rows), c, time_grid) for c in causes])
+            return v, np.zeros_like(v), None
+        leaf = predict_leaf_indices(flat, X_rows)
+        table = flat.leaf_table[leaf][:, cols, :]
+        return table[..., 0].T, table[..., 1].T, leaf
+
+    for tree, rows, X_rows in tree_inputs():
+        h, low, _ = tree_values(tree, X_rows)
+        hi[:, rows], lo[:, rows] = _dd_add(hi[:, rows], lo[:, rows], h, low)
+        nonzero[:, rows] += h != 0
+        count[rows] += 1
+    mean, unsure = _round_mean(hi, lo, count, nonzero)
+    need = np.flatnonzero(unsure.any(axis=0))
+    if need.size:
+        exact = {int(r): [Fraction(0)] * len(cols) for r in need}
+        for tree, rows, X_rows in tree_inputs():
+            rows = np.arange(n_rows)[rows]
+            pick = np.flatnonzero(np.isin(rows, need))
+            if pick.size == 0:
+                continue
+            h, _, leaf = tree_values(tree, X_rows[pick])
+            for j, r in enumerate(rows[pick].tolist()):
+                if leaf is None:
+                    terms = [Fraction(float(x)) for x in h[:, j]]
+                else:
+                    every = integrated_cif_exact_fractions(
+                        *_leaf_counts(tree, int(leaf[j])), time_grid
+                    )
+                    terms = [every[c] for c in cols]
+                exact[r] = [a + b for a, b in zip(exact[r], terms, strict=True)]
+        for r, sums in exact.items():
+            for k, total in enumerate(sums):
+                if unsure[k, r]:
+                    mean[k, r] = float(total / count[r])
+    mean[:, count == 0] = np.nan
+    return mean, count
 
 
 def _predict_tree_mortality(
@@ -345,7 +504,7 @@ def _ensemble_oob_predictions(
     feature: int | None = None,
     feature_seeds: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sum of per-tree OOB mortality predictions, one cause per row.
+    """Per-row OOB ensemble mortality, one cause per row.
 
     Parameters
     ----------
@@ -369,38 +528,41 @@ def _ensemble_oob_predictions(
     Returns
     -------
     pred : ndarray, shape ``(n_causes, n_train)``
-        Sum (not mean) of per-tree mortality for each (cause, train sample).
+        Mean of per-tree mortality over the trees where each sample is
+        out-of-bag, rounded once (:func:`_mean_integrated_risk`); NaN for a
+        sample in-bag for every tree.
     count : ndarray, shape ``(n_train,)``
         Number of trees for which each train sample was out-of-bag.
     """
-    n_train = X_train.shape[0]
-    n_causes = len(causes)
-    pred = np.zeros((n_causes, n_train), dtype=np.float64)
-    count = np.zeros(n_train, dtype=np.int64)
-    n_trees = len(forest.trees_)
-    for t in range(n_trees):
-        oob = forest.oob_indices_[t]
-        if len(oob) == 0:
-            continue
-        if feature is None:
-            X_input = X_train[oob]
-        else:
-            rng_tf = np.random.RandomState(int(feature_seeds[t]))
-            perm = rng_tf.permutation(len(oob))
-            X_input = X_train[oob].copy()
-            X_input[:, feature] = X_train[oob][perm, feature]
-        for ci, c in enumerate(causes):
-            risk_t = _predict_tree_mortality(
-                forest.trees_[t],
-                X_input,
-                cause=c,
-                mode=forest.mode,
-                bin_edges=bin_edges,
-                time_grid=time_grid,
-            )
-            pred[ci, oob] += risk_t
-        count[oob] += 1
-    return pred, count
+    X_train = np.asarray(X_train, dtype=np.float64)
+    if forest.mode == "default":
+        if bin_edges is None:
+            raise ValueError("bin_edges required for mode='default'")
+        from comprisk._binning import apply_bins
+        from comprisk._hist_tree import predict_tree_hist as predict_fn
+
+        X_ready = apply_bins(X_train, bin_edges)  # per element, so row order is free
+    elif forest.mode == "reference":
+        from comprisk._tree import predict_tree as predict_fn
+
+        X_ready = X_train
+    else:
+        raise ValueError(f"unknown mode {forest.mode!r}")
+
+    def tree_inputs():
+        for t, tree in enumerate(forest.trees_):
+            oob = forest.oob_indices_[t]
+            if len(oob) == 0:
+                continue
+            X_input = X_ready[oob]
+            if feature is not None:
+                rng_tf = np.random.RandomState(int(feature_seeds[t]))
+                perm = rng_tf.permutation(len(oob))
+                X_input = X_input.copy()
+                X_input[:, feature] = X_ready[oob][perm, feature]
+            yield tree, oob, X_input
+
+    return _mean_integrated_risk(tree_inputs, X_train.shape[0], causes, time_grid, predict_fn)
 
 
 def _compute_importance_oob_impl(
@@ -451,7 +613,6 @@ def _compute_importance_oob_impl(
     has_ref = n_ref > 0
     if not has_ref.any():
         raise RuntimeError("no out-of-bag samples produced; cannot compute OOB VIMP")
-    pred_ref[:, has_ref] /= n_ref[has_ref]
     c_baseline = np.empty(n_causes, dtype=np.float64)
     for ci, cause_k in enumerate(causes):
         c_baseline[ci] = concordance_index_uno_cr(
@@ -480,7 +641,6 @@ def _compute_importance_oob_impl(
         out_f = np.full(n_causes, np.nan, dtype=np.float64)
         if not has_perm.any():
             return out_f
-        pred_perm[:, has_perm] /= n_perm[has_perm]
         for ci, cause_k in enumerate(causes):
             c_after = concordance_index_uno_cr(
                 event_train[has_perm],

@@ -323,20 +323,18 @@ def integrated_cif_exact(event_counts, at_risk, time_grid) -> np.ndarray:
     )[0]
 
 
-def integrated_cif_exact_leaves(event_counts, at_risk, time_grid) -> np.ndarray:
-    """:func:`integrated_cif_exact` for each leaf: counts of shape
-    ``(n_leaves, n_causes, n_times)`` and ``(n_leaves, n_times)``, result
-    ``(n_leaves, n_causes)``."""
+def _leaf_numerators(event_counts, at_risk, time_grid):
+    """Yield ``(leaf, numerators, den)`` for each leaf with an event: the
+    integrated CIF of cause k is exactly ``numerators[k] / den``."""
     ec = np.asarray(event_counts, dtype=np.int64)
     ar = np.asarray(at_risk, dtype=np.int64)
-    n_leaves, n_causes, _ = ec.shape
-    out = np.zeros((n_leaves, n_causes), dtype=np.float64)
+    n_causes = ec.shape[1]
     spans, scale = _integer_spans(time_grid)
     d_any = ec.sum(axis=1)
     # A jump at grid index j counts for the time from t_j to the last grid time.
     leaf_of, col = np.nonzero((ar > 0) & (d_any > 0))
     if leaf_of.size == 0:
-        return out
+        return
     events = ec[leaf_of, :, col].tolist()
     risk = ar[leaf_of, col].tolist()
     deaths = d_any[leaf_of, col].tolist()
@@ -345,6 +343,35 @@ def integrated_cif_exact_leaves(event_counts, at_risk, time_grid) -> np.ndarray:
     bounds = [*starts.tolist(), leaf_of.size]
     for leaf, a, b in zip(leaves.tolist(), bounds[:-1], bounds[1:], strict=True):
         *acc, den = _integrate_steps(events[a:b], risk[a:b], deaths[a:b], span[a:b], n_causes)
-        den *= scale
-        out[leaf] = [x / den for x in acc]
+        yield leaf, acc, den * scale
+
+
+def integrated_cif_exact_leaves(event_counts, at_risk, time_grid, *, parts=False) -> np.ndarray:
+    """:func:`integrated_cif_exact` for each leaf: counts of shape
+    ``(n_leaves, n_causes, n_times)`` and ``(n_leaves, n_times)``, result
+    ``(n_leaves, n_causes)``.
+
+    With ``parts=True`` the result is ``(n_leaves, n_causes, 2)``: the
+    rounded value and the rounded remainder, whose sum is within a relative
+    2**-106 of the exact value. Forest means are rounded from these.
+    """
+    n_leaves, n_causes = np.shape(event_counts)[:2]
+    out = np.zeros((n_leaves, n_causes, 2) if parts else (n_leaves, n_causes))
+    for leaf, acc, den in _leaf_numerators(event_counts, at_risk, time_grid):
+        values = [x / den for x in acc]  # int division rounds correctly
+        if not parts:
+            out[leaf] = values
+            continue
+        for k, (x, hi) in enumerate(zip(acc, values, strict=True)):
+            p, q = hi.as_integer_ratio()
+            out[leaf, k] = hi, (x * q - p * den) / (den * q)
+    return out
+
+
+def integrated_cif_exact_fractions(event_counts, at_risk, time_grid) -> list[Fraction]:
+    """The exact integrated CIF of each cause for one leaf, as fractions."""
+    ec = np.asarray(event_counts)[None]
+    out = [Fraction(0)] * ec.shape[1]
+    for _, acc, den in _leaf_numerators(ec, np.asarray(at_risk)[None], time_grid):
+        out = [Fraction(x, den) for x in acc]
     return out

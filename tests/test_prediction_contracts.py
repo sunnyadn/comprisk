@@ -550,6 +550,158 @@ def test_equal_integrated_risks_stay_tied(mode):
     assert imp.cause_1_vimp.tolist() == [0.0]
 
 
+@pytest.mark.parametrize("mode", ["reference", "default"])
+def test_equal_forest_means_stay_tied(mode, tmp_path):
+    """Exact risks 2/20 + 5/25 and 3/10 + 0 both average to 3/20 over the two
+    trees; rounding each tree's value first gave 0.15000000000000002 and 0.15."""
+    X = np.array([[0.0, 0.0]] * 15 + [[0.0, 1.0]] * 5 + [[1.0, 0.0]] * 10)
+    t = [2, 2] + [3] * 18 + [1, 2] + [3] * 8
+    e = [1 if z < 3 else 2 for z in t]
+    f = cr.CompetingRiskForest(
+        mode=mode,
+        device="cpu",
+        n_estimators=2,
+        n_jobs=1,
+        random_state=42,
+        sampsize=1.0,
+        max_depth=1,
+        max_features=1,
+        nsplit=0,
+        min_samples_leaf=1,
+        min_samples_split=2,
+        n_bins=5,
+        splitrule="logrank",
+    ).fit(X, t, e)
+    q = np.array([[0.0, 0.0], [1.0, 1.0]])
+    y = cr.Surv.from_arrays([1, 1], [1, 2])
+    models = [f, pickle.loads(pickle.dumps(f))]
+    if mode == "default":  # save() writes default-mode forests only
+        f.save(tmp_path / "f.crm")
+        models.append(cr.load(tmp_path / "f.crm"))
+    for model in models:
+        assert model.predict_risk(q).tolist() == [0.15, 0.15]
+        assert model.score(q, y) == 0.5
+        imp = model.compute_importance(q, y, causes=[1], n_jobs=1, n_repeats=1, random_state=0)
+        assert sorted(imp.cause_1_vimp.tolist()) == [-0.5, 0.5]
+
+
+def _exact_forest_risk(f, X, cause=1, trees=None):
+    """Oracle: each row's exact leaf areas summed over ``trees`` as fractions,
+    divided by their number and rounded once."""
+    from fractions import Fraction
+
+    from comprisk._binning import apply_bins
+    from comprisk._estimators import integrated_cif_exact_fractions
+    from comprisk._importance import _integrated_leaf_flat, _leaf_counts
+    from comprisk._tree_flat import predict_leaf_indices
+
+    X_in = apply_bins(X, f.bin_edges_) if f.mode == "default" else X
+    trees = range(len(f.trees_)) if trees is None else trees
+    sums = [Fraction(0)] * len(X)
+    for i in trees:
+        tree = f.trees_[i]
+        leaves = predict_leaf_indices(_integrated_leaf_flat(tree, f.unique_times_), X_in)
+        for r, leaf in enumerate(leaves.tolist()):
+            counts = _leaf_counts(tree, leaf)
+            sums[r] += integrated_cif_exact_fractions(*counts, f.unique_times_)[cause - 1]
+    return [float(x / len(trees)) for x in sums]
+
+
+@pytest.mark.parametrize("mode", ["reference", "default"])
+@pytest.mark.parametrize("seed", range(4))
+def test_forest_risk_is_the_exact_mean_rounded_once(mode, seed):
+    rng = np.random.default_rng(seed)
+    n = 60
+    X = rng.integers(0, 4, size=(n, 3)).astype(float)
+    t = rng.integers(1, 9, size=n).astype(float)
+    e = rng.integers(0, 3, size=n)
+    f = cr.CompetingRiskForest(
+        mode=mode, n_estimators=7, n_jobs=1, random_state=seed, min_samples_leaf=3, max_depth=3
+    ).fit(X, t, e)
+    risk = f.predict_risk(X)
+    assert risk.tolist() == _exact_forest_risk(f, X)
+    order = rng.permutation(n)
+    np.testing.assert_array_equal(f.predict_risk(X[order]), risk[order])
+    np.testing.assert_array_equal([f.predict_risk(X[[i]])[0] for i in range(n)], risk)
+
+
+@pytest.mark.parametrize("mode", ["reference", "default"])
+def test_out_of_bag_risk_is_the_exact_mean_over_its_trees(mode):
+    rng = np.random.default_rng(7)
+    n = 50
+    X = rng.integers(0, 3, size=(n, 2)).astype(float)
+    t = rng.integers(1, 7, size=n).astype(float)
+    e = rng.integers(0, 3, size=n)
+    f = cr.CompetingRiskForest(
+        mode=mode, n_estimators=9, sampsize=0.6, n_jobs=1, random_state=3, min_samples_leaf=3
+    ).fit(X, t, e)
+    got = f.predict_oob_risk()
+    for r in range(n):
+        trees = [i for i, oob in enumerate(f.oob_indices_) if r in set(oob.tolist())]
+        if not trees:
+            assert np.isnan(got[r])
+        else:
+            assert got[r] == _exact_forest_risk(f, X[[r]], trees=trees)[0]
+
+
+def _two_parts(r):
+    hi = r.numerator / r.denominator
+    p, q = hi.as_integer_ratio()
+    return hi, (r.numerator * q - p * r.denominator) / (r.denominator * q)
+
+
+@pytest.mark.parametrize("n_terms", [1, 2, 3, 50, 501])
+def test_rounding_from_two_parts_matches_exact_division(n_terms):
+    """The double-double sum and its error bound decide the rounding of most
+    means; the ones they leave undecided are within the bound of a midpoint.
+    Cases aimed at midpoints between floats are included."""
+    import math
+    from fractions import Fraction
+    from itertools import pairwise
+
+    from comprisk._importance import _dd_add, _round_mean
+
+    rng = np.random.default_rng(n_terms)
+    rows = []
+    for j in range(300):
+        if j % 3 == 0:
+            terms = [
+                Fraction(int(rng.integers(0, 60)), int(rng.choice([20, 10, 7, 3])))
+                for _ in range(n_terms)
+            ]
+        elif j % 3 == 1:
+            c = float(rng.uniform(0.01, 50))
+            mid = (Fraction(c) + Fraction(math.nextafter(c, math.inf))) / 2
+            target = mid + Fraction(int(rng.integers(-1, 2)), 10 ** int(rng.integers(17, 40)))
+            terms = [target] * n_terms
+        else:
+            terms = [
+                Fraction(int(rng.integers(0, 2**62)), int(rng.integers(1, 2**62)))
+                for _ in range(n_terms)
+            ]
+        rows.append(terms)
+    hi = np.zeros((1, len(rows)))
+    lo = np.zeros((1, len(rows)))
+    nonzero = np.zeros((1, len(rows)), dtype=np.int64)
+    for k in range(n_terms):
+        h, low = np.array([[_two_parts(r[k]) for r in rows]]).transpose(2, 0, 1)
+        hi, lo = _dd_add(hi, lo, h, low)
+        nonzero += h != 0
+    mean, unsure = _round_mean(hi, lo, np.full(len(rows), n_terms), nonzero)
+    decided = 0
+    for j, terms in enumerate(rows):
+        exact = sum(terms, Fraction(0)) / n_terms
+        if unsure[0, j]:
+            c = float(exact)
+            neighbours = [math.nextafter(c, -math.inf), c, math.nextafter(c, math.inf)]
+            gap = min(abs(exact - (Fraction(a) + Fraction(b)) / 2) for a, b in pairwise(neighbours))
+            assert gap <= Fraction(2) ** -40 * exact
+        else:
+            decided += 1
+            assert mean[0, j] == float(exact)
+    assert decided >= 200
+
+
 def test_exact_integrated_cif_matches_a_rational_oracle():
     from fractions import Fraction
 

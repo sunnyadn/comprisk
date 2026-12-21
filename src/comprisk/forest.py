@@ -19,7 +19,7 @@ from comprisk._hist_tree import build_tree_hist, predict_tree_hist, predict_tree
 from comprisk._importance import (
     _OOB_REQUIREMENT,
     _compute_importance_impl,
-    _tree_integrated_cif,
+    _mean_integrated_risk,
 )
 from comprisk._shap import shap_values as _shap_values_impl
 from comprisk._sklearn_compat import (
@@ -853,11 +853,15 @@ class CompetingRiskForest(BaseEstimator):
         # materialising the (n, n_causes, n_time) ensemble tensor.
         if kind == "integrated_cif":  # the predict_oob_risk / rfSRC score
             X_input, predict_fn = self._prepare_predict_inputs(X, predict_tree, predict_tree_hist)
-            grid = self.unique_times_
-            total = _tree_integrated_cif(self.trees_[0], X_input, cause, grid, predict_fn).copy()
-            for tree in self.trees_[1:]:
-                total += _tree_integrated_cif(tree, X_input, cause, grid, predict_fn)
-            return total / len(self.trees_)
+            rows = slice(None)
+            mean, _ = _mean_integrated_risk(
+                lambda: ((tree, rows, X_input) for tree in self.trees_),
+                len(X_input),
+                [cause],
+                self.unique_times_,
+                predict_fn,
+            )
+            return mean[0]
         else:
             fns = (predict_tree_chf, predict_tree_hist_chf)
 
@@ -889,14 +893,14 @@ class CompetingRiskForest(BaseEstimator):
 
         X_train = _oob_training_data(self)
         bin_edges = getattr(self, "bin_edges_", None)
-        pred, count = _ensemble_oob_predictions(
+        pred, _ = _ensemble_oob_predictions(
             self,
             X_train,
             causes=[cause],
             bin_edges=bin_edges,
             time_grid=self.unique_times_,
         )
-        return np.where(count > 0, pred[0] / np.maximum(count, 1), np.nan)
+        return pred[0]
 
     def oob_score(self, cause: int | None = None) -> float:
         """Out-of-bag cause-specific concordance index on the training set.
