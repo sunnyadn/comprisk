@@ -32,6 +32,7 @@ from comprisk._time_grid import coarsen_time_grid, fit_time_grid
 from comprisk._tree import build_tree, predict_tree, predict_tree_chf
 from comprisk._validation import (
     as_array,
+    cause_code,
     check_cause_weights,
     check_inputs,
     check_time_event,
@@ -353,8 +354,7 @@ class CompetingRiskForest(BaseEstimator):
         record_feature_names(self, X)
         self.__dict__.pop("_feature_importances_cache", None)  # belongs to the previous fit
         X, time, event, n_causes = check_inputs(X, time, event)
-        if not 1 <= self.cause <= n_causes:
-            raise ValueError(f"cause={self.cause} out of range [1, {n_causes}]")
+        cause_code(self.cause, n_causes)
         self.n_causes_ = n_causes
         self.n_features_in_ = X.shape[1]
         self._resolved_sampsize_ = self._resolve_sampsize(X.shape[0])
@@ -399,7 +399,7 @@ class CompetingRiskForest(BaseEstimator):
                 max_features=max_features,
                 rng=tree_rng,
                 splitrule=self.splitrule,
-                cause=self.cause,
+                cause=int(self.cause),
                 cause_weights=self._cause_weights_arr,
                 nsplit=self._resolved_nsplit_,
             )
@@ -513,7 +513,7 @@ class CompetingRiskForest(BaseEstimator):
                     max_features=_flat_max_features,
                     nsplit=self._resolved_nsplit_,
                     splitrule_code=splitrule_code,
-                    cause=self.cause,
+                    cause=int(self.cause),
                     seed=int(seed),
                 )
 
@@ -544,7 +544,7 @@ class CompetingRiskForest(BaseEstimator):
                     max_features=max_features,
                     rng=tree_rng,
                     splitrule=self.splitrule,
-                    cause=self.cause,
+                    cause=int(self.cause),
                     nsplit=self._resolved_nsplit_,
                     time_indices_full=t_idx_full[idx],
                     n_time_bins_full=n_time_bins_full,
@@ -802,11 +802,7 @@ class CompetingRiskForest(BaseEstimator):
     def _resolve_cause(self, cause: int | None) -> int:
         """``cause``, defaulting to the forest's, checked against the fitted causes."""
         check_is_fitted(self, "trees_")
-        if cause is None:
-            cause = self.cause
-        if not 1 <= cause <= self.n_causes_:
-            raise ValueError(f"cause={cause} out of range [1, {self.n_causes_}]")
-        return cause
+        return cause_code(self.cause if cause is None else cause, self.n_causes_)
 
     def predict_risk(self, X, cause: int | None = None, kind: str = "integrated_cif") -> np.ndarray:
         """Per-subject risk scalar for cause-specific concordance scoring.

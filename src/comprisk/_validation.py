@@ -307,6 +307,17 @@ def check_cause(cause) -> None:
         raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
 
 
+def cause_code(value, n_causes: int, name: str = "cause") -> int:
+    """``value`` as a Python int in ``[1, n_causes]``. Codes of different NumPy
+    integer types would otherwise promote to float when combined in one array."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer event code; got {value!r}")
+    code = int(value)
+    if not 1 <= code <= n_causes:
+        raise ValueError(f"{name}={code} out of range [1, {n_causes}]")
+    return code
+
+
 def check_cause_weights(value, n_causes: int) -> np.ndarray:
     """Per-cause split weights: finite, non-negative, and not all zero."""
     weights = as_array(value, "cause_weights", np.float64)

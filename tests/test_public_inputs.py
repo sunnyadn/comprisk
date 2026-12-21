@@ -274,3 +274,66 @@ def test_cause_weights_must_be_non_negative_and_not_all_zero(data, weights):
     )
     with pytest.raises(ValueError, match="cause_weights"):
         forest.fit(x, t, e)
+
+
+def _same(a, b):
+    """Equal results, whatever container the entry point returns."""
+    import pandas as pd
+
+    if isinstance(a, pd.DataFrame):
+        pd.testing.assert_frame_equal(a, b)
+    elif hasattr(a, "__dataclass_fields__"):
+        for field in a.__dataclass_fields__:
+            _same(getattr(a, field), getattr(b, field))
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys()
+        for key in a:
+            _same(a[key], b[key])
+    elif isinstance(a, (np.ndarray, float, int, np.generic, tuple, list)):
+        np.testing.assert_array_equal(a, b)
+
+
+# Each NumPy integer type, alone and mixed with Python ints in one list.
+CAUSE_CODES = [np.int8(1), np.uint8(1), np.int64(1), np.uint64(1)]
+CAUSE_LISTS = [[1, np.uint64(2)], [np.int8(1), np.uint64(2)], [np.uint32(2), 1]]
+
+
+def test_every_cause_argument_takes_any_integer_type(data, fitted):
+    calls = valid_calls(data, fitted)
+    forest = fitted["forest"]
+    # The out-of-bag importance reads the codes on another path than held-out data.
+    calls["CompetingRiskForest.compute_importance (OOB)"] = (
+        forest.compute_importance,
+        {"n_jobs": 1, "random_state": 0},
+    )
+    checked, failures = [], []
+    for name, (fn, kwargs) in calls.items():
+        params = inspect.signature(fn).parameters
+        if "random_state" in params:  # the same permutations for both calls
+            kwargs = {"random_state": 0, **kwargs}
+        for arg, variants, plain in (
+            ("cause", CAUSE_CODES, 1),
+            ("causes", CAUSE_LISTS, None),
+        ):
+            if arg not in params:
+                continue
+            checked.append(name)
+            for value in variants:
+                plain_value = plain if plain is not None else sorted(int(v) for v in value)
+                try:
+                    _same(fn(**{**kwargs, arg: value}), fn(**{**kwargs, arg: plain_value}))
+                except Exception as exc:
+                    failures.append(f"{name}({arg}={value!r}): {exc!r}")
+    assert "CompetingRiskForest.compute_importance (OOB)" in checked
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.parametrize("code", CAUSE_CODES)
+def test_forest_cause_takes_any_integer_type(data, code):
+    x, t, e = data
+    kw = dict(mode="default", n_estimators=2, random_state=0, n_jobs=1, splitrule="logrank")
+    a = cr.CompetingRiskForest(cause=code, **kw).fit(x, t, e)
+    b = cr.CompetingRiskForest(cause=1, **kw).fit(x, t, e)
+    np.testing.assert_array_equal(a.predict_risk(x), b.predict_risk(x))
+    with pytest.raises(TypeError, match="cause"):
+        cr.CompetingRiskForest(cause=1.0, **kw).fit(x, t, e)
