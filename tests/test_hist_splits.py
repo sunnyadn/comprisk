@@ -5,12 +5,27 @@ import pytest
 
 from comprisk._binning import apply_bins, fit_bin_edges
 from comprisk._hist_splits import (
-    _best_split_in_feature,
-    _best_split_in_feature_lr,
     _node_histograms,
     _observed_bins_sorted_ascending,
+    _scan_feature,
     find_best_split_hist,
 )
+
+
+def _best_split_in_feature(
+    event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask
+):
+    return _scan_feature(
+        event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask, 0, 1
+    )[:2]
+
+
+def _best_split_in_feature_lr(
+    event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, cause, candidate_mask
+):
+    return _scan_feature(
+        event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask, 1, cause
+    )[:2]
 
 
 def _make_binned_data(n=60, p=3, n_bins=8, seed=42):

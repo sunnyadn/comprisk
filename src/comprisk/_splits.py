@@ -29,6 +29,7 @@ import numpy as np
 
 from comprisk._binning import split_midpoints
 from comprisk._estimators import reverse_cumsum, scale_by_power_of_two
+from comprisk._split_decision import exact_statistic, select, side_key, stat_bounds
 
 
 @dataclass
@@ -58,22 +59,14 @@ def bin_times(time: np.ndarray, event: np.ndarray) -> _TimeBinning:
     return _TimeBinning(order, event_sorted, inverse, n_times, n_total, d_any)
 
 
-def _logrank_components(tb: _TimeBinning, left_mask: np.ndarray, cause: int) -> tuple[float, float]:
-    """Cause-specific log-rank numerator and variance, pre-pooling.
-
-    Uses the Lau-inclusive at-risk set: for cause k at time m,
-    subjects who had a competing-cause event strictly before m are
-    added back to the risk set.  Matches rfSRC's
-    ``nodeParentInclusiveAtRisk`` / ``nodeLeftInclusiveAtRisk`` under
-    splitrule="logrankCR" (SURV_CR_LAU).
-
-    Returns ``(numerator, variance_sum)``.  Callers that want the
-    per-cause chi-squared compute ``numerator ** 2 / variance_sum``;
-    callers that want the pooled statistic sum these components across
-    causes before forming the ratio.
-    """
+def _logrank_parts_lau(
+    tb: _TimeBinning, left_mask: np.ndarray, cause: int
+) -> tuple[float, float, float]:
+    """Cause-specific log-rank numerator, variance and the numerator terms'
+    absolute sum, with the Lau-inclusive risk set (competing events stay at
+    risk), as rfSRC ``logrankCR``. The variance is guarded on standard ``nP >= 2``."""
     if left_mask.all() or (~left_mask).all():
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
 
     left_sorted = left_mask[tb.order].astype(np.float64)
     is_cause = (tb.event_sorted == cause).astype(np.float64)
@@ -94,41 +87,19 @@ def _logrank_components(tb: _TimeBinning, left_mask: np.ndarray, cause: int) -> 
     at_risk_inc = at_risk + (np.cumsum(other) - other)
     at_risk_left_inc = at_risk_left + (np.cumsum(other_left) - other_left)
 
-    # Numerator: no variance-style guard needed here; at-risk >= 1 is
-    # guaranteed by construction of the time bins (every bin has at least
-    # one observed subject), so the division is always defined.
+    # Every time bin has at least one observed subject, so at-risk >= 1.
     expected = d * at_risk_left_inc / at_risk_inc
     numerator = float((d_left - expected).sum())
+    magnitude = float((d_left + expected).sum())
 
-    # Variance: guarded by standard parent at-risk >= 2.
-    # With the Lau-inclusive values, nPinc >= nP >= 2 so (nPinc - 1) >= 1.
     valid = at_risk >= 2
     d_v = d[valid]
     arinc_v = at_risk_inc[valid]
     arlinc_v = at_risk_left_inc[valid]
-
     variance = (
         d_v * arlinc_v * (arinc_v - arlinc_v) * (arinc_v - d_v) / (arinc_v**2 * (arinc_v - 1))
     )
-    variance_sum = float(variance.sum())
-
-    return numerator, variance_sum
-
-
-def _logrank_components_std(
-    tb: _TimeBinning, left_mask: np.ndarray, cause: int
-) -> tuple[float, float]:
-    """Cause-specific log-rank numerator and variance using the STANDARD at-risk set.
-
-    Unlike ``_logrank_components`` (Lau-inclusive), subjects with a
-    competing-cause event at time *t* are **removed** from the risk set
-    at times > t.  This is the convention used by rfSRC's
-    ``splitrule="logrank"`` setting.
-
-    Returns ``(numerator, variance_sum)``.
-    """
-    num, var, _ = _logrank_parts_std(tb, left_mask, cause)
-    return num, var
+    return numerator, float(variance.sum()), magnitude
 
 
 def _logrank_parts_std(
@@ -183,41 +154,20 @@ def cause_specific_log_rank_statistic(
     weights: np.ndarray | None = None,
     n_causes: int | None = None,
 ) -> float:
-    """Cause-specific log-rank statistic with optional cause weights.
-
-    Matches rfSRC 3.6.1 ``splitrule="logrank"`` (SURV_LR):
-    - standard at-risk (competing events remove subjects from the cause-k risk set);
-    - single cause: ``num_k² / var_k`` for the given ``cause``;
-    - weighted: ``(Σ_k w_k · num_k)² / (Σ_k w_k² · var_k)``.
-
-    Parameters
-    ----------
-    tb : _TimeBinning
-        Precomputed bin times.
-    left_mask : np.ndarray
-        Boolean left-child indicator.
-    cause : int, default=1
-        Used only when ``weights is None``.
-    weights : np.ndarray or None, default=None
-        Cause weight vector of length ``n_causes``. If given, ``cause`` is ignored.
-    n_causes : int or None, default=None
-        Required when ``weights`` is given. Total number of causes.
-    """
+    """Exact cause log-rank statistic, rounded once, as rfSRC 3.6.1
+    ``splitrule="logrank"``: standard risk set, ``(Σ_k w_k num_k)² / Σ_k w_k² var_k``.
+    Without ``weights``, the single ``cause`` (weight 1 on it)."""
     if left_mask.all() or (~left_mask).all():
         return 0.0
     if weights is None:
-        num, var = _logrank_components_std(tb, left_mask, cause=cause)
-        if var < 1e-12:
-            return 0.0
-        return float(num * num / var)
-    if n_causes is None:
+        n_causes = max(int(tb.event_sorted.max(initial=0)), cause)
+        weights = np.zeros(n_causes)
+        weights[cause - 1] = 1.0
+    elif n_causes is None:
         raise ValueError("n_causes is required when weights is given")
     if len(weights) != n_causes:
         raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
     weights = np.asarray(weights, dtype=np.float64)
-    stat, _, _, nonzero = _weighted_log_rank(tb, left_mask, weights)
-    if nonzero:
-        return stat
     exact = _exact_weighted_log_rank(tb, left_mask, weights)
     return 0.0 if exact is None else float(exact)
 
@@ -237,11 +187,17 @@ def _weighted_log_rank(
     # large weight on it must not erase the other causes on scaling.
     parts = []
     for k, weight in enumerate(weights, start=1):
+        if weight == 0:
+            continue
         num, var, magnitude = _logrank_parts_std(tb, left_mask, cause=k)
-        if var > 0 and weight != 0:
+        if var > 0:
             parts.append((float(weight), num, var, magnitude))
     if not parts:
         return 0.0, 0.0, 0.0, False
+    if len(parts) == 1:  # one cause: the weight cancels from the statistic
+        _, num, var, magnitude = parts[0]
+        stat, lo, hi, nonzero = stat_bounds(num, var, magnitude, tb.n_times)
+        return float(stat), float(lo), float(hi), True if nonzero else None
     weight, num, var, magnitude = (
         np.array(col, dtype=np.float64) for col in zip(*parts, strict=True)
     )
@@ -265,66 +221,48 @@ def _weighted_log_rank(
 
 
 def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -> Fraction | None:
-    """Exact statistic for the exact binary values of ``weights``, from the integer counts.
-    None when the numerator is zero."""
-    left = left_mask[tb.order]
-    ar_all = reverse_cumsum(tb.n_total).astype(np.int64)
-    arl_all = reverse_cumsum(np.bincount(tb.inverse, weights=left, minlength=tb.n_times)).astype(
-        np.int64
-    )
-    num_sum = var_sum = Fraction(0)
-    for k, weight in enumerate(weights, start=1):
-        is_cause = tb.event_sorted == k
-        d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
-        d_left = np.bincount(tb.inverse, weights=is_cause & left, minlength=tb.n_times)
-        m = d > 0
-        rows = zip(
-            d[m].astype(np.int64).tolist(),
-            d_left[m].astype(np.int64).tolist(),
-            ar_all[m].tolist(),
-            arl_all[m].tolist(),
-            strict=True,
-        )
-        num, var = [], []
-        for dk, dl, ar, arl in rows:
-            num.append((dl * ar - dk * arl, ar))
-            if ar >= 2:
-                var.append((dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1)))
-        variance = _exact_sum(var)
-        if variance > 0 and weight != 0:
-            w = Fraction(float(weight))
-            num_sum += w * _exact_sum(num)
-            var_sum += w * w * variance
-    if var_sum == 0 or num_sum == 0:
-        return None
-    return num_sum * num_sum / var_sum
-
-
-def _exact_sum(fractions: list[tuple[int, int]]) -> Fraction:
-    """Sum of p/q over (p, q) pairs over one common denominator."""
-    if not fractions:
-        return Fraction(0)
-    common = math.lcm(*(q for _, q in fractions))
-    return Fraction(sum(p * (common // q) for p, q in fractions), common)
+    """Exact statistic for the exact binary values of ``weights``, from the
+    integer counts. None when the numerator is zero."""
+    A, AL, d, dl = _node_counts(tb, left_mask, len(weights))
+    return exact_statistic(1, A, AL, d, dl, weights)
 
 
 def composite_log_rank_statistic(tb: _TimeBinning, left_mask: np.ndarray, n_causes: int) -> float:
-    """Composite log-rank statistic (pooled standardized across causes).
+    """Composite log-rank ``(Σ_k num_k)² / Σ_k var_k`` with Lau-inclusive risk
+    sets, as rfSRC 3.6.1 ``logRankCR``: signed numerators pool before squaring."""
+    return _composite_bounds(tb, left_mask, n_causes)[0]
 
-    ``L = (sum_k num_k)^2 / sum_k var_k`` where num_k and var_k are the
-    cause-specific log-rank numerator and variance for cause k.  Matches
-    rfSRC 3.6.1 `logRankCR` (SURV_CR_LAU) for the cause-combination rule;
-    the signed numerators pool across causes before squaring, so
-    cancellation across causes can reshape the argmax.
-    """
+
+def _composite_bounds(
+    tb: _TimeBinning, left_mask: np.ndarray, n_causes: int
+) -> tuple[float, float, float, bool | None]:
+    """``(stat, lo, hi, nonzero)`` of the composite statistic, as `_weighted_log_rank`."""
     if left_mask.all() or (~left_mask).all():
-        return 0.0
-    parts = [_logrank_components(tb, left_mask, cause=k) for k in range(1, n_causes + 1)]
-    num_sum = _sum_sorted([num for num, _ in parts])
-    var_sum = _sum_sorted([var for _, var in parts])
-    if var_sum < 1e-12:
-        return 0.0
-    return float(num_sum * num_sum / var_sum)
+        return 0.0, 0.0, 0.0, False
+    parts = [_logrank_parts_lau(tb, left_mask, cause=k) for k in range(1, n_causes + 1)]
+    var_sum = _sum_sorted([var for _, var, _ in parts])
+    if var_sum <= 0.0:  # each variance term is >= 0, so the exact variance is 0
+        return 0.0, 0.0, 0.0, False
+    num_sum = _sum_sorted([num for num, _, _ in parts])
+    magnitude = _sum_sorted([mag for _, _, mag in parts])
+    stat, lo, hi, nonzero = stat_bounds(num_sum, var_sum, magnitude, (tb.n_times + 1) * n_causes)
+    return float(stat), float(lo), float(hi), True if nonzero else None
+
+
+def _node_counts(tb: _TimeBinning, left_mask: np.ndarray, n_causes: int):
+    """Integer at-risk ``A``, ``AL`` and events ``d``, ``dl`` [cause, time] of a split."""
+    left = left_mask[tb.order]
+    A = reverse_cumsum(tb.n_total.astype(np.int64))
+    AL = reverse_cumsum(
+        np.bincount(tb.inverse, weights=left, minlength=tb.n_times).astype(np.int64)
+    )
+    d = np.empty((n_causes, tb.n_times), dtype=np.int64)
+    dl = np.empty((n_causes, tb.n_times), dtype=np.int64)
+    for k in range(n_causes):
+        is_cause = tb.event_sorted == k + 1
+        d[k] = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
+        dl[k] = np.bincount(tb.inverse, weights=is_cause & left, minlength=tb.n_times)
+    return A, AL, d, dl
 
 
 def find_best_split(
@@ -373,23 +311,35 @@ def find_best_split(
         raise ValueError("nsplit > 0 requires an rng")
 
     n_samples, n_features = X.shape
-    best_stat = 0.0
-    best_feature = -1
-    best_threshold = -1.0
-
     tb = bin_times(time, event)
-    weighted = splitrule == "logrank" and cause_weights is not None
-    if weighted:
-        if len(cause_weights) != n_causes:
+    if splitrule == "logrank":
+        # A single cause is the weight vector with one nonzero entry, so
+        # cause=k and that vector choose by the same exact rule.
+        if cause_weights is None:
+            cause_weights = np.zeros(n_causes)
+            cause_weights[cause - 1] = 1.0
+        elif len(cause_weights) != n_causes:
             raise ValueError(f"len(weights)={len(cause_weights)} must equal n_causes={n_causes}")
-        cause_weights = np.asarray(cause_weights, dtype=np.float64)
-        candidates_seen: list[tuple[int, float, float, float, float, bool | None]] = []
+        weights = np.asarray(cause_weights, dtype=np.float64)
 
-    def score(left_mask: np.ndarray) -> float:
-        if splitrule == "logrankCR":
-            return composite_log_rank_statistic(tb, left_mask, n_causes)
-        return cause_specific_log_rank_statistic(tb, left_mask, cause=cause)
+        def bounds(left_mask):
+            return _weighted_log_rank(tb, left_mask, weights)
 
+        def exact(left_mask):
+            return _exact_weighted_log_rank(tb, left_mask, weights)
+
+        causes = [k for k in range(n_causes) if weights[k] != 0]
+    else:
+
+        def bounds(left_mask):
+            return _composite_bounds(tb, left_mask, n_causes)
+
+        def exact(left_mask):
+            return exact_statistic(0, *_node_counts(tb, left_mask, n_causes))
+
+        causes = list(range(n_causes))
+
+    candidates = []
     for feat in range(n_features):
         col = X[:, feat]
         unique_vals = np.unique(col)
@@ -403,52 +353,29 @@ def find_best_split(
             # them, same cardinality as rfSRC's pool (observed values excluding
             # max), and the split boundaries are semantically equivalent.
             k = min(nsplit, len(midpoints_all))
-            candidates = rng.choice(midpoints_all, size=k, replace=False)
+            thresholds = rng.choice(midpoints_all, size=k, replace=False)
         else:
-            candidates = midpoints_all
+            thresholds = midpoints_all
 
-        for t in candidates:
+        for t in thresholds:
             left_mask = col <= t
             n_left = int(left_mask.sum())
-            n_right = n_samples - n_left
-            if n_left < min_samples_leaf or n_right < min_samples_leaf:
+            if n_left < min_samples_leaf or n_samples - n_left < min_samples_leaf:
                 continue
-            if weighted:
-                stat, lo, hi, nonzero = _weighted_log_rank(tb, left_mask, cause_weights)
-                if nonzero is not False:
-                    candidates_seen.append((feat, float(t), stat, lo, hi, nonzero))
-                continue
-            stat = score(left_mask)
-            if stat > best_stat:
-                best_stat = stat
-                best_feature = feat
-                best_threshold = float(t)
+            stat, lo, hi, nonzero = bounds(left_mask)
+            if nonzero is not False:
+                candidates.append(((feat, float(t)), stat, lo, hi, nonzero))
 
-    if weighted and candidates_seen:
-        best = _select_weighted(candidates_seen, X, tb, cause_weights)
-        if best is not None:
-            best_feature, best_threshold, best_stat = best
+    def mask_of(ident):
+        feat, t = ident
+        return X[:, feat] <= t
 
-    return best_feature, best_threshold, best_stat
+    def key_of(ident):
+        A, AL, d, dl = _node_counts(tb, mask_of(ident), n_causes)
+        return side_key(AL, A, dl[causes], d[causes])
 
-
-def _select_weighted(candidates, X, tb, weights) -> tuple[int, float, float] | None:
-    """The first split in scan order with the largest exact statistic.
-
-    Bounds from floating point settle the usual case. Candidates they cannot
-    separate are compared exactly.
-    """
-    floor = max((c[3] for c in candidates if c[5]), default=0.0)
-    close = [c for c in candidates if c[4] >= floor]
-    if len(close) == 1 and close[0][5]:
-        return close[0][0], close[0][1], close[0][2]
-    exact = []
-    for feat, t, *_ in close:
-        result = _exact_weighted_log_rank(tb, X[:, feat] <= t, weights)
-        if result is not None:
-            exact.append((feat, t, result))
-    if not exact:
-        return None
-    # max keeps the first of equal statistics, so ties go to scan order.
-    feat, t, top = max(exact, key=lambda c: c[2])
-    return feat, t, float(top)
+    chosen = select(candidates, lambda ident: exact(mask_of(ident)), key_of)
+    if chosen is None:
+        return -1, -1.0, 0.0
+    (feat, t), stat = chosen
+    return feat, t, stat

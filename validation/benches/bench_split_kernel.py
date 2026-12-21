@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from comprisk._hist_splits import _best_split_in_feature, _node_histograms, find_best_split_hist
+from comprisk._hist_splits import _node_histograms, _scan_feature, find_best_split_hist
 
 
 def _make_node_inputs(n: int, p: int, seed: int, n_bins: int, n_time_bins: int):
@@ -48,7 +48,7 @@ def main() -> None:
         bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
     )
     mask = np.ones(n_bins - 1, dtype=np.bool_)
-    _best_split_in_feature(event_hist[0], at_risk[0], n_bin[0], 3, mask)
+    _scan_feature(event_hist[0], at_risk[0], n_bin[0], 3, mask, 0, 1)
     _ = find_best_split_hist(X_binned, t_idx, event, sel, n_bins, n_causes, n_time_bins, 3)
 
     rows = []
@@ -67,7 +67,7 @@ def main() -> None:
         )
         med_split, min_split = _time_fn(
             lambda event_hist=event_hist, at_risk=at_risk, n_bin=n_bin: [
-                _best_split_in_feature(event_hist[f], at_risk[f], n_bin[f], 3, mask)
+                _scan_feature(event_hist[f], at_risk[f], n_bin[f], 3, mask, 0, 1)
                 for f in range(mtry)
             ],
             reps=5,
@@ -100,7 +100,7 @@ def main() -> None:
             f"Setup: p={mtry}, n_bins={n_bins}, n_causes={n_causes}, n_time_bins={n_time_bins}.\n\n"
         )
         f.write(
-            "| n | _node_histograms (ms) | _best_split_in_feature x mtry (ms) | find_best_split_hist (ms) | hist % | split % |\n"
+            "| n | _node_histograms (ms) | _scan_feature x mtry (ms) | find_best_split_hist (ms) | hist % | split % |\n"
         )
         f.write("|---|---|---|---|---|---|\n")
         for r in rows:

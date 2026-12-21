@@ -6,9 +6,6 @@ import numpy as np
 import pytest
 
 from comprisk._hist_splits import (
-    _best_split_in_feature,
-    _best_split_in_feature_lr,
-    _node_histograms,
     find_best_split_hist,
     find_best_split_hist_batched,
 )
@@ -36,27 +33,20 @@ def _legacy_best(
     splitrule: str,
     cause: int,
 ):
-    """Reference: legacy per-feature scan — mirrors find_best_split_hist for the exhaustive path."""
+    """Reference: the per-feature scan of find_best_split_hist, exhaustive path."""
     mtry = X_binned.shape[1]
-    selected = np.arange(mtry, dtype=np.int64)
-    bin_sub = np.ascontiguousarray(X_binned[:, selected])
-    event_hist, at_risk, n_bin = _node_histograms(
-        bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
+    return find_best_split_hist(
+        X_binned,
+        t_idx,
+        event,
+        np.arange(mtry, dtype=np.int64),
+        n_bins,
+        n_causes,
+        n_time_bins,
+        min_samples_leaf,
+        splitrule=splitrule,
+        cause=cause,
     )
-    mask = np.ones(n_bins - 1, dtype=np.bool_)
-    best_f, best_b, best_s = -1, 0, 0.0
-    for f in range(mtry):
-        if splitrule == "logrankCR":
-            bi, st = _best_split_in_feature(
-                event_hist[f], at_risk[f], n_bin[f], min_samples_leaf, mask
-            )
-        else:
-            bi, st = _best_split_in_feature_lr(
-                event_hist[f], at_risk[f], n_bin[f], min_samples_leaf, cause, mask
-            )
-        if st > best_s:
-            best_s, best_b, best_f = st, int(bi), f
-    return best_f, best_b, best_s
 
 
 @pytest.mark.parametrize("seed", list(range(5)))

@@ -16,6 +16,10 @@ walk. All 50 trees retain the same splits and raw counts.
 Setting a CIF to exactly 1 once one cause has exhausted the risk set
 changed a further 228 entries in 4 leaves, each 1 or 2 ulps below 1. To
 derive this digest from the previous one, apply that rule to the counts.
+The exact split rule changed 10 of the 50 trees. Of the 146 nodes it
+compared exactly, 10 chose differently from the first float maximum: 9
+exact ties, which now go to the candidate tried first, and 1 node whose
+best statistic is exactly zero, which is now a leaf.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import numpy as np
 from comprisk import CompetingRiskForest
 from tests._tree_walkers import walk_tree
 
-ANCHOR_SHA256 = "869c2f11f144e2ca12ef39c912f129bb2ac9f43a29fd5e7b6e6ad118fae61f00"
+ANCHOR_SHA256 = "3a80445ae84139debfffaf9a7d604c80d9b61e7c25674a04b7a7eacf559a6906"
 
 
 def _fit_forest() -> CompetingRiskForest:
