@@ -149,3 +149,17 @@ def test_statistic_is_exact_for_weights_far_apart():
     stat = cause_specific_log_rank_statistic(tb, left, weights=[1.0, 2.0**-450], n_causes=2)
     assert stat > 0
     assert stat == pytest.approx(cause_specific_log_rank_statistic(tb, left, cause=1), rel=1e-12)
+
+
+def test_far_apart_weights_fit_under_strict_floating_point_errors():
+    # Scaling a weight 2^-1074 below the largest underflows; the split then
+    # comes from exact arithmetic, so strict error handling changes nothing.
+    X = np.array([[-3.0], [-3.0], [2.0], [2.0], [2.0], [2.0]])
+    time, event = np.array([2, 4, 4, 2, 5, 6.0]), np.array([1, 2, 1, 2, 2, 0])
+    weights = np.array([1.0, 2.0**-1074])
+    with np.errstate(all="raise"):
+        strict = find_best_split(X, time, event, 2, 1, splitrule="logrank", cause_weights=weights)
+    assert strict == find_best_split(
+        X, time, event, 2, 1, splitrule="logrank", cause_weights=weights
+    )
+    assert strict[0] == 0

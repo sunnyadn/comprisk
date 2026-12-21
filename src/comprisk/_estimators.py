@@ -21,7 +21,10 @@ def scale_by_power_of_two(weights) -> np.ndarray:
     largest = float(np.max(np.abs(w)))
     if largest == 0.0 or not np.isfinite(largest):
         return w
-    return np.ldexp(w, -np.frexp(largest)[1])
+    # A weight far below the largest can underflow; callers send weights below
+    # 2^-400 to exact arithmetic, so the rounded value is never relied on.
+    with np.errstate(under="ignore"):
+        return np.ldexp(w, -np.frexp(largest)[1])
 
 
 def _finish_cif(cif, n_times: int, n_trees: int = 0):
