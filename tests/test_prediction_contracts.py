@@ -91,6 +91,9 @@ def test_missing_query_time_does_not_select_the_last_jump():
     aj = cr.CumulativeIncidence().fit(t, e)
     with pytest.raises(ValueError, match="NaN"):
         aj.timepoints([1, np.nan, 10])
+    # All censored: no curves, and NaN is still refused.
+    with pytest.raises(ValueError, match="NaN"):
+        cr.CumulativeIncidence().fit([2, 3], [0, 0]).timepoints([np.nan])
     for fit in [cr.FineGrayRegression(), cr.PenalizedFineGrayRegression(lambdas=[0.04], n_jobs=1)]:
         fit.fit(x, t, e)
         with pytest.raises(ValueError, match="NaN"):

@@ -372,6 +372,9 @@ class CumulativeIncidence:
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
 
         t_arr = as_array(t, "Prediction times", np.float64)
+        if np.isnan(t_arr).any():
+            # Also when there is no curve to evaluate, as after an all-censored fit.
+            raise ValueError("Prediction times must not contain NaN")
         keys = sorted(self.curves_.keys(), key=lambda gk: (str(gk[0]), gk[1]))
         self._timepoints_keys_ = keys
 
