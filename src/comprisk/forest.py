@@ -364,7 +364,7 @@ class CompetingRiskForest(BaseEstimator):
 
         if self.cause_weights is not None:
             cw = check_cause_weights(self.cause_weights, n_causes)
-            self._cause_weights_arr = cw
+            self._cause_weights_arr = cw.copy()  # the caller may change theirs later
         else:
             self._cause_weights_arr = None
 
