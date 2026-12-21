@@ -61,6 +61,17 @@ the counts show that one cause removed every subject at risk. At this cell
 on pbc, this changes 1,206 of 111,760 values, from 1 plus or minus at most
 2 units in the last place to exactly 1. On hd, no value changes.
 
+From the same release, when two split candidates have exactly the same
+log-rank statistic, every mode keeps the one tried first, and a node whose
+best statistic is exactly zero is a leaf. At this cell this changes no
+prediction on pbc or hd. On follic and synthetic it changes the tree of
+one seed out of ten, and in both that tree moves closer to
+randomForestSRC 3.6.2: the mean |ΔCIF| of that seed falls from 0.0085 to
+0.0010 on follic and from 0.137 to 0.135 on synthetic. Rerun against
+randomForestSRC 3.6.2 just before and after this change, `cross_p95_cif`
+is 0.0250 on follic both times (the table's 0.0366 was not re-measured)
+and goes from 0.5635 to 0.5630 on synthetic.
+
 On hd, and on pbc for 0.12.0, this shows that the underlying log-rank
 computation, split selection given identical candidates, tree
 construction given identical data, and leaf-level Aalen–Johansen CIF

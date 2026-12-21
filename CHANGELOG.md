@@ -25,6 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is its nearest float: [0.3, 0.1] is not exactly 3:1, and [0.1, 0.2, 0.3]
   does not cancel. For an exact ratio pass whole numbers, for example
   [3, 1].
+- Without cause weights, every forest chooses its splits by one exact
+  rule, in reference and default mode and on the GPU. Each candidate's
+  log-rank statistic gets a rounding bound. When the bounds cannot tell
+  the best candidate from the others, or from zero, the forest compares
+  those candidates exactly from the integer counts. When two candidates
+  tie exactly, it keeps the one tried first: features in the order drawn
+  at the node, and within a feature, cut points in the order tried. A node whose best statistic is exactly
+  zero is a leaf. Before, rounding noise could pick a later candidate of
+  an exact tie, and a statistic of zero up to rounding could split a node.
+  Trees can therefore change where candidates tie exactly, and their
+  predictions with them. The single-tree, fully deterministic comparison
+  with randomForestSRC on pbc and hd gives the same predictions as
+  before this change.
+  `cause=k` splits exactly as the one-hot weight vector with 1 at cause
+  k. Fitting takes up to about 60% longer in default mode on small data
+  (pbc: 0.22 s to 0.36 s per 100 trees); reference mode takes about the
+  same time.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
@@ -45,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cause_weights` must be non-negative, with at least one positive
   weight. Before, the forest accepted negative weights, and all-zero
   weights gave a tree with one leaf.
+- A forest `cause` must be an integer, and gives a TypeError otherwise.
+  Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
+  Numba or indexing error.
 - `tau` in `concordance_index_ci`, `concordance_index_delta_ci` and
   `concordance_index_uno_cr` must be a non-negative number or None.
   Before, a NaN `tau` gave a NaN result.
@@ -106,7 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tables in pickles from earlier versions and compute them again from the
   stored counts.
 - Composite importance scales the cause weights before it adds them, so
-  very large weights do not overflow.
+  very large weights do not overflow. Scaling a weight far below the
+  largest no longer stops a fit run under `np.errstate(all="raise")`; such
+  a weight already goes to exact arithmetic.
+- Forests accept `cause` in fitting and prediction, and the `causes` list
+  of `compute_importance`, in any NumPy or Python integer type, mixed in
+  one call. Before, a list such as `[1, np.uint64(2)]` made out-of-bag
+  importance fail with an IndexError.
+- Forests keep a copy of `cause_weights` at fit. Before, changing the
+  caller's array after the fit changed composite importance.
 - Estimators and evaluation functions reject NumPy masked entries in
   features, times, events, groups, cause weights and predicted
   probabilities. This includes structured outcome arrays and masked arrays

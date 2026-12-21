@@ -141,9 +141,13 @@ class CompetingRiskForest(BaseEstimator):
         matches rfSRC 3.6.1 ``SURV_CR_LAU``. ``"logrank"`` is the
         cause-specific log-rank (standard at-risk — competing-cause
         events remove the subject from the target-cause risk set);
-        matches rfSRC 3.6.1 ``SURV_LR``.
+        matches rfSRC 3.6.1 ``SURV_LR``. Without ``cause_weights``, every
+        mode and device compares the candidates on the exact statistic of
+        the counts: when two candidates tie exactly, the one tried first
+        wins, and a node whose best statistic is exactly zero is a leaf.
     cause : int, default=1
-        1-based cause index for ``splitrule="logrank"``. Ignored when
+        1-based cause index for ``splitrule="logrank"``, of any integer
+        type. It splits exactly as the one-hot ``cause_weights``. Ignored when
         ``splitrule="logrankCR"`` or when ``cause_weights`` is given.
     cause_weights : array-like of float or None, default=None
         Finite, non-negative per-cause weight vector of length
