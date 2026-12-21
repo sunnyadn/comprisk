@@ -315,17 +315,6 @@ def _integrate_steps(events, at_risk, deaths, spans, n_causes) -> list[int]:
     return [*acc, den]
 
 
-def integrated_cif_exact(event_counts, at_risk, time_grid) -> np.ndarray:
-    """Aalen-Johansen CIF of each cause integrated over ``time_grid``, rounded once.
-
-    Same value as the left Riemann sum of :func:`aalen_johansen_from_counts`,
-    computed exactly from the integer counts and the grid floats.
-    """
-    return integrated_cif_exact_leaves(
-        np.asarray(event_counts)[None], np.asarray(at_risk)[None], time_grid
-    )[0]
-
-
 def _leaf_numerators(event_counts, at_risk, time_grid):
     """Yield ``(leaf, numerators, den)`` for each leaf with an event: the
     integrated CIF of cause k is exactly ``numerators[k] / den``."""
@@ -350,9 +339,9 @@ def _leaf_numerators(event_counts, at_risk, time_grid):
 
 
 def integrated_cif_exact_leaves(event_counts, at_risk, time_grid, *, parts=False) -> np.ndarray:
-    """:func:`integrated_cif_exact` for each leaf: counts of shape
-    ``(n_leaves, n_causes, n_times)`` and ``(n_leaves, n_times)``, result
-    ``(n_leaves, n_causes)``.
+    """Integrated Aalen-Johansen CIF of each cause and leaf, rounded once:
+    counts of shape ``(n_leaves, n_causes, n_times)`` and
+    ``(n_leaves, n_times)``, result ``(n_leaves, n_causes)``.
 
     With ``parts=True`` the result is ``(n_leaves, n_causes, 2)``: the
     rounded value and the rounded remainder, whose sum is within a relative

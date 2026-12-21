@@ -730,7 +730,7 @@ def test_rounding_from_two_parts_matches_exact_division(n_terms):
 def test_exact_integrated_cif_matches_a_rational_oracle():
     from fractions import Fraction
 
-    from comprisk._estimators import integrated_cif_exact
+    from comprisk._estimators import integrated_cif_exact_leaves
 
     rng = np.random.default_rng(3)
     for _ in range(200):
@@ -759,7 +759,7 @@ def test_exact_integrated_cif_matches_a_rational_oracle():
                 )
                 for k in range(2)
             ]
-        got = integrated_cif_exact(events, at_risk, grid)
+        got = integrated_cif_exact_leaves(events[None], at_risk[None], grid)[0]
         assert got.tolist() == [float(w) for w in want]
 
 
