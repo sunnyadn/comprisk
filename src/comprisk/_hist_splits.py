@@ -248,6 +248,93 @@ def _sum_sorted(parts: np.ndarray, n: int) -> float:
     return total
 
 
+@njit(cache=True, nogil=True)
+def _left_counts(at_risk, event_hist, f, b, times, rule, cause_idx, out):
+    """Left at-risk and counted events of cut ``b`` of feature ``f`` at ``times``,
+    into ``out``: the counts the statistic depends on (see ``side_key``)."""
+    n_causes = event_hist.shape[2]
+    j = 0
+    for t in times:
+        a = 0
+        for bb in range(b + 1):
+            a += at_risk[f, bb, t]
+        out[j] = a
+        j += 1
+        for k in range(n_causes):
+            if rule == 1 and k != cause_idx:
+                continue
+            d = 0
+            for bb in range(b + 1):
+                d += event_hist[f, bb, k, t]
+            out[j] = d
+            j += 1
+
+
+@njit(cache=True, nogil=True)
+def _one_statistic(
+    at_risk, event_hist, cand_f, cand_b, cand_hi, cand_nz, n_cand, floor, rule, cause
+):
+    """Index of the first candidate with ``hi >= floor`` when all such candidates
+    have the same left counts at the event times, up to mirroring, and one is
+    certainly not zero; else -1. Such candidates tie exactly (``side_key``), so the
+    first wins without exact arithmetic."""
+    n_causes = event_hist.shape[2]
+    cause_idx = cause - 1
+    d_total = event_hist[0].sum(axis=0)  # [cause, time], the same for every feature
+    a_total = at_risk[0].sum(axis=0)
+    n_t = 0
+    for t in range(d_total.shape[1]):
+        hit = d_total[cause_idx, t] > 0
+        if rule == 0:
+            hit = d_total[:, t].sum() > 0
+        if hit:
+            n_t += 1
+    times = np.empty(n_t, dtype=np.int64)
+    j = 0
+    for t in range(d_total.shape[1]):
+        hit = d_total[cause_idx, t] > 0
+        if rule == 0:
+            hit = d_total[:, t].sum() > 0
+        if hit:
+            times[j] = t
+            j += 1
+    width = n_t * (1 + (n_causes if rule == 0 else 1))
+    total = np.empty(width, dtype=np.int64)
+    j = 0
+    for t in times:
+        total[j] = a_total[t]
+        j += 1
+        for k in range(n_causes):
+            if rule == 1 and k != cause_idx:
+                continue
+            total[j] = d_total[k, t]
+            j += 1
+    first = -1
+    nonzero = False
+    ref = np.empty(width, dtype=np.int64)
+    cur = np.empty(width, dtype=np.int64)
+    for i in range(n_cand):
+        if not (cand_hi[i] > 0.0 and cand_hi[i] >= floor):
+            continue
+        if first < 0:
+            first = i
+            _left_counts(at_risk, event_hist, cand_f[i], cand_b[i], times, rule, cause_idx, ref)
+        else:
+            _left_counts(at_risk, event_hist, cand_f[i], cand_b[i], times, rule, cause_idx, cur)
+            same = True
+            mirror = True
+            for j in range(width):
+                if cur[j] != ref[j]:
+                    same = False
+                if cur[j] != total[j] - ref[j]:
+                    mirror = False
+            if not (same or mirror):
+                return -1
+        if cand_nz[i]:
+            nonzero = True
+    return first if nonzero else -1
+
+
 @njit(cache=True, nogil=True, fastmath=True)
 def find_best_split_hist_batched(
     X_binned: np.ndarray,  # (n_node, mtry) uint8
@@ -316,6 +403,12 @@ def find_best_split_hist_batched(
     cause_idx = cause - 1
     n_terms = n_time_bins * (n_causes if splitrule_code == 0 else 1)
     mag_parts = np.empty(n_causes, dtype=np.float64)
+    cand_f = np.empty(mtry * (n_bins - 1), dtype=np.int64)
+    cand_b = np.empty(mtry * (n_bins - 1), dtype=np.int64)
+    cand_s = np.empty(mtry * (n_bins - 1), dtype=np.float64)
+    cand_hi = np.empty(mtry * (n_bins - 1), dtype=np.float64)
+    cand_nz = np.empty(mtry * (n_bins - 1), dtype=np.bool_)
+    n_cand = 0
 
     for f in range(mtry):
         at_risk_total = at_risk[f].sum(axis=0).astype(np.float64)
@@ -414,6 +507,12 @@ def find_best_split_hist_batched(
             if not var_sum > 0.0:
                 continue  # each variance term is >= 0, so the exact variance is 0
             stat_total, lo, hi, nz = stat_bounds(num_sum, var_sum, magnitude, n_terms)
+            cand_f[n_cand] = f
+            cand_b[n_cand] = b
+            cand_s[n_cand] = stat_total
+            cand_hi[n_cand] = hi
+            cand_nz[n_cand] = nz
+            n_cand += 1
             if hi > feat_hi[f]:
                 feat_hi[f] = hi
             if stat_total > best_s:
@@ -432,8 +531,14 @@ def find_best_split_hist_batched(
         return best_f, best_b, best_s
     if best_f < 0 and others_hi == 0.0:
         return -1, 0, 0.0
-    # The bounds cannot decide: compare the candidates still in question exactly.
+    # The bounds cannot decide. Candidates with the same counts tie exactly;
+    # otherwise compare the candidates still in question exactly.
     floor = best_lo if best_nz else 0.0
+    i = _one_statistic(
+        at_risk, event_hist, cand_f, cand_b, cand_hi, cand_nz, n_cand, floor, splitrule_code, cause
+    )
+    if i >= 0:
+        return cand_f[i], cand_b[i], cand_s[i]
     n_open = 0
     open_features = np.empty(mtry, dtype=np.int64)
     for f in range(mtry):

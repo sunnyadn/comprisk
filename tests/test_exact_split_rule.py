@@ -330,3 +330,41 @@ def test_gpu_host_step_settles_undecided_nodes_exactly(nodes, rule_cause):
     for i in range(len(nodes)):
         got = None if feat[i] < 0 else (int(feat[i]), int(bins[i]))
         assert got == data[i][4]
+
+
+def test_splits_that_differ_only_at_times_without_events_share_a_key():
+    from comprisk._split_decision import side_key
+
+    A = np.array([4, 3, 2, 1])  # at risk at times 0..3
+    d = np.array([[1, 0, 1, 0], [0, 1, 0, 0]])  # [cause, time]; no event at time 3
+    dl = np.array([[1, 0, 0, 0], [0, 0, 0, 0]])
+    # The two splits differ only in the row censored at time 3.
+    assert side_key(np.array([2, 1, 1, 1]), A, dl, d) == side_key(np.array([2, 1, 1, 0]), A, dl, d)
+    # A split and its mirror share a key; a different count at an event time does not.
+    mirror = side_key(A - np.array([2, 1, 1, 1]), A, d - dl, d)
+    assert mirror == side_key(np.array([2, 1, 1, 1]), A, dl, d)
+    assert side_key(np.array([2, 2, 1, 1]), A, dl, d) != side_key(np.array([2, 1, 1, 1]), A, dl, d)
+
+
+@pytest.mark.parametrize("rule_cause", [(0, 1), (1, 1)])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_equal_counts_at_event_times_tie_without_exact_arithmetic(monkeypatch, rule_cause, order):
+    # Feature A isolates rows 0 and 5, feature B rows 0 and 6. Rows 5 and 6 are
+    # censored after the last event, so the two splits tie exactly.
+    import comprisk._hist_splits as hs
+
+    def refuse(*args):
+        raise AssertionError("went to exact arithmetic")
+
+    monkeypatch.setattr(hs, "_resolve_node", refuse)
+    a = np.array([0, 1, 1, 1, 1, 0, 1], dtype=np.uint8)
+    b = np.array([0, 1, 1, 1, 1, 1, 0], dtype=np.uint8)
+    Xb = np.c_[(a, b)[order[0]], (a, b)[order[1]]]
+    t_idx = np.array([0, 1, 1, 2, 2, 3, 3], dtype=np.int32)
+    event = np.array([1, 2, 1, 2, 1, 0, 0], dtype=np.int64)
+    mask = np.ones((2, 3), dtype=np.bool_)
+    rule, cause = rule_cause
+    f, b_, stat = find_best_split_hist_batched(Xb, t_idx, event, 4, 2, 4, 1, rule, cause, mask)
+    assert (f, b_) == (0, 0)
+    want = exact(t_idx, event, a == 0, rule, cause, 2)
+    assert stat == pytest.approx(float(want), rel=1e-12)

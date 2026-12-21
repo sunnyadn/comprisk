@@ -88,20 +88,24 @@ def exact_statistic(rule, A, AL, d, dl, weights=None):
 def select(candidates, exact_of, key_of):
     """``(ident, stat)`` of the largest exact statistic among ``(ident, stat, lo, hi,
     nonzero)`` candidates in scan order, first on ties, or None. Equal ``key_of``
-    means equal counts up to mirroring, so a repeated key cannot win."""
+    means equal statistics, so only the first of a key is computed exactly."""
     floor = max((c[2] for c in candidates if c[4] is True), default=0.0)
     close = [c for c in candidates if c[4] is not False and c[3] > 0.0 and c[3] >= floor]
     if not close:
         return None
     if len(close) == 1 and close[0][4] is True:
         return close[0][0], close[0][1]
-    seen = set()
-    best = top = None
+    firsts = {}
+    nonzero = set()
     for c in close:
         key = key_of(c[0])
-        if key in seen:
-            continue
-        seen.add(key)
+        firsts.setdefault(key, c)
+        if c[4] is True:
+            nonzero.add(key)
+    if len(firsts) == 1 and nonzero:  # one statistic, certainly not zero
+        return close[0][0], close[0][1]
+    best = top = None
+    for c in firsts.values():
         result = exact_of(c[0])
         if result is not None and (top is None or result > top):
             best, top = c[0], result
@@ -110,13 +114,17 @@ def select(candidates, exact_of, key_of):
     return best, float(top)
 
 
-def side_key(*arrays) -> bytes:
-    """Bytes of the left counts or of the right counts, whichever is smaller, so a
-    split and its mirror share a key. Arguments alternate ``left, total``."""
-    left = [np.ascontiguousarray(a, dtype=np.int64) for a in arrays[0::2]]
-    total = [np.ascontiguousarray(a, dtype=np.int64) for a in arrays[1::2]]
-    a = b"".join(x.tobytes() for x in left)
-    b = b"".join((t - x).tobytes() for x, t in zip(left, total, strict=True))
+def side_key(AL, A, dl, d) -> bytes:
+    """Key of a split from its left at-risk ``AL`` and events ``dl`` and the node's
+    ``A`` and ``d`` ([cause, time] or [time]). The statistic depends only on the
+    times with an event in ``d``, and a split and its mirror have the same
+    statistic, so equal keys mean equal statistics."""
+    d = np.asarray(d, dtype=np.int64)
+    times = (d != 0).reshape(-1, d.shape[-1]).any(axis=0)
+    left = [np.asarray(AL, dtype=np.int64)[times], np.asarray(dl, dtype=np.int64)[..., times]]
+    total = [np.asarray(A, dtype=np.int64)[times], d[..., times]]
+    a = b"".join(np.ascontiguousarray(x).tobytes() for x in left)
+    b = b"".join(np.ascontiguousarray(t - x).tobytes() for x, t in zip(left, total, strict=True))
     return min(a, b)
 
 
