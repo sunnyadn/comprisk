@@ -24,6 +24,7 @@ from comprisk._validation import (
     as_array,
     check_int64_range,
     check_time_event,
+    integer_list_codes,
     recode_censoring,
     validate_predict_X,
 )
@@ -75,7 +76,9 @@ class Surv:
             Fields ``(name_event, name_time)``, dtypes ``int64`` and
             ``float64``.
         """
-        event_arr = as_array(event, "event")
+        event_arr = integer_list_codes(event)
+        if event_arr is None:
+            event_arr = as_array(event, "event")
         time_arr = as_array(time, "time", np.float64)
         if event_arr.ndim != 1 or time_arr.ndim != 1:
             raise ValueError("event and time must be 1-D arrays")

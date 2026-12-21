@@ -232,6 +232,20 @@ def _object_codes(event_raw: np.ndarray) -> np.ndarray:
     return np.array(out, dtype=np.int64)
 
 
+def integer_list_codes(event):
+    """int64 codes of a list or tuple of integers and bools, each read on its own;
+    ``None`` for anything else. NumPy would give a list of different integer
+    types (``[np.uint64(1), 2]``) a float dtype and round large codes."""
+    if not isinstance(event, (list, tuple)) or not event:
+        return None
+    if not all(isinstance(v, (numbers.Integral, np.bool_)) for v in event):
+        return None
+    _reject_masked(event, "event")
+    held = np.empty(len(event), dtype=object)
+    held[:] = list(event)
+    return _object_codes(held)
+
+
 def check_int64_range(event_raw: np.ndarray) -> None:
     """Raise unless every code of an integer, bool or (finite) float array fits int64.
 
