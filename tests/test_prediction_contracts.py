@@ -1,7 +1,7 @@
 """Invariants of the public prediction, scoring and archive interfaces."""
 
 import pickle
-from decimal import Decimal
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -348,36 +348,58 @@ def one_split(**kwargs):
     return forest("reference", max_depth=1, min_samples_split=2, min_samples_leaf=1, **kwargs)
 
 
-@pytest.mark.parametrize("weights", [[1.0, 2.0, 3.0], [0.1, 0.2, 0.3], [3e-9, 6e-9, 9e-9]])
-@pytest.mark.parametrize("sign", [-1, 1])
-def test_weighted_numerators_that_cancel_give_no_split(weights, sign):
-    # At time 3 each cause contributes 1/2, 1/2 and -1/2 to the numerator,
-    # so the weighted numerator is exactly 0 in decimal.
+def cancelling_split(weights, sign):
+    # At time 3 the causes contribute 1/2, 1/2 and -1/2 to the numerator.
     x = sign * np.array([-2.0, -2.0, 4.0, 4.0])[:, None]
     t = [3.0, 3.0, 3.0, 8.0]
     e = [1, 2, 3, 0]
     stat = cause_specific_log_rank_statistic(
         bin_times(np.array(t), np.array(e)), x[:, 0] < 0, weights=weights, n_causes=3
     )
+    return x, stat, one_split(cause_weights=weights).fit(x, t, e)
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [1.0, 2.0, 3.0],
+        [0.25, 0.5, 0.75],
+        [2.0**-40, 2.0**-39, 3 * 2.0**-40],
+        [2.0**-1070, 2.0**-1069, 3 * 2.0**-1070],
+    ],
+)
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_weighted_numerators_that_cancel_give_no_split(weights, sign):
+    # w1 + w2 = w3 exactly in binary, so the weighted numerator is exactly 0.
+    assert Fraction(weights[0]) + Fraction(weights[1]) == Fraction(weights[2])
+    x, stat, fit = cancelling_split(weights, sign)
     assert stat == 0
-    fit = one_split(cause_weights=weights).fit(x, t, e)
     assert fit.trees_[0].is_leaf
     np.testing.assert_array_equal(fit.predict_cif(x, [3])[:, 0, 0], 0.25)
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_decimal_weights_that_cancel_only_in_decimal_split(sign):
+    # 0.1 + 0.2 is not 0.3 in binary, so these weights do not cancel.
+    weights = [0.1, 0.2, 0.3]
+    assert Fraction(weights[0]) + Fraction(weights[1]) != Fraction(weights[2])
+    _, stat, fit = cancelling_split(weights, sign)
+    assert stat > 0
+    assert not fit.trees_[0].is_leaf
+
+
 @pytest.mark.parametrize(
-    "unit", [1.0, 0.3, 0.1, 0.7, 1.3, 2.9, 0.07, 1e-3, 7e-5, 13.0, 2.0**-40, 1e-322]
+    "unit", [1.0, 0.75, 1.25, 3.0, 13.0, 2.0**-40, 1e-322, 2.0**-1074, 2.0**1000]
 )
-@pytest.mark.parametrize("written", [True, False])
-def test_weight_units_keep_the_tie_rule(unit, written):
+def test_weight_units_keep_the_tie_rule(unit):
     # Both features give the statistic 55/107 at weights 5:1. A tie goes to
-    # the lower feature index, whatever the units of the weights: written as
-    # decimals, for example [0.35, 0.07], or computed, for example
-    # [5 * 0.07, 0.07], where 5 * 0.07 is 0.35000000000000003.
+    # the lower feature index whatever the units, as long as the weights are
+    # exactly 5:1 in binary. [0.35, 0.07] is not: 0.35 is not five times 0.07.
+    weights = [5 * unit, unit]
+    assert Fraction(weights[0]) == 5 * Fraction(unit)
     x = np.array([[0, 0], [1, 0]] + [[0, 1]] * 5 + [[1, 0]] * 4 + [[1, 1]], dtype=float)
     t = [3.0] * 7 + [8.0] * 5
     e = [1, 1] + [2] * 5 + [0] * 5
-    weights = [float(5 * Decimal(repr(unit))) if written else 5 * unit, unit]
     fit = one_split(cause_weights=weights, max_features=None).fit(x, t, e)
     assert fit.trees_[0].feature == 0
 

@@ -1,6 +1,6 @@
 """Weighted logrank splits against an exact oracle written with Fractions."""
 
-from decimal import Decimal
+import math
 from fractions import Fraction
 from itertools import pairwise
 
@@ -18,8 +18,8 @@ from comprisk._splits import (
 
 
 def exact(time, event, left, weights):
-    """Exact statistic for the weights as written in decimal, or None when
-    the numerator is zero."""
+    """Exact statistic at the weights' binary values, or None when the
+    numerator is zero."""
     num = var = Fraction(0)
     for k, w in enumerate(weights, start=1):
         n_k = v_k = Fraction(0)
@@ -32,7 +32,7 @@ def exact(time, event, left, weights):
             if ar >= 2:
                 v_k += Fraction(dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1))
         if v_k > 0 and w != 0:
-            w = Fraction(str(w))
+            w = Fraction(float(w))
             num += w * n_k
             var += w * w * v_k
     if var == 0 or num == 0:
@@ -75,12 +75,27 @@ def sample(n_max, n_values):
     )
 
 
-units = st.sampled_from(["1", "0.1", "0.3", "0.7", "1.3", "7e-9", "3e-170", "2e200"])
+# Units with a short binary significand, so whole multiples of them are exact,
+# from the subnormal range to near the overflow threshold.
+units = st.sampled_from(
+    [
+        1.0,
+        0.75,
+        1.25,
+        3.0,
+        math.ldexp(5, -30),
+        math.ldexp(1, -1070),
+        math.ldexp(3, -1060),
+        math.ldexp(7, 900),
+    ]
+)
 
 
 def written(ints, unit):
-    """Weights as a user writes them in decimal, for example 0.3 and 0.9."""
-    return [float(i * Decimal(unit)) for i in ints]
+    """Whole multiples of ``unit``, exactly proportional to ``ints``."""
+    out = [i * unit for i in ints]
+    assert [Fraction(o) for o in out] == [i * Fraction(unit) for i in ints]
+    return out
 
 
 ints = st.lists(st.integers(-4, 4), min_size=3, max_size=3)

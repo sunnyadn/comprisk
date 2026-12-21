@@ -145,10 +145,15 @@ class CompetingRiskForest(BaseEstimator):
         1-based cause index for ``splitrule="logrank"``. Ignored when
         ``splitrule="logrankCR"`` or when ``cause_weights`` is given.
     cause_weights : array-like of float or None, default=None
-        Finite per-cause weight vector of length ``n_causes`` for
+        Finite, non-negative per-cause weight vector of length
+        ``n_causes``, with at least one positive weight, for
         ``splitrule="logrank"``. When supplied, uses the weighted
         combination ``(Σ_k w_k num_k)² / (Σ_k w_k² var_k)`` and
-        ``cause`` is ignored. Supported in ``mode="reference"`` only;
+        ``cause`` is ignored. Each weight is used at its exact binary
+        value, so exactly proportional weights select the same splits.
+        A decimal weight is its nearest float: ``[0.3, 0.1]`` is not
+        exactly 3:1; for an exact ratio pass whole numbers such as
+        ``[3, 1]``. Supported in ``mode="reference"`` only;
         passing this in ``mode="default"`` raises
         ``NotImplementedError`` (see CHANGELOG note on weighted
         histogram kernel deferral).

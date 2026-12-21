@@ -16,16 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (results can change)
 
 - With cause weights (`splitrule="logrank"`, reference mode), the forest
-  reads the weights as the simplest ratio of whole numbers that the floats
-  allow, for example [0.3, 0.1] as 3:1. It compares candidate splits on
-  exact values from the counts. It does not split when the weighted causes
-  cancel exactly, for example with weights [0.1, 0.2, 0.3]. When two
+  uses each weight at its exact binary value and compares candidate splits
+  on exact values from the counts. It does not split when the weighted
+  causes cancel exactly, for example with weights [1, 2, 3]. When two
   splits have the same statistic, it keeps the first one it found. So
-  weights in other units select the same split, whether they are written,
-  for example [5, 1] or [1.5, 0.3], or computed, for example
-  [5 * 0.07, 0.07], and also when they are very small, for example
-  [3e-322, 1e-322]. Weights whose ratio would need a whole number above
-  2^20 are used as the floats they are.
+  exactly proportional weights select the same split at any scale, for
+  example [4, 3], [2, 1.5] and [4 * 2^-1074, 3 * 2^-1074]. A decimal weight
+  is its nearest float: [0.3, 0.1] is not exactly 3:1, and [0.1, 0.2, 0.3]
+  does not cancel. For an exact ratio pass whole numbers, for example
+  [3, 1].
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
