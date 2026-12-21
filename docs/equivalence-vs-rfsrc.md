@@ -762,6 +762,62 @@ by convention, regenerate locally). Numbers in this document come
 from `2026-04-24` runs on `Apple M4 / 10 physical cores / 16 GB RAM /
 R 4.5.2 / randomForestSRC 3.6.2`.
 
+## Rounding bounds of the split rule
+
+Outside `equivalence="rfsrc"`, a search compares two candidates in
+floating point only when the comparison cannot be changed by rounding;
+otherwise it recomputes both statistics exactly from the integer counts
+(`comprisk._split_decision`). This section derives the interval
+`[lo, hi]` that `stat_bounds` returns and shows that it holds the exact
+statistic.
+
+**Model.** Every floating-point operation returns
+`fl(a op b) = (a op b)(1 + δ)` with `|δ| ≤ u = 2⁻⁵³`, and
+`γ_k = k·u / (1 − k·u)` (Higham, *Accuracy and Stability of Numerical
+Algorithms*, 2nd ed., §2.2 and §3.1). Counts of rows and events, and the
+at-risk numbers built from them by adding and subtracting counts, are
+integers below 2⁵³ and therefore exact. The code writes `eps = 2u`.
+
+**Numerator.** `N = Σ_t (dl_t − e_t)` with `e_t = d_t·AL_t / A_t`: one
+term per time, per cause where the rule sums over causes. Write `n` for
+the number of terms. The computed `ẽ_t` has two roundings, so
+`|ẽ_t − e_t| ≤ γ_2·e_t`, and the subtraction adds one more, so each
+computed term differs from its exact value by at most `γ_3·(dl_t + e_t)`.
+Summing `n` terms in any order adds at most `γ_{n−1}` times the sum of
+their absolute values (Higham, (4.4)). Together,
+`|Ñ − N| ≤ γ_{n+2}·M` with `M = Σ_t (dl_t + e_t)`; `stat_bounds` receives
+`M` as `magnitude`, computed with relative error at most `γ_{n+2}` as
+well. It uses `err = (n + 16)·eps·M̃ = 2(n + 16)·u·M̃`, at least twice
+the bound for any `n·u < 0.01`. So `|N|` lies in
+`[|Ñ| − err, |Ñ| + err]`, and `|Ñ| > err` proves `N ≠ 0`.
+
+**Variance.** Each term `d·AL·(A − AL)·(A − d) / (A²·(A − 1))` has
+non-negative integer factors and six roundings, and every term is
+non-negative, so the computed sum `Ṽ` satisfies `Ṽ = V(1 + θ)` with
+`|θ| ≤ γ_{n+5}`: a relative bound, since there is no cancellation. Then
+`V = Ṽ(1 + ρ)` with `|ρ| ≤ γ_{n+5} / (1 − γ_{n+5})`, and
+`rel = (n + 16)·eps` exceeds that for any `n·u < 0.01`.
+
+**Statistic.** The exact statistic is `N² / V` with
+`|N| ∈ [low, high]` and `V ∈ [Ṽ(1 − rel), Ṽ(1 + rel)]`, so it lies in
+`[low² / (Ṽ(1 + rel)), high² / (Ṽ(1 − rel))]`, which is what
+`stat_bounds` computes. Computing `err`, `low`, `high`, `lo` and `hi`
+takes at most seven more roundings. The part of `err` beyond the
+numerator bound is at least `(n + 25)·u·M ≥ (n + 25)·u·high`, since
+`|N| ≤ M`, and the part of `rel` beyond the variance bound is at least
+`(n + 25)·u`; both absorb those roundings. A weighted sum over causes
+(`_weighted_log_rank`) scales the weights by a power of two, which is
+exact, multiplies each cause's numerator and variance by its weight, and
+counts those operations and the sum over causes in `n`.
+
+**Use.** `select` keeps every candidate whose `hi` reaches the largest
+`lo` among the candidates whose numerator is certainly not zero. When one
+candidate is left and its numerator is certainly not zero, it wins without
+exact arithmetic. Otherwise each remaining candidate's statistic is
+recomputed as an exact fraction from the integer counts; the largest
+wins, an exact tie keeps the candidate tried first, and a zero numerator
+never splits.
+
 ## Glossary
 
 - `cross_p95_<metric>`: median over seeds of the 95th-percentile of

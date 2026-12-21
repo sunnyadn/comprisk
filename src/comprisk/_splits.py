@@ -105,7 +105,8 @@ def _logrank_parts_lau(
 def _logrank_parts_std(
     tb: _TimeBinning, left_mask: np.ndarray, cause: int
 ) -> tuple[float, float, float]:
-    """``_logrank_components_std`` plus the sum of the absolute terms of the numerator.
+    """Cause-specific log-rank numerator, variance and the numerator terms'
+    absolute sum, with the standard risk set, as rfSRC ``logrank``.
 
     The numerator is a sum of observed-minus-expected counts. Its rounding
     error is bounded relative to the third value, not relative to itself.

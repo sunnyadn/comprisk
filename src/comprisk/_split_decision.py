@@ -1,6 +1,7 @@
 """One split rule for every search: float bounds first, exact integer counts when
 they cannot decide; zero numerator or variance never splits, ties go to scan
-order. The derivation of the bounds is in docs/reference.md (split rule)."""
+order. The bounds are derived in docs/equivalence-vs-rfsrc.md, "Rounding bounds
+of the split rule"."""
 
 from __future__ import annotations
 
