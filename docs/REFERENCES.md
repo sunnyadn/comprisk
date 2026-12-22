@@ -1,24 +1,16 @@
 # Algorithmic References
 
-This document lists the published references that ground each non-trivial
-algorithm in `src/comprisk/`. It is the authoritative source for the
-mathematical provenance of the package; every numerical literal,
-distributional assumption, and algorithmic step in the cited modules
-traces to one of the entries below.
+This document lists the published references for the algorithms in
+`src/comprisk/`.
 
-The package is also informed by reference behaviour from
-[`randomForestSRC`](https://cran.r-project.org/package=randomForestSRC)
-(rfSRC; Ishwaran & Kogalur, GPL-3 licensed), which was used as a
-benchmarking target during development. The implementation under
-`src/comprisk/` is independent, and its public API uses the string
-`equivalence='rfsrc'` purely as a behavioural label, not as a
-redistributed component.
+`equivalence="rfsrc"` grows the same trees as
+[randomForestSRC](https://cran.r-project.org/package=randomForestSRC)
+(Ishwaran & Kogalur, GPL-3). Rules that the papers do not give, such as the
+order of the random draws, follow the behaviour of the R package. See
+[Equivalence vs rfSRC](equivalence-vs-rfsrc.md).
 
-The validation harness under `validation/alignment/_rfsrc_patches/`
-contains GPL-3 patches against the rfSRC C source for instrumentation
-during equivalence diagnostics. That subtree is **excluded from the
-PyPI sdist allowlist** (`pyproject.toml [tool.hatch.build.targets.sdist]
-include`); see `validation/alignment/_rfsrc_patches/README.md`.
+`validation/alignment/_rfsrc_patches/` contains GPL-3 patches to
+randomForestSRC and is not part of the PyPI package.
 
 ---
 
@@ -26,8 +18,13 @@ include`); see `validation/alignment/_rfsrc_patches/README.md`.
 
 * **Park, S.K. & Miller, K.W.** (1988). "Random number generators: good
   ones are hard to find." *Communications of the ACM* 31(10): 1192–1201.
-  → Source of the minimum-standard LCG parameters
-  `(IA, IM, IQ, IR) = (16807, 2**31 − 1, 127773, 2836)` used by `_Ran1Stream`.
+  → Minimal standard generator (multiplier 16807, modulus 2**31 − 1) used by
+    `start_stream` and `next_uniform`.
+
+* **Park, S.K., Miller, K.W. & Stockmeyer, P.K.** (1993). "Technical
+  correspondence: Response." *Communications of the ACM* 36(7): 108–110.
+  → Multiplier 48271, used by `derive_per_tree_seeds` for
+    `rfsrc_rng_version="3.10.0"`.
 
 * **Bays, C. & Durham, S.D.** (1976). "Improving a poor random number
   generator." *ACM Transactions on Mathematical Software* 2(1): 59–64.
@@ -36,32 +33,21 @@ include`); see `validation/alignment/_rfsrc_patches/README.md`.
 * **Press, W.H., Teukolsky, S.A., Vetterling, W.T., Flannery, B.P.** (1992).
   *Numerical Recipes in C: The Art of Scientific Computing*, 2nd ed.,
   Cambridge University Press. §7.1 ("Uniform Deviates").
-  → Combines Park-Miller + Bays-Durham as the routine named `ran1`
-    (constants and warmup procedure exactly as implemented here);
-    fixes the endpoint cap `RNMX = 1 − 1.2e-7`; tabulates the auxiliary
-    Lehmer-LCG parameters `(m, a, c) = (714025, 1366, 150889)` used by
-    `derive_per_tree_seeds`.
+  → Combines Park-Miller and Bays-Durham as the routine `ran1`, with the
+    endpoint cap 1 − 1.2e-7. Tabulates the generator parameters
+    `(m, a, c) = (714025, 1366, 150889)` used by `derive_per_tree_seeds`
+    for `rfsrc_rng_version="3.2.3"`.
 
 * **Knuth, D.E.** (1997). *The Art of Computer Programming, Vol. 2:
   Seminumerical Algorithms*, 3rd ed., Addison-Wesley. §3.4.2.
-  → Reservoir sampling / partial Fisher-Yates SWOR procedure used by
-    `AlignedRng.choice` (swap-with-last index pool).
+  → Sampling without replacement by a partial Fisher-Yates shuffle, used by
+    `draw_from_pool`.
 
 * **Lehmer, D.H.** (1951). "Mathematical methods in large-scale computing
   units." *Proc. 2nd Symposium on Large-Scale Digital Computing
   Machinery*, 141–146.
   → Foundational reference for the multiplicative-congruential LCG
     family used throughout `_aligned_rng.py`.
-
-### Implementation choice not from a publication
-
-The two-stage seed-derivation bookkeeping in `derive_per_tree_seeds`
-(advance the auxiliary LCG `2*ntree` times, discard; then advance
-another `2*ntree` times and record the negation of each post-step
-state, with a skip-zero loop) is empirically determined to align our
-stream-B output with a specific reference implementation we benchmark
-against. It is six lines of integer arithmetic and is documented inline at
-the function's docstring.
 
 ---
 
@@ -188,5 +174,4 @@ The histogram-tree builder, splitting heuristics, time-grid coarsening,
 GPU kernels, and persistence layers under `src/comprisk/_*.py` are
 project-internal designs informed by the RSF literature above and by
 standard gradient-boosted-tree histogram engineering (LightGBM,
-XGBoost, scikit-learn). They are not ports of any specific
-implementation.
+XGBoost, scikit-learn).
