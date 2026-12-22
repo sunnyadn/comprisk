@@ -632,7 +632,9 @@ evidence — each one independent, none relying on elimination:
 
 ##### Why the cross-lib VIMP Spearman against rfSRC default is moderate
 
-  > Measured with comprisk 0.10. In the
+  > These figures were first published with crforest 0.1.0. They use the
+  > Harrell-type C-index that importance used before the change to Uno IPCW
+  > described below. In the
   > [node-by-node comparison](#tier-1-equivalencerfsrc-node-by-node-agreement)
   > with this release, every tree of `equivalence="rfsrc"` is identical, so
   > the second mechanism in the table no longer applies there.

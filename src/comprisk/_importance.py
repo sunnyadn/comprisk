@@ -337,7 +337,6 @@ def _dd_add(xh, xl, yh, yl):
     return _fast_two_sum(vh, tl + vl)
 
 
-@np.errstate(under="ignore")  # the bounds of tiny values may round to 0
 def _round_mean(hi, lo, count, nonzero):
     """Round ``(hi + lo) / count`` where the exact sum of ``count``
     non-negative terms is within the error bound of :func:`_dd_add` of
@@ -405,7 +404,8 @@ def _mean_integrated_risk(tree_inputs, n_rows: int, causes, time_grid):
         hi[:, rows], lo[:, rows] = _dd_add(hi[:, rows], lo[:, rows], h, low)
         nonzero[:, rows] += h != 0
         count[rows] += 1
-    mean, unsure = _round_mean(hi, lo, count, nonzero)
+    with np.errstate(under="ignore"):  # the bounds of tiny values may round to 0
+        mean, unsure = _round_mean(hi, lo, count, nonzero)
     need = np.flatnonzero(unsure.any(axis=0))
     if need.size:
         exact = {int(r): [Fraction(0)] * len(cols) for r in need}
