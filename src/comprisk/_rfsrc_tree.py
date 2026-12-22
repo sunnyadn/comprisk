@@ -23,6 +23,8 @@ Both ways return the same cut, because the direct score decides in both.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 from numba import njit
 
@@ -38,6 +40,23 @@ _ROUNDOFF = 2.0**-53
 # Score directly while cuts x event times <= this x rows x causes. Beyond it
 # the Fenwick trees are faster (measured, the exact value matters little).
 _DIRECT_WORK = 32
+
+
+class _NodeTables(NamedTuple):
+    """What the search needs to know about the rows of a node.
+
+    Only times with an event of cause q add to the statistic of cause q. The
+    block ``offset[q]:offset[q + 1]`` has one entry per such time. ``slot`` and
+    ``last_time`` have one entry per row, in time order. The arrays are made
+    once per tree and filled again for each node by :func:`_load_node`.
+    """
+
+    offset: np.ndarray  # (n_active + 1,)
+    risk: np.ndarray  # number at risk Y
+    haz: np.ndarray  # d / Y
+    var: np.ndarray  # d (Y - d) / (Y^2 (Y - 1))
+    last_time: np.ndarray  # [i, q]: last entry of block q with row i at risk, or -1
+    slot: np.ndarray  # block of the row's own event, or -1
 
 
 def build_tree_rfsrc(
@@ -86,9 +105,9 @@ def build_tree_rfsrc(
         n if max_depth is None else int(max_depth),
         int(min_samples_split),
         max(1, int(min_samples_leaf)),
-        p if max_features is None else min(int(max_features), p),
+        p if max_features is None else int(max_features),
         int(nsplit),
-        _DIRECT_WORK,
+        _DIRECT_WORK,  # an argument, because compiled code would not see a new value
     )
 
     # Nodes are in preorder, so both daughters exist before their parent when
@@ -152,13 +171,14 @@ def _grow(
     n_trail = 0
     pool = np.empty(p, dtype=np.int64)
 
-    # Tables of the node, one block per weighted cause (see _load_node).
-    offset = np.zeros(n_active + 1, dtype=np.int64)
-    risk = np.empty(n, dtype=np.float64)
-    haz = np.empty(n, dtype=np.float64)
-    var = np.empty(n, dtype=np.float64)
-    last_time = np.empty((n, n_active), dtype=np.int32)
-    slot = np.empty(n, dtype=np.int32)
+    tables = _NodeTables(
+        offset=np.zeros(n_active + 1, dtype=np.int64),
+        risk=np.empty(n, dtype=np.float64),
+        haz=np.empty(n, dtype=np.float64),
+        var=np.empty(n, dtype=np.float64),
+        last_time=np.empty((n, n_active), dtype=np.int32),
+        slot=np.empty(n, dtype=np.int32),
+    )
 
     # Work space of the search in one feature.
     keys = np.empty(n, dtype=np.int32)
@@ -167,7 +187,6 @@ def _grow(
     order_tmp = np.empty(n, dtype=np.int32)
     cuts = np.empty(n, dtype=np.int64)
     cut_pool = np.empty(n, dtype=np.int64)
-    n_left_at = np.empty(n, dtype=np.int64)
     upper = np.empty(n, dtype=np.float64)
 
     stack[0] = (0, n, 0, -1, 0)
@@ -191,9 +210,7 @@ def _grow(
         if m < min_split or depth >= max_depth or _is_pure(node_rows, time, event):
             continue
 
-        _load_node(
-            node_rows, time, event, cause_slot, subdist, offset, risk, haz, var, last_time, slot
-        )
+        _load_node(node_rows, time, event, cause_slot, subdist, tables)
         n_pool = 0
         for j in range(p):
             if eligible[j]:
@@ -213,16 +230,12 @@ def _grow(
                 n_trail += 1
                 continue
             _sort_by_key(keys, order, keys_tmp, order_tmp, m, span)
-            n_cuts = _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, cut_pool, n_left_at)
+            n_cuts = _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, cut_pool)
             if n_cuts == 0:
                 continue
-            if n_cuts * offset[n_active] > direct_work * m * n_active:
-                n_cuts = _screen(
-                    cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slot, upper
-                )
-            value, n_left = _score(
-                cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slot
-            )
+            if n_cuts * tables.offset[n_active] > direct_work * m * n_active:
+                n_cuts = _screen(cuts, n_cuts, order, weights, tables, upper)
+            value, n_left = _score(cuts, n_cuts, order, weights, tables)
             if best_feature < 0 or value > best + _TIE:
                 best = value
                 best_feature = j
@@ -262,16 +275,9 @@ def _is_pure(rows, time, event):
 
 
 @njit(cache=True, nogil=True)
-def _load_node(rows, time, event, cause_slot, subdist, offset, risk, haz, var, last_time, slot):
-    """Fill the tables of a node from its rows, which are in time order.
-
-    Only times with an event of cause q add to the statistic of cause q. The
-    block ``offset[q]:offset[q + 1]`` has one entry per such time, with the
-    number at risk Y, ``haz`` = d / Y and ``var`` = d (Y - d) / (Y^2 (Y - 1)).
-
-    ``last_time[i, q]`` is the last entry of block q at which row i is at
-    risk, or -1. ``slot[i]`` is the block of the row's own event, or -1.
-    """
+def _load_node(rows, time, event, cause_slot, subdist, tables):
+    """Fill the tables of a node from its rows, which are in time order."""
+    offset, risk, haz, var, last_time, slot = tables
     m = len(rows)
     for i in range(m):
         slot[i] = cause_slot[event[rows[i]]]
@@ -366,7 +372,7 @@ def _sort_by_key(keys, order, keys_tmp, order_tmp, m, span):
 
 
 @njit(cache=True, nogil=True)
-def _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, pool, n_left_at):
+def _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, pool):
     """Write the valid cuts to try and return how many there are.
 
     A cut is given by the number of rows on its left, in increasing order.
@@ -374,20 +380,23 @@ def _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, pool, n_left_at):
     n_cand = 0
     for i in range(1, m):
         if keys[i] != keys[i - 1]:
-            n_left_at[n_cand] = i
+            cuts[n_cand] = i
             n_cand += 1
     if 0 < nsplit < n_cand:
         for k in range(n_cand):
             pool[k] = k
         for k in range(nsplit):
             drawn = draw_from_pool(stream, pool, n_cand - k)
-            n_left_at[drawn] = -n_left_at[drawn]  # the sign marks a drawn cut
-    else:
+            cuts[drawn] = -cuts[drawn]  # the sign marks a drawn cut
+        n_drawn = 0
         for k in range(n_cand):
-            n_left_at[k] = -n_left_at[k]
+            if cuts[k] < 0:
+                cuts[n_drawn] = -cuts[k]
+                n_drawn += 1
+        n_cand = n_drawn
     n_cuts = 0
     for k in range(n_cand):
-        n_left = -n_left_at[k]
+        n_left = cuts[k]
         if n_left >= min_leaf and m - n_left >= min_leaf:
             cuts[n_cuts] = n_left
             n_cuts += 1
@@ -395,8 +404,9 @@ def _choose_cuts(keys, m, nsplit, min_leaf, stream, cuts, pool, n_left_at):
 
 
 @njit(cache=True, nogil=True)
-def _score(cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slot):
+def _score(cuts, n_cuts, order, weights, tables):
     """Score the cuts directly. Return the best value and its cut."""
+    offset, risk, haz, var, last_time, slot = tables
     n_active = len(weights)
     # Rows on the left by the last event time at which they are at risk.
     count = np.zeros(offset[n_active], dtype=np.int64)
@@ -445,7 +455,7 @@ def _score(cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slot
 
 
 @njit(cache=True, nogil=True)
-def _screen(cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slot, upper):
+def _screen(cuts, n_cuts, order, weights, tables, upper):
     """Keep only the cuts that can still win. Return how many are left.
 
     Take one cause. A row at risk up to time e adds 1 to YL at all times up to
@@ -458,6 +468,7 @@ def _screen(cuts, n_cuts, order, weights, offset, risk, haz, var, last_time, slo
     G(last time) over the left rows that leave by e, plus G(e) times the
     number of left rows that stay longer. A Fenwick tree holds both parts.
     """
+    offset, risk, haz, var, last_time, slot = tables
     n_active = len(weights)
     size = offset[n_active]
     cum_h = np.empty(size, dtype=np.float64)
