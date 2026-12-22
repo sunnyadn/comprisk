@@ -223,6 +223,22 @@ def test_fine_gray_save_load_bit_identical(tmp_path) -> None:
     assert m2.converged_ == m.converged_ and m2.n_iter_ == m.n_iter_
 
 
+@pytest.mark.parametrize("labels", [[1, 1, 1, 2, 2, 2], ["a", "a", "a", "bb", "bb", "bb"]])
+def test_fine_gray_with_object_strata_can_be_loaded(tmp_path, labels) -> None:
+    from comprisk import FineGrayRegression, load
+
+    X = [[-1.0], [1.0]] * 3
+    model = FineGrayRegression().fit(
+        X, [2, 3, 3, 4, 6, 6], [1, 1, 0, 2, 1, 0], cengroup=np.array(labels, dtype=object)
+    )
+    path = tmp_path / "fg.crm"
+    model.save(path)
+    np.testing.assert_array_equal(
+        load(path).predict_cumulative_incidence(X, [2, 3, 6]),
+        model.predict_cumulative_incidence(X, [2, 3, 6]),
+    )
+
+
 def test_save_uncompressed_and_deterministic_bytes(tmp_path) -> None:
     import comprisk
 

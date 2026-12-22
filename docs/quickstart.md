@@ -60,10 +60,12 @@ The two splitrules:
 For `splitrule="logrank"`, set `cause=k` to choose the cause to optimise,
 or supply `cause_weights=[w_1, …, w_K]` (with `mode="reference"` or
 `equivalence="rfsrc"`) for a weighted combination. The weights must be finite and non-negative, with
-at least one positive. Each is used at its exact binary value, so exactly
-proportional weights select the same splits. A decimal weight is its
-nearest float: `[0.3, 0.1]` is not exactly 3:1; for an exact ratio pass
-whole numbers such as `[3, 1]`.
+at least one positive. Exactly proportional weights select the same
+splits. A decimal weight is its nearest float: `[0.3, 0.1]` is not exactly
+3:1, so for an exact ratio pass whole numbers such as `[3, 1]`. The two
+modes compare splits differently. Reference mode compares the exact
+statistic. `equivalence="rfsrc"` follows randomForestSRC's floating-point
+rule, where a later split must be better by more than 1e-9.
 
 After `.fit()`:
 

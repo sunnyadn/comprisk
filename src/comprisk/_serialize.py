@@ -104,13 +104,15 @@ _FG_STATE_ARRAY_FIELDS = (
 
 
 def _write_array(zf: zipfile.ZipFile, name: str, arr: np.ndarray) -> None:
+    if arr.dtype == object:  # e.g. censoring strata from a pandas column
+        arr = np.array(arr.tolist())
     info = zipfile.ZipInfo(f"arrays/{name}.npy", date_time=_ZIP_EPOCH)
     info.compress_type = zf.compression
     # zf.open(ZipInfo) ignores the ZipFile-level compresslevel (stdlib default
     # would be level 6, measured ~4.5x slower than 3 for the same ratio here).
     info._compresslevel = zf.compresslevel
     with zf.open(info, "w") as f:
-        np.save(f, np.ascontiguousarray(arr))
+        np.save(f, np.ascontiguousarray(arr), allow_pickle=False)
 
 
 def _read_array(zf: zipfile.ZipFile, name: str) -> np.ndarray:

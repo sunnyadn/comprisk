@@ -337,6 +337,7 @@ def _dd_add(xh, xl, yh, yl):
     return _fast_two_sum(vh, tl + vl)
 
 
+@np.errstate(under="ignore")  # the bounds of tiny values may round to 0
 def _round_mean(hi, lo, count, nonzero):
     """Round ``(hi + lo) / count`` where the exact sum of ``count``
     non-negative terms is within the error bound of :func:`_dd_add` of

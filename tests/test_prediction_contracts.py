@@ -782,3 +782,17 @@ def test_out_of_bag_data_changed_after_the_fit_are_refused(mode):
         f.oob_score()
     with pytest.raises(ValueError, match="changed after the fit"):
         f.compute_importance(n_jobs=1)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0**-950, 2.0**-1000, 2.0**900])
+@pytest.mark.parametrize("mode", ["default", "reference"])
+def test_integrated_risk_at_extreme_time_units_under_strict_errstate(mode, scale):
+    x = np.array([[2.0], [2.0], [6.0], [6.0], [6.0]])
+    f = forest(mode, max_depth=1, min_samples_split=10).fit(
+        x, np.array([2, 2, 4, 2, 5]) * scale, [1, 1, 2, 2, 0]
+    )
+    end = 5 if mode == "reference" else 4  # last time of the grid
+    with np.errstate(all="raise"):
+        risk = f.predict_risk(x)
+    # One leaf: cause 1 has a cumulative incidence of 2/5 from time 2 on.
+    np.testing.assert_array_equal(risk, float(Fraction(2 * (end - 2), 5) * Fraction(scale)))

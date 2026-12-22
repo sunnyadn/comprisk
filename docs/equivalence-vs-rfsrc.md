@@ -82,7 +82,7 @@ estimation are mathematically equivalent. The current pbc difference is
 the exact 1 described above, which does not change the trees. The default-config gap cannot be a kernel
 bug on these datasets.
 
-Follic's 0.037 is a small-n split-tiebreak residual (single-tree,
+Follic's 0.0250 is a small-n split-tiebreak residual (single-tree,
 only 433 training samples, many near-tied log-rank statistics whose
 tiebreak rule differs marginally between libs).
 
@@ -631,6 +631,11 @@ evidence — each one independent, none relying on elimination:
   same algorithm.**
 
 ##### Why the cross-lib VIMP Spearman against rfSRC default is moderate
+
+  > Measured with comprisk 0.10. In the
+  > [node-by-node comparison](#tier-1-equivalencerfsrc-node-by-node-agreement)
+  > with this release, every tree of `equivalence="rfsrc"` is identical, so
+  > the second mechanism in the table no longer applies there.
 
   Numerical comparison of comprisk VIMP rankings against rfSRC's default
   `vimp(importance="permute")` at ntree=100, paired bootstrap, on hd

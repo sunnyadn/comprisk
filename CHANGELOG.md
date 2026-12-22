@@ -187,6 +187,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the use of `time` for events or `event` for times. It reads each event
   code of a list on its own, so a list of different integer types such as
   `[np.uint64(1), 2]` no longer fails as a float array.
+- A `FineGrayRegression` fitted with `cengroup` labels in an object array,
+  for example a pandas column of strings, can be saved and loaded. Before,
+  `save` wrote a file that `load` refused.
 - `load` rejects a Fine–Gray archive if its format requires a baseline
   array that is missing. Version 1 archives remain readable.
 - A `FineGrayRegression` fitted by this version is saved as `.crm` format
