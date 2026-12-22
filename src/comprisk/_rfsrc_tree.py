@@ -31,7 +31,8 @@ from numba import njit
 from comprisk._aligned_rng import draw_from_pool, start_stream
 from comprisk._hist_tree import HistTreeNode, _make_leaf
 
-# A value must be larger than the best one by more than this to replace it.
+# A value replaces the best one when `value - best` is more than this. Testing
+# `value > best + _TIE` is not the same: that sum is rounded at the size of best.
 _TIE = 1e-9
 # The statistic is 0 when its numerator and its standard deviation are both at
 # most this.
@@ -234,7 +235,7 @@ def _grow(
             if n_cuts * tables.offset[n_active] > direct_work * m * n_active:
                 n_cuts = _screen(cuts, n_cuts, order, weights, tables, upper)
             value, n_left = _score(cuts, n_cuts, order, weights, tables)
-            if best_feature < 0 or value > best + _TIE:
+            if best_feature < 0 or value - best > _TIE:
                 best = value
                 best_feature = j
                 best_code = low + keys[n_left - 1]
@@ -446,7 +447,7 @@ def _score(cuts, n_cuts, order, weights, tables):
             value = np.inf
         else:
             value = num / sd
-        if best_cut == 0 or value > best + _TIE:
+        if best_cut == 0 or value - best > _TIE:
             best = value
             best_cut = cuts[k]
     return best, best_cut
@@ -470,11 +471,17 @@ def _screen(cuts, n_cuts, order, weights, tables, upper):
     the best lower bound L. This does not change the winner. Split that range
     below L into ``n_cuts + 1`` steps of ``2 _TIE``. One step holds no value,
     because there are fewer cuts than steps, and every dropped cut lies below
-    it. The first cut above the empty step beats all cuts below it by more
-    than ``_TIE``, so it becomes the running best with or without the dropped
-    cuts, and after that they cannot win. A fixed distance is not enough: a
-    long chain of cuts, each a little better than the one before, can cross
-    any distance, and its first cut decides which later ones win.
+    it. The first cut above the empty step is at least ``2 _TIE`` better than
+    all cuts below it, and rounding cannot bring that difference down to
+    ``_TIE``. So it becomes the running best with or without the dropped cuts,
+    and after that they cannot win. A fixed distance is not enough: a long
+    chain of cuts, each a little better than the one before, can cross any
+    distance, and its first cut decides which later ones win.
+
+    This holds for values of any size. Where doubles lie further apart than a
+    step, the end of the range is rounded to the nearest double, so no value
+    lies between the exact end and the rounded one. An infinite value beats
+    every finite one, and the first one stays, because inf - inf is NaN.
     """
     offset, risk, haz, var, last_time, slot = tables
     n_active = len(weights)

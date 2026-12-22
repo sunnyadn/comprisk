@@ -337,7 +337,7 @@ also agrees:
 0.12.0 has only the earlier protocol. On pbc, follic and hd it differs from
 this run at 17,388 of the 17,402 nodes.
 
-Two limits:
+Three limits:
 
 - For a node with a single event type and no censored row, randomForestSRC
   also makes a leaf when the variance of its times is at most about 1e-9.
@@ -345,6 +345,11 @@ Two limits:
   depend on the unit of time.
 - When the weights leave only causes with a tiny weight in a node, every
   cut is scored directly. That is correct, but slow in a large node.
+- A cut replaces the best one so far when its statistic is larger by more
+  than 1e-9. When two statistics differ by 1e-9 up to rounding error, the
+  last bits of the statistic decide, and the two libraries can choose
+  different cuts. In 1,500 one-split problems made to hit this, 1,097
+  choices agreed.
 
 ### Tier 3 — production statistical equivalence
 

@@ -92,9 +92,9 @@ def slow_tree(codes, time, event, *, seed, kw):
                 if min(left.sum(), (~left).sum()) < min_leaf:
                     continue
                 value = slow_statistic(left, t, e, kw["cause_weights"], kw["splitrule"])
-                if here is None or value > here[0] + 1e-9:
+                if here is None or value - here[0] > 1e-9:
                     here = (value, j, c)
-            if here is not None and (best is None or here[0] > best[0] + 1e-9):
+            if here is not None and (best is None or here[0] - best[0] > 1e-9):
                 best = here
         if best is None:
             return leaf
@@ -271,6 +271,45 @@ def test_a_cut_above_the_zero_rule_wins_over_cuts_under_it():
     assert direct[0] == pytest.approx(1.0, abs=1e-6)
     zero = best_cuts(np.minimum(rows, n - 2), rows, event, weights / weights.sum(), subdist=False)
     assert zero[0] == zero[1] == (0.0, 1)
+
+
+def fit_two_cuts_1e_9_apart(X, seed):
+    # Rows 0 and 7 are alike for cause 1. The small weight of cause 2 makes the
+    # cut that sets row 7 apart better than the one that sets row 0 apart, by
+    # 1e-9 and part of a rounding unit. The sum of the smaller value and 1e-9 is
+    # rounded up to the larger value.
+    a = 1e-9 * math.sqrt(3 / 16)
+    forest = CompetingRiskForest(
+        n_jobs=1,
+        n_estimators=1,
+        max_depth=1,
+        random_state=seed,
+        sampsize=1.0,
+        nsplit=0,
+        max_features=None,
+        min_samples_split=2,
+        min_samples_leaf=1,
+        splitrule="logrank",
+        equivalence="rfsrc",
+        cause_weights=[1 - a, a],
+    )
+    return forest.fit(X, [2.0] * 8, [2] + [1] * 6 + [0])
+
+
+def test_the_difference_of_two_cuts_is_compared_with_the_tolerance():
+    # randomForestSRC 3.6.2 and 3.10.0 take the second cut.
+    x = np.array([0.0] + [1.0] * 6 + [2.0])[:, None]
+    cif = fit_two_cuts_1e_9_apart(x, 17).predict_cif([[0.0], [1.0], [2.0]], [2.0])
+    np.testing.assert_allclose(cif[:, 0, 0], [6 / 7, 6 / 7, 0.0], rtol=1e-15)
+
+
+def test_the_difference_of_two_features_is_compared_with_the_tolerance():
+    # The same two cuts, one per feature. The better one wins in either order.
+    X = np.zeros((8, 2))
+    X[1:, 0] = 1.0
+    X[7, 1] = 1.0
+    roots = [fit_two_cuts_1e_9_apart(X, seed).trees_[0].feature for seed in range(1, 13)]
+    assert roots == [1] * 12
 
 
 def best_cuts(x, time, event, weights, subdist):

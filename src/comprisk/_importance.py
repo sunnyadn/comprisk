@@ -140,13 +140,16 @@ def _weighted_mean(
                 f"cause_weights has shape {all_w.shape}; expected one weight per cause"
             )
         # Scale first: two finite weights can have an infinite sum.
-        w = scale_by_power_of_two(all_w[[k - 1 for k in sorted_causes]])
+        all_w = all_w[[k - 1 for k in sorted_causes]]
+        w = scale_by_power_of_two(all_w)
         total = float(w.sum())
         if total <= 0:
             raise ValueError(f"cause_weights must sum to a positive value; got sum={total}")
         w = w / total
-    used = w > 0  # the importance of a cause without weight can be undefined
-    return (w[used, None] * stacked[used]).sum(axis=0)
+        # The importance of a cause with weight 0 can be undefined. A weight
+        # that only rounds to 0 keeps its cause.
+        w, stacked = w[all_w != 0], stacked[all_w != 0]
+    return (w[:, None] * stacked).sum(axis=0)
 
 
 def _make_cause_scorer(cause: int):

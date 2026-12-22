@@ -70,6 +70,15 @@ def test_composite_leaves_out_a_cause_without_weight():
     assert np.isfinite(vimp["composite_vimp"]).all()
 
 
+def test_composite_leaves_out_only_weights_that_are_zero():
+    per_cause = {1: np.array([1.0]), 2: np.array([np.nan]), 3: np.array([3.0])}
+    assert _weighted_mean(per_cause, weights=[1.0, 0.0, 1.0]) == 2.0
+    # 2^-1074 rounds to 0 when the weights are scaled, but it is a weight.
+    assert np.isnan(_weighted_mean(per_cause, weights=[1.0, 2.0**-1074, 1.0]))
+    # A forest pickled by 0.12.0 can have a negative weight.
+    assert _weighted_mean({1: np.array([1.0]), 2: np.array([1.0])}, weights=[2.0, -1.0]) == 1.0
+
+
 def test_weighted_mean_stacks_in_sorted_cause_order():
     # Insertion order differs from numeric order; result must use numeric order.
     per_cause = {2: np.array([1.0, 1.0]), 1: np.array([0.0, 0.0])}
