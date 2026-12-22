@@ -35,6 +35,7 @@ from scipy.stats import beta, norm
 from comprisk._estimators import _finish_cif
 from comprisk._validation import (
     as_array,
+    check_cause,
     check_groups,
     check_prediction_times,
     check_time_event,
@@ -331,7 +332,7 @@ class CumulativeIncidence:
         if self.cause_codes is None:
             causes = sorted(int(c) for c in np.unique(event_int) if c > 0)
         else:
-            causes = list(self.cause_codes)
+            causes = [check_cause(c) for c in self.cause_codes]
 
         # Determine grouping.
         if group is None:

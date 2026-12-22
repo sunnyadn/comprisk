@@ -99,6 +99,7 @@ from comprisk._sklearn_compat import (
 from comprisk._validation import (
     as_array,
     check_design,
+    check_groups,
     record_feature_names,
     validate_predict_X,
 )
@@ -3694,7 +3695,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         rng.shuffle(fold_of)
 
         n_lambda = lambdas.shape[0]
-        cengroup_arr = None if cengroup is None else as_array(cengroup, "cengroup")
+        cengroup_arr = None if cengroup is None else check_groups(cengroup, "cengroup")
         template = clone(self).set_params(lambdas=lambdas, cv=None)
         cause_rows = ctx_full.is_cause
         # A model can be fitted only with cause-of-interest events in the

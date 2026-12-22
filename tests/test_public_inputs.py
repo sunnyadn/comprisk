@@ -182,6 +182,10 @@ def valid_calls(data, fitted):
             cr.PenalizedFineGrayRegression(n_lambda=3).fit,
             {"X": x, "time": t, "event": e, "cengroup": (x[:, 1] > 0).astype(int)},
         ),
+        "PenalizedFineGrayRegression.fit (cv)": (
+            cr.PenalizedFineGrayRegression(n_lambda=3, cv=2, n_jobs=1).fit,
+            {"X": x, "time": t, "event": e, "cengroup": (x[:, 1] > 0).astype(int)},
+        ),
         "PenalizedFineGrayRegression.predict": (f["pfg"].predict, {"X": x}),
         "PenalizedFineGrayRegression.predict_cumulative_incidence": (
             f["pfg"].predict_cumulative_incidence,
@@ -298,7 +302,40 @@ def test_every_numeric_input_rejects_dates_and_durations(data, fitted):
     assert not failures, "\n".join(failures)
 
 
-def test_pandas_durations_are_rejected(data):
+@pytest.mark.parametrize("unit", ["ns", "D"])
+def test_every_scalar_code_and_tau_rejects_durations(data, fitted, unit):
+    x, t, e = data
+    one = np.timedelta64(1, unit)
+    calls = [
+        (fn, kwargs, arg)
+        for fn, kwargs in valid_calls(data, fitted).values()
+        for arg in ("cause", "tau")
+        if not inspect.isclass(fn) and arg in inspect.signature(fn).parameters
+    ]
+    assert {arg for *_, arg in calls} == {"cause", "tau"}
+    kw = dict(mode="reference", n_estimators=1, n_jobs=1)
+    calls.append(
+        (lambda cause: cr.CompetingRiskForest(cause=cause, **kw).fit(x, t, e), {}, "cause")
+    )
+    calls.append((lambda cause: cr.CumulativeIncidence([cause]).fit(t, e), {}, "cause"))
+    for model in (cr.CauseSpecificCox, cr.FineGrayRegression, cr.PenalizedFineGrayRegression):
+        for arg in ("cause", "cencode"):
+            calls.append((lambda model=model, **kw: model(**kw).fit(x, t, e), {}, arg))
+    for fn, kwargs, arg in calls:
+        with pytest.raises(ValueError, match=f"{arg} must hold numbers"):
+            fn(**{**kwargs, arg: one})
+
+
+def test_dates_are_valid_group_labels(data, fitted):
+    checked = 0
+    for fn, kwargs in valid_calls(data, fitted).values():
+        for key in {"group", "cengroup"} & kwargs.keys():
+            fn(**{**kwargs, key: kwargs[key].astype("datetime64[D]")})
+            checked += 1
+    assert checked == 5
+
+
+def test_pandas_dates_and_durations_are_rejected(data):
     import pandas as pd
 
     x, t, e = data
@@ -309,6 +346,8 @@ def test_pandas_durations_are_rejected(data):
         cr.CompetingRiskForest(**kw).fit(frame, t, e)
     with pytest.raises(ValueError, match="time must hold numbers"):
         cr.CompetingRiskForest(**kw).fit(x, pd.Series(days), e)
+    with pytest.raises(ValueError, match="time must hold numbers"):
+        cr.CompetingRiskForest(**kw).fit(x, pd.period_range("2020-01", periods=len(t), freq="M"), e)
 
 
 @pytest.mark.parametrize("kind", ["float", "object", "list", "None", "pd.NA", "NaT"])
@@ -335,7 +374,7 @@ def test_every_group_argument_rejects_missing_labels(data, fitted, kind):
             with pytest.raises(ValueError, match=f"{key} contains missing labels"):
                 fn(**{**kwargs, key: bad})
             checked.append(name)
-    assert len(checked) == 4
+    assert len(checked) == 5
 
 
 def test_evaluation_cause_is_a_whole_number(data, fitted):
@@ -344,10 +383,13 @@ def test_evaluation_cause_is_a_whole_number(data, fitted):
         if not inspect.isfunction(fn) or "cause" not in inspect.signature(fn).parameters:
             continue
         for bad in (float("nan"), 1.5, float("inf"), 0, -1):
-            with pytest.raises(ValueError, match="cause"):
+            with pytest.raises(ValueError, match="cause must be a"):
                 fn(**{**kwargs, "cause": bad})
         checked += 1
     assert checked == 7
+    for bad in (float("nan"), 1.5, 0):
+        with pytest.raises(ValueError, match="cause must be a"):
+            cr.CumulativeIncidence(cause_codes=[bad]).fit(data[1], data[2])
 
 
 def test_float_cause_does_not_match_the_next_code():
@@ -359,6 +401,8 @@ def test_float_cause_does_not_match_the_next_code():
         assert res.brier["Brier"].tolist() == [0.0]
     a = cr.concordance_index_cr([k, k + 1, 1, 1], [1, 2, 3, 4], [4, 1, 2, 3], cause=float(k))
     assert a == cr.concordance_index_cr([k, k + 1, 1, 1], [1, 2, 3, 4], [4, 1, 2, 3], cause=k)
+    gray = ([1, 2, 3, 4], [k, k + 1, k, 0], [0, 0, 1, 1])
+    assert cr.gray_test(*gray, cause=float(k)).stat == cr.gray_test(*gray, cause=k).stat
 
 
 def test_every_tau_rejects_nan_and_negative_times(data, fitted):

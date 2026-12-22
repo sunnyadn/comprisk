@@ -17,15 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 What to do with results from 0.12.0:
 
-- Fit again the forests that use `cause_weights` in reference mode. When
-  all the weights were small, for example [6e-7, 3e-7], 0.12.0 left out
-  valid splits, and the cumulative incidence could be wrong while the
-  C-index stayed almost the same.
-- Fit again the forests that use `equivalence="rfsrc"`.
-- Other forests can change where two splits tie exactly. Fit them again
-  if you need the trees that this version grows.
+- Refit forests that use `cause_weights` in reference mode. When all the
+  weights were small, for example [6e-7, 3e-7], 0.12.0 left out valid
+  splits, and the cumulative incidence could be wrong while the C-index
+  stayed almost the same.
+- Refit forests that use `equivalence="rfsrc"` or
+  `rng_mode="rfsrc_aligned"`.
+- Other forests can also grow different trees, for example where two
+  splits tie exactly. Refit them if you need the trees of this version.
 - Compute integrated risks, C-indices and permutation importance again. A
   saved forest is enough for this. It keeps its splits.
+- Compute calibration again if a requested time was not exactly on the
+  time grid of the predictions.
 
 The changes:
 
@@ -143,16 +146,17 @@ The changes:
 - A forest `cause` must be an integer, and gives a TypeError otherwise.
   Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
   Numba or indexing error.
-- Every numeric input rejects dates and durations. Before, NumPy
-  converted them to counts of their storage unit, and a missing one
-  (`NaT`) to about -9.2e18, so a missing feature or query time could still
-  give a finite prediction. Pass numbers, for example days.
-- Missing labels in `group` and `cengroup` raise an error. Before,
-  `gray_test` and `CumulativeIncidence` read them as groups, and the Fine–Gray
-  models failed with an IndexError or fitted them as a stratum.
-- `cause` in the C-index functions, `score_cr` and `calibration_cr` must
-  be a whole number. Before, a NaN `cause` gave a result, and a float
-  `cause` above 2^53 could match the next code too.
+- Numeric arrays, `cause`, `cencode` and `tau` must not hold dates or
+  durations. Before, NumPy converted them to counts of their storage unit,
+  and a missing one (`NaT`) to about -9.2e18, so a missing feature or query
+  time could still give a finite prediction. Pass numbers, for example days.
+- Missing labels in `group` and `cengroup` raise an error. Before, some
+  missing labels became a group of their own, for example a NaN in a list
+  of strings, and others failed with an unrelated error.
+- `cause` in the C-index functions, `score_cr`, `calibration_cr` and
+  `gray_test`, and each of the `cause_codes` of `CumulativeIncidence`, must
+  be a positive whole number. Before, a NaN `cause` gave a result in some of
+  them, and a float `cause` above 2^53 could match the next code too.
 - `tau` in `concordance_index_ci`, `concordance_index_delta_ci` and
   `concordance_index_uno_cr` must be a non-negative number or None.
   Before, a NaN `tau` gave a NaN result.

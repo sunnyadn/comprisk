@@ -80,12 +80,15 @@ def as_array(value, name: str, dtype=None) -> np.ndarray:
     return np.asarray(value, dtype=dtype)
 
 
+_DATES = (np.datetime64, np.timedelta64, date, timedelta, pd.Period)
+
+
 def _reject_dates(value, name: str) -> None:
-    """Refuse dates and durations, also inside lists and object arrays."""
+    """Refuse dates and durations: scalars, and in lists and object arrays.
+    ``np.timedelta64`` counts as a ``numbers.Integral``."""
     raw = np.asarray(value)
     if raw.dtype.kind in "mM" or (
-        raw.dtype.kind == "O"
-        and any(isinstance(v, (np.datetime64, np.timedelta64, date, timedelta)) for v in raw.flat)
+        raw.dtype.kind == "O" and any(isinstance(v, _DATES) for v in raw.flat)
     ):
         raise ValueError(f"{name} must hold numbers, not dates or durations")
 
@@ -192,6 +195,7 @@ def time_projection(grid, times):
 
 def _scalar_code(value, name):
     """Convert a scalar code without introducing a common floating dtype."""
+    _reject_dates(value, name)
     if isinstance(value, (float, np.floating)):
         if not np.isfinite(value) or value != np.floor(value):
             raise ValueError(f"{name} must be a finite integer")
@@ -382,6 +386,7 @@ def check_cause(cause) -> int:
 def cause_code(value, n_causes: int, name: str = "cause") -> int:
     """``value`` as a Python int in ``[1, n_causes]``. Codes of different NumPy
     integer types would otherwise promote to float when combined in one array."""
+    _reject_dates(value, name)
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{name} must be an integer event code; got {value!r}")
     code = int(value)
@@ -411,6 +416,7 @@ def check_tau(tau) -> float | None:
     """A truncation time: None, or a number that is not NaN and not negative."""
     if tau is None:
         return None
+    _reject_dates(tau, "tau")
     if isinstance(tau, (bool, np.bool_)) or not isinstance(tau, numbers.Real):
         raise ValueError(f"tau must be a number or None; got {tau!r}")
     tau = float(tau)

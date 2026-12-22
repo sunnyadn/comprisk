@@ -38,7 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import chi2
 
-from comprisk._validation import as_array, check_groups, check_time_event
+from comprisk._validation import as_array, check_cause, check_groups, check_time_event
 
 __all__ = ["GrayTestResult", "gray_test"]
 
@@ -89,6 +89,7 @@ def _coerce_inputs(
     event), the integer group index ``group_idx in {0, ..., K-1}``, and
     ``K``.
     """
+    cause = check_cause(cause)
     time = as_array(time, "time").ravel()
     # Keep mixed Python codes intact until check_time_event validates them.
     dtype = object if isinstance(event, (list, tuple)) else None
