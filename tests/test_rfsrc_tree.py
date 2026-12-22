@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from comprisk import _rfsrc_tree
+from comprisk import CompetingRiskForest, _rfsrc_tree
 from comprisk._aligned_rng import derive_per_tree_seeds, next_uniform, start_stream
 from comprisk._rfsrc_tree import build_tree_rfsrc
 
@@ -32,7 +32,7 @@ class Stream:
         self._advance()
         j = self.y // 67108864
         self.y, self.table[j] = self.table[j], self.x
-        return min(self.y * (1 / M), 1 - 1.2e-7)
+        return float(np.float32(min(self.y * (1 / M), 1 - 1.2e-7)))
 
     def draw(self, pool):
         k = min(max(math.ceil(self.uniform() * len(pool)), 1), len(pool)) - 1
@@ -123,7 +123,6 @@ def fast_tree(codes, time, event, *, seed, kw):
         event,
         seed=seed,
         n_causes=len(kw["cause_weights"]),
-        n_time_bins=n_times,
         time_indices_full=time,
         n_time_bins_full=n_times,
         **kw,
@@ -231,3 +230,154 @@ def test_unknown_splitrule_raises():
     kw["splitrule"] = "gini"
     with pytest.raises(ValueError, match="splitrule"):
         fast_tree(codes, time, event, seed=-1, kw=kw)
+
+
+def test_cuts_under_the_zero_rule_do_not_hide_better_ones():
+    # Most cuts have a numerator and a deviation of about 1e-11 with a large
+    # ratio. They score 0, so the screen must not measure others against them.
+    x = np.arange(67, dtype=float)[:, None]
+    time, event = np.arange(67, 0, -1), [2] + [1] * 66
+    weights = np.array([2.0**-35, 1.0])
+    forest = CompetingRiskForest(
+        n_jobs=1,
+        n_estimators=1,
+        max_depth=1,
+        random_state=13,
+        sampsize=1.0,
+        nsplit=0,
+        min_samples_leaf=1,
+        splitrule="logrank",
+        equivalence="rfsrc",
+        cause_weights=weights / weights.sum(),
+    )
+    # With the last rows tied there are few cuts, and all are scored directly.
+    cif = [forest.fit(z, time, event).predict_cif([[66.0]], [10]) for z in (x, np.minimum(x, 64))]
+    np.testing.assert_array_equal(cif[0], cif[1])
+    assert cif[0][0, 0, 0] == pytest.approx(0.1515, abs=1e-4)
+
+
+def best_cuts(x, time, event, weights, subdist):
+    """(value, cut) of one feature from all cuts and from those the screen keeps.
+
+    The rows must be in time order.
+    """
+    n, active = len(time), np.flatnonzero(weights > 0)
+    slot = np.full(len(weights) + 1, -1, dtype=np.int32)
+    slot[active + 1] = np.arange(len(active))
+    tables = _rfsrc_tree._NodeTables(
+        np.zeros(len(active) + 1, dtype=np.int64),
+        *(np.empty(n) for _ in range(3)),
+        np.empty((n, len(active)), dtype=np.int32),
+        np.empty(n, dtype=np.int32),
+    )
+    rows, time, event = np.arange(n, dtype=np.int32), time.astype(np.int32), event.astype(np.int32)
+    _rfsrc_tree._load_node(rows, time, event, slot, subdist, tables)
+    order = np.argsort(x, kind="stable").astype(np.int32)
+    cuts = np.flatnonzero(np.diff(x[order])) + 1
+    if len(cuts) == 0:
+        return None, None
+    w = weights[active]
+    direct = _rfsrc_tree._score(cuts, len(cuts), order, w, tables)
+    kept = _rfsrc_tree._screen(cuts, len(cuts), order, w, tables, np.empty(n))
+    return _rfsrc_tree._score(cuts, kept, order, w, tables), direct
+
+
+def hard_case(rng, kind):
+    """Rows in time order: time, event, weights."""
+    n = int(rng.integers(5, 70))
+    time = np.sort(rng.integers(-1, rng.choice([4, 2 * n]), n))
+    event = rng.integers(0, 3, n)
+    if kind == "zero rule":
+        # Only cause 2 occurs, or nearly so, and its N or S is about 1e-9.
+        event = np.where(rng.random(n) < 0.7, 2, 0)
+        event[-1] = rng.integers(0, 2)
+        small = 1e-9 * rng.choice([0.5, 1.0, 2.0, 4.0, 1 / rng.integers(1, n)])
+        weights = np.array([1.0, small * (1 + rng.integers(-4, 5) * 2.0**-52)])
+    elif kind == "infinite":
+        # Cause 1 occurs once, with one row left, so it adds no variance.
+        event = np.where(rng.random(n) < 0.3, 2, 0)
+        event[-1], time[-1] = 1, time[-1] + 1
+        weights = np.array([1.0, rng.choice([0.0, 10.0 ** rng.uniform(-170, -6)])])
+    elif kind == "near ties":
+        # Most rows are censored after the only event of cause 2. Each of them
+        # moves the statistic by a very small step.
+        time = np.r_[0, np.zeros(n, dtype=int), 1, 2, 3]
+        event = np.r_[2, np.zeros(n, dtype=int), 1, 0, 0]
+        weights = np.array([1.0, 10.0 ** rng.uniform(-9, -6)])
+    else:
+        weights = np.array([1.0, rng.choice([0.0, 10.0 ** rng.uniform(-16, 0)])])
+        if rng.random() < 0.5:  # a node without the cause that has the weight
+            event[event == 1] = 0
+    event[time < 0] = 0
+    return time, event, weights / weights.sum()
+
+
+@pytest.mark.parametrize("kind", ["zero rule", "infinite", "near ties", "weights far apart"])
+def test_the_screen_keeps_the_cut_that_direct_scoring_chooses(kind):
+    rng = np.random.default_rng(3)
+    values = []
+    for i in range(1500):
+        time, event, weights = hard_case(rng, kind)
+        n = len(time)
+        x = [rng.permutation(n), rng.integers(0, 5, n), np.arange(n), -np.arange(n)][i % 4]
+        screened, direct = best_cuts(x, time, event, weights, subdist=i % 8 < 4)
+        assert screened == direct, i
+        values.append(direct and direct[0])
+    assert kind != "zero rule" or 0.0 in values
+    assert kind != "infinite" or math.inf in values
+
+
+def test_the_screen_keeps_long_chains_of_near_ties():
+    # Thousands of cuts, each better than the one before by less than 1e-9.
+    # The first of a chain decides which later ones become the running best.
+    rng = np.random.default_rng(4)
+    for i in range(20):
+        n = int(rng.integers(2500, 4000))
+        time = np.r_[0, np.zeros(n, dtype=int), 1, 2, 3]
+        event = np.r_[2, np.zeros(n, dtype=int), 1, 0, 0]
+        x = np.empty(n + 4)
+        x[np.r_[n + 2, 1 : n + 1, 0, n + 1, n + 3]] = np.arange(n + 4)
+        weights = np.array([1.0, rng.uniform(0.3, 0.9) * 1e-9 * n * math.sqrt(2 / 9)])
+        screened, direct = best_cuts(x, time, event, weights / weights.sum(), subdist=False)
+        assert screened == direct, i
+
+
+# Root cuts of randomForestSRC 3.6.2 ("3.2.3") and 3.10.0 for one feature with
+# the values 1 .. 20001, and its root features for 5000 features with 12 values
+# each (nsplit=1, mtry=1, nodedepth=1, ntree=1, bootstrap="none"), by seed. A
+# deviate in double precision gives another cut or feature for each seed.
+DRAWN_CUTS = {
+    "3.10.0": {9917: 11058, 10209: 18277, 10301: 5991, 10671: 5456},
+    "3.2.3": {3544: 13526, 5669: 12541, 6872: 18852, 11905: 14935},
+}
+DRAWN_FEATURES = {
+    "3.10.0": {16420: 3899, 22319: 2233, 25250: 1789},
+    "3.2.3": {81853: 1778, 105758: 3683, 127196: 2528},
+}
+
+
+@pytest.mark.parametrize("protocol", ["3.10.0", "3.2.3"])
+def test_draws_from_a_large_pool_match_recorded_ones(protocol):
+    def root(x, seed):
+        n = len(x)
+        forest = CompetingRiskForest(
+            n_jobs=1,
+            n_estimators=1,
+            max_depth=1,
+            random_state=seed,
+            sampsize=1.0,
+            nsplit=1,
+            max_features=1,
+            min_samples_split=2,
+            min_samples_leaf=1,
+            equivalence="rfsrc",
+            rfsrc_rng_version=protocol,
+        )
+        time, event = np.resize([1, 2, 3, 2, 1, 3, 3], n), np.resize([1, 0, 2, 1, 2], n)
+        return forest.fit(x, time, event).trees_[0]
+
+    x = np.arange(1.0, 20002.0)[:, None]
+    assert {s: root(x, s).bin_idx + 1 for s in DRAWN_CUTS[protocol]} == DRAWN_CUTS[protocol]
+    x = np.repeat(np.arange(12.0)[:, None], 5000, axis=1)
+    got = {s: root(x, s).feature + 1 for s in DRAWN_FEATURES[protocol]}
+    assert got == DRAWN_FEATURES[protocol]

@@ -573,7 +573,6 @@ class CompetingRiskForest(BaseEstimator):
                     event[idx],
                     seed=seed,
                     n_causes=self.n_causes_,
-                    n_time_bins=n_time_bins_split,
                     time_indices_full=t_idx_full[idx],
                     n_time_bins_full=n_time_bins_full,
                     max_depth=self.max_depth,

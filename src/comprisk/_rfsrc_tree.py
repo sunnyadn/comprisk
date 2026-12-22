@@ -33,9 +33,9 @@ from comprisk._hist_tree import HistTreeNode, _make_leaf
 
 # A value must be larger than the best one by more than this to replace it.
 _TIE = 1e-9
-# The screen keeps every cut within this distance of the best lower bound. It
-# is far wider than _TIE, so a chain of near ties is scored as a whole.
-_SCREEN_MARGIN = 1e-6
+# The statistic is 0 when its numerator and its standard deviation are both at
+# most this.
+_ZERO = 1e-9
 _ROUNDOFF = 2.0**-53
 # Score directly while cuts x event times <= this x rows x causes. Beyond it
 # the Fenwick trees are faster (measured, the exact value matters little).
@@ -66,7 +66,6 @@ def build_tree_rfsrc(
     *,
     seed: int,
     n_causes: int,
-    n_time_bins: int,
     time_indices_full: np.ndarray,
     n_time_bins_full: int,
     max_depth: int | None,
@@ -81,7 +80,6 @@ def build_tree_rfsrc(
 
     ``time_indices`` drive the splits, ``time_indices_full`` the leaf counts.
     ``seed`` is a value of :func:`comprisk._aligned_rng.derive_per_tree_seeds`.
-    ``n_time_bins`` is not needed: the search uses only the times in a node.
     """
     if splitrule not in ("logrankCR", "logrank"):
         raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
@@ -442,7 +440,7 @@ def _score(cuts, n_cuts, order, weights, tables):
             v += weights[q] * weights[q] * v_q
         num = abs(num)
         sd = np.sqrt(v)
-        if num <= 1e-9 and sd <= 1e-9:
+        if num <= _ZERO and sd <= _ZERO:
             value = 0.0
         elif sd == 0.0:
             value = np.inf
@@ -467,6 +465,16 @@ def _screen(cuts, n_cuts, order, weights, tables, upper):
     both up to e. With G(e) the sum of ``var`` up to e, Q(e) is the sum of
     G(last time) over the left rows that leave by e, plus G(e) times the
     number of left rows that stay longer. A Fenwick tree holds both parts.
+
+    A cut goes when its upper bound is more than ``2 _TIE (n_cuts + 1)`` below
+    the best lower bound L. This does not change the winner. Split that range
+    below L into ``n_cuts + 1`` steps of ``2 _TIE``. One step holds no value,
+    because there are fewer cuts than steps, and every dropped cut lies below
+    it. The first cut above the empty step beats all cuts below it by more
+    than ``_TIE``, so it becomes the running best with or without the dropped
+    cuts, and after that they cannot win. A fixed distance is not enough: a
+    long chain of cuts, each a little better than the one before, can cross
+    any distance, and its first cut decides which later ones win.
     """
     offset, risk, haz, var, last_time, slot = tables
     n_active = len(weights)
@@ -534,21 +542,26 @@ def _screen(cuts, n_cuts, order, weights, tables, upper):
             total += weights[q] * num[q]
             total_v += weights[q] * weights[q] * v[q]
         total = abs(total)
-        # Bounds on the rounding errors after i steps: each step adds terms
-        # of at most the scale, and each term is a sum of up to i + size parts.
+        # Bounds on the distance to the direct sums after i steps: each step
+        # adds terms of at most the scale, and each term is a sum of up to
+        # i + size parts. The last part of var_err is for squared weights so
+        # small that they lose digits or become 0.
         slack = 8.0 * _ROUNDOFF * i * (i + size + 32.0)
         num_err = slack * num_scale
-        var_err = slack * var_scale
+        var_err = slack * var_scale + 1e-300
         if total_v > var_err:
             upper[k] = (total + num_err) / np.sqrt(total_v - var_err)
         else:
             upper[k] = np.inf
-        if total > num_err and total_v + var_err > 0.0:
+        # A smaller numerator may fall under the zero rule. Then the statistic
+        # can be 0, however large the ratio is, and only 0 is a lower bound.
+        if total - num_err > _ZERO:
             best_lower = max(best_lower, (total - num_err) / np.sqrt(total_v + var_err))
 
+    lowest = best_lower - 2.0 * _TIE * (n_cuts + 1)
     kept = 0
     for k in range(n_cuts):
-        if upper[k] >= best_lower - _SCREEN_MARGIN:
+        if upper[k] >= lowest:
             cuts[kept] = cuts[k]
             kept += 1
     return kept

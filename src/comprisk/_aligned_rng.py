@@ -75,14 +75,18 @@ def start_stream(seed):
 
 @njit(cache=True, nogil=True)
 def next_uniform(state):
-    """Advance the stream and return a deviate in (0, 1)."""
+    """Advance the stream and return a deviate in (0, 1).
+
+    It is rounded to single precision, as in randomForestSRC. With thousands
+    of items in a pool this decides now and then which one is drawn.
+    """
     x = 16807 * state[_X] % _M
     j = state[_Y] // 67108864  # 1 + (M - 1) // 32, so j is in 0..31
     y = state[j]
     state[j] = x
     state[_X] = x
     state[_Y] = y
-    return min(y * (1.0 / _M), 1.0 - 1.2e-7)
+    return np.float64(np.float32(min(y * (1.0 / _M), 1.0 - 1.2e-7)))
 
 
 @njit(cache=True, nogil=True)
