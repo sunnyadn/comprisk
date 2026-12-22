@@ -13,7 +13,7 @@ from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._binning import apply_bins, fit_bin_edges, value_edges
-from comprisk._estimators import _finish_cif
+from comprisk._estimators import _finish_cif, scale_by_power_of_two
 from comprisk._gpu_detect import detect_cuda
 from comprisk._hist_tree import predict_tree_hist, predict_tree_hist_chf
 from comprisk._importance import (
@@ -147,8 +147,9 @@ class CompetingRiskForest(BaseEstimator):
         candidates on the exact statistic of the counts: when two
         candidates tie exactly, the one tried first wins, and a node whose
         best statistic is exactly zero is a leaf. Under
-        ``equivalence="rfsrc"`` the forest follows randomForestSRC's own
-        rules instead (docs/equivalence-vs-rfsrc.md).
+        ``equivalence="rfsrc"`` or ``rng_mode="rfsrc_aligned"`` the forest
+        follows randomForestSRC's own rules instead
+        (docs/equivalence-vs-rfsrc.md).
     cause : int or None, default=None
         1-based cause of interest, of any integer type. ``predict_risk``,
         ``score``, ``oob_score`` and the importances use it when they are
@@ -170,7 +171,8 @@ class CompetingRiskForest(BaseEstimator):
         decimal weight is its nearest float: ``[0.3, 0.1]`` is not exactly
         3:1; for an exact ratio pass whole numbers such as ``[3, 1]``. Under
         ``equivalence="rfsrc"`` it is randomForestSRC's ``cause`` vector for
-        both split rules and enters its floating-point statistic. Outside
+        both split rules: only the ratios between the weights matter, and
+        they enter its floating-point statistic. Outside
         that preset, ``splitrule="logrankCR"`` splits do not use it, and
         ``splitrule="logrank"`` with it in ``mode="default"`` raises
         ``NotImplementedError``.
@@ -222,14 +224,6 @@ class CompetingRiskForest(BaseEstimator):
         ``validation/alignment/rfsrc_nodes.py`` checks the trees node by
         node, with and without subsampling ``"swor"``; ``"swr"`` has not
         been compared this way.
-    rfsrc_rng_version : {"3.10.0", "3.2.3"}, default="3.10.0"
-        Which randomForestSRC seed protocol ``equivalence="rfsrc"`` (and
-        ``rng_mode="rfsrc_aligned"``) follows when it turns
-        ``random_state`` into one seed per tree. ``"3.10.0"`` is
-        randomForestSRC's default since 3.10.0; ``"3.2.3"`` matches its
-        earlier releases and ``rfsrc.RNGversion("3.2.3")``. Ignored
-        otherwise. Forests pickled before this option existed refit with
-        ``"3.2.3"``, the protocol they were grown with.
     device : {"auto", "cpu", "cuda"}, default="auto"
         Compute backend for the flat-tree path. ``"auto"`` resolves
         to ``"cpu"`` — the cuda backend is shipped as a preview and is
@@ -240,6 +234,14 @@ class CompetingRiskForest(BaseEstimator):
         GPU rewrite is scheduled for v1.1. ``"cuda"`` requires the optional
         ``comprisk[gpu]`` install and is incompatible with
         ``equivalence="rfsrc"`` / ``rng_mode="rfsrc_aligned"``.
+    rfsrc_rng_version : {"3.10.0", "3.2.3"}, default="3.10.0"
+        Which randomForestSRC seed protocol ``equivalence="rfsrc"`` (and
+        ``rng_mode="rfsrc_aligned"``) follows when it turns
+        ``random_state`` into one seed per tree. ``"3.10.0"`` is
+        randomForestSRC's default since 3.10.0; ``"3.2.3"`` matches its
+        earlier releases and ``rfsrc.RNGversion("3.2.3")``. Ignored
+        otherwise. Forests pickled before this option existed refit with
+        ``"3.2.3"``, the protocol they were grown with.
 
     Examples
     --------
@@ -279,8 +281,8 @@ class CompetingRiskForest(BaseEstimator):
         split_ntime: int | None = DEFAULT_SPLIT_NTIME,
         rng_mode: str = "numpy",
         equivalence: str | None = None,
-        rfsrc_rng_version: str = "3.10.0",
         device: Literal["auto", "cpu", "cuda"] = "auto",
+        rfsrc_rng_version: str = "3.10.0",
     ):
         self.n_estimators = n_estimators
         self.max_depth = max_depth
@@ -301,8 +303,8 @@ class CompetingRiskForest(BaseEstimator):
         self.split_ntime = split_ntime
         self.rng_mode = rng_mode
         self.equivalence = equivalence
-        self.rfsrc_rng_version = rfsrc_rng_version
         self.device = device
+        self.rfsrc_rng_version = rfsrc_rng_version
 
     # Raise when a release changes the predictions of saved forests. Importance
     # cached by an earlier release no longer matches them and is dropped on load.
@@ -313,10 +315,17 @@ class CompetingRiskForest(BaseEstimator):
         return {**super().__getstate__(), "_pickle_version": self._PICKLE_VERSION}
 
     def __setstate__(self, state):
-        """Drop importance cached by a release that predicted differently."""
+        """Adapt the state of an earlier release to what this one means by it."""
         state = dict(state)
         if state.pop("_pickle_version", None) != self._PICKLE_VERSION:
-            state.pop("_feature_importances_cache", None)
+            state.pop("_feature_importances_cache", None)  # it predicted differently
+            # The default cause was 1, and these splits did not use it.
+            if (
+                state.get("equivalence") == "rfsrc"
+                and state.get("splitrule") == "logrankCR"
+                and state.get("cause") == 1
+            ):
+                state["cause"] = None
         state.setdefault("rfsrc_rng_version", "3.2.3")
         super().__setstate__(state)
 
@@ -376,8 +385,7 @@ class CompetingRiskForest(BaseEstimator):
         if self.mode == "reference" and self._rng_mode_eff_ == "rfsrc_aligned":
             raise ValueError(
                 "mode='reference' cannot be combined with equivalence='rfsrc' or "
-                "rng_mode='rfsrc_aligned'; use mode='default', where they already "
-                "try every distinct value"
+                "rng_mode='rfsrc_aligned'; use mode='default'"
             )
         if self.nsplit is None:
             self._resolved_nsplit_ = 10 if self.mode == "default" else 0
@@ -446,11 +454,12 @@ class CompetingRiskForest(BaseEstimator):
         if (
             self.splitrule == "logrank"
             and self._cause_weights_arr is not None
-            and self._rng_mode_eff_ != "rfsrc_aligned"
+            and self.equivalence != "rfsrc"
         ):
             raise NotImplementedError(
                 "splitrule='logrank' with cause_weights is only available in "
-                "mode='reference'; the weighted histogram kernel is not yet implemented."
+                "mode='reference' and with equivalence='rfsrc'; the weighted "
+                "histogram kernel is not yet implemented."
             )
         if self.n_causes_ > 255:
             raise ValueError(
@@ -559,12 +568,7 @@ class CompetingRiskForest(BaseEstimator):
             n_jobs_local = self.n_jobs
             from comprisk._rfsrc_tree import build_tree_rfsrc
 
-            if self._cause_weights_arr is not None:
-                split_weights = self._cause_weights_arr
-            elif self.cause is None:
-                split_weights = np.ones(self.n_causes_)
-            else:
-                split_weights = np.eye(self.n_causes_)[int(self.cause) - 1]
+            split_weights = self._aligned_split_weights()
 
             def build_one(idx, seed):
                 return build_tree_rfsrc(
@@ -586,6 +590,29 @@ class CompetingRiskForest(BaseEstimator):
 
         self.trees_, self.oob_indices_ = self._build_ensemble(n, build_one, n_jobs_local)
         return self
+
+    def _aligned_split_weights(self) -> np.ndarray:
+        """Per-cause weights of the splits under ``rng_mode="rfsrc_aligned"``.
+
+        ``equivalence="rfsrc"`` reads ``cause`` and ``cause_weights`` as
+        randomForestSRC reads its ``cause``; without the preset they mean what
+        they mean in every other forest.
+        """
+        if self.equivalence == "rfsrc":
+            if self._cause_weights_arr is not None:
+                # As in randomForestSRC the weights add up to 1, so their unit
+                # does not matter to the 1e-9 rules of the split search.
+                w = scale_by_power_of_two(self._cause_weights_arr)
+                with np.errstate(under="ignore"):
+                    return w / w.sum()
+            every_cause = self.cause is None
+        else:
+            every_cause = self.splitrule == "logrankCR"
+        if every_cause:
+            return np.ones(self.n_causes_)
+        weights = np.zeros(self.n_causes_)
+        weights[int(self._default_cause()) - 1] = 1.0
+        return weights
 
     def _build_ensemble(self, n, build_one, n_jobs):
         """Draw each tree's rows and seed, then grow the trees with

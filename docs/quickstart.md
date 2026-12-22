@@ -58,8 +58,8 @@ The two splitrules:
 | `"logrank"` | Cause-specific log-rank for one cause; competing events remove the subject from the risk set | When one cause is your primary outcome — fits faster than `logrankCR` |
 
 For `splitrule="logrank"`, set `cause=k` to choose the cause to optimise,
-or supply `cause_weights=[w_1, …, w_K]` (reference mode only) for a
-weighted combination. The weights must be finite and non-negative, with
+or supply `cause_weights=[w_1, …, w_K]` (with `mode="reference"` or
+`equivalence="rfsrc"`) for a weighted combination. The weights must be finite and non-negative, with
 at least one positive. Each is used at its exact binary value, so exactly
 proportional weights select the same splits. A decimal weight is its
 nearest float: `[0.3, 0.1]` is not exactly 3:1; for an exact ratio pass

@@ -6,6 +6,9 @@ gives the same trees as 3.6.2."""
 
 from __future__ import annotations
 
+import copy
+import functools
+import inspect
 import pickle
 
 import numpy as np
@@ -72,8 +75,7 @@ def test_aligned_rng_mode_without_the_preset_keeps_the_first_drawn_feature(proto
     # The rule belongs to rng_mode="rfsrc_aligned", which the preset selects.
     time, event = [2, 4, 4, 4, 2], [1, 0, 0, 0, 2]
     kw = dict(equivalence=None, rng_mode="rfsrc_aligned", split_ntime=None)
-    weights = {"cause_weights": [1.0, 0.0]} if splitrule == "logrank" else {}
-    got = _roots(_X5, time, event, protocol, splitrule=splitrule, **kw, **weights)
+    got = _roots(_X5, time, event, protocol, splitrule=splitrule, **kw)
     assert got == FIRST_DRAWN[protocol]
 
 
@@ -193,3 +195,107 @@ def test_the_preset_keeps_every_feature_value():
     g = pickle.loads(pickle.dumps(f))
     np.testing.assert_array_equal(g.predict_cif(X), f.predict_cif(X))
     assert np.isfinite(f.compute_importance()["composite_vimp"]).all()
+
+
+def _one_split(splitrule="logrank", **kw):
+    """A stump on three groups of rows that all leave at time 2."""
+    X = np.repeat([1.0, 3.0, 5.0], 3)[:, None]
+    f = CompetingRiskForest(
+        n_estimators=1, n_jobs=1, max_depth=1, random_state=13, sampsize=1.0, nsplit=0,
+        splitrule=splitrule, **kw,
+    )  # fmt: skip
+    f.fit(X, [2.0] * 9, [1, 2, 2, 2, 2, 2, 1, 1, 1])
+    return f.trees_[0].bin_idx
+
+
+@pytest.mark.parametrize("splitrule", ["logrankCR", "logrank"])
+@pytest.mark.parametrize("unit", [1.0, 1e-9, 2.0**-36, 1e-160, 5e-324, 1e160, 5e307])
+def test_only_the_ratios_of_the_weights_matter(splitrule, unit):
+    # The statistic is 0 where both of its parts are at most 1e-9, so the
+    # weights are divided by their sum first, as randomForestSRC does.
+    fit = functools.partial(_one_split, splitrule, equivalence="rfsrc")
+    assert fit(cause_weights=[3 * unit, unit]) == fit(cause_weights=[3.0, 1.0]) == 1
+
+
+def test_weights_with_another_unit_give_the_same_trees():
+    X, time, event = _continuous()
+
+    def cif(unit):
+        f = CompetingRiskForest(
+            n_estimators=3, random_state=1, n_jobs=1, equivalence="rfsrc",
+            cause_weights=np.array([2.0, 1.0]) * unit,
+        )  # fmt: skip
+        return f.fit(X, time, event).predict_cif(X)
+
+    for unit in (2.0**-60, 2.0**500):
+        np.testing.assert_array_equal(cif(unit), cif(1.0))
+
+
+def test_without_the_preset_cause_and_weights_mean_what_they_mean_elsewhere():
+    # Only equivalence="rfsrc" reads them as randomForestSRC's `cause`.
+    fit = functools.partial(_one_split, rng_mode="rfsrc_aligned")
+    assert fit("logrank") == fit("logrank", cause=1) == 1
+    composite = fit("logrankCR")
+    assert fit("logrankCR", cause=1) == composite
+    assert fit("logrankCR", cause_weights=[1.0, 0.0]) == composite
+    assert fit("logrankCR", cause_weights=[0.0, 1.0]) == composite
+    with pytest.raises(NotImplementedError, match="cause_weights"):
+        fit("logrank", cause_weights=[1.0, 0.0])
+
+
+def test_a_value_of_zero_is_kept_where_underflow_raises():
+    X, time, event = _X5, [2, 4, 4, 4, 2], [1, 0, 0, 0, 2]
+    kw = dict(n_estimators=1, n_jobs=1, random_state=1, equivalence="rfsrc", sampsize=1.0)
+    expected = CompetingRiskForest(**kw).fit(X, time, event).predict_cif(X)
+    with np.errstate(under="raise"):
+        got = CompetingRiskForest(**kw).fit(X, time, event).predict_cif(X)
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_a_tree_deeper_than_the_recursion_limit_works_after_the_fit():
+    n = 1500
+    X = np.arange(n, dtype=float)[:, None]
+    f = CompetingRiskForest(
+        n_estimators=1, n_jobs=1, random_state=1, sampsize=1.0, nsplit=0, max_depth=None,
+        min_samples_leaf=1, min_samples_split=2, equivalence="rfsrc", splitrule="logrank",
+    )  # fmt: skip
+    f.fit(X, np.ones(n), np.tile([1, 2], n // 2))
+    assert f.minimal_depth()["mean_min_depth"].item() == 0
+    cif = f.predict_cif(X)
+    # One row per leaf: the cause of the row has incidence 1.
+    np.testing.assert_array_equal(cif[:, 0, 0], np.tile([1.0, 0.0], n // 2))
+    np.testing.assert_array_equal(f.predict_risk(X, cause=2), cif[:, 1, 0])
+    values, base = f.shap_values(X[:2], n_jobs=1)
+    np.testing.assert_allclose(base[0, 0] + values[:, 0, 0, 0], cif[:2, 0, 0], atol=1e-9)
+    for again in (pickle.loads(pickle.dumps(f)), copy.deepcopy(f)):
+        np.testing.assert_array_equal(again.predict_cif(X), cif)
+
+
+def test_refitting_a_default_forest_of_an_earlier_release_keeps_every_cause():
+    # Their default cause was 1, which the composite splits did not use.
+    X, time, event = _continuous()
+
+    def reload(**kw):
+        f = CompetingRiskForest(n_estimators=3, random_state=1, n_jobs=1, equivalence="rfsrc", **kw)
+        state = f.__getstate__()
+        del state["_pickle_version"], state["rfsrc_rng_version"]
+        old = CompetingRiskForest.__new__(CompetingRiskForest)
+        old.__setstate__(state)
+        return old
+
+    old = reload(cause=1)
+    assert old.rfsrc_rng_version == "3.2.3"
+    new = CompetingRiskForest(
+        n_estimators=3, random_state=1, n_jobs=1, equivalence="rfsrc", rfsrc_rng_version="3.2.3"
+    )
+    np.testing.assert_array_equal(
+        old.fit(X, time, event).predict_cif(X), new.fit(X, time, event).predict_cif(X)
+    )
+    # The cause-specific splits did use it.
+    assert reload(cause=1, splitrule="logrank").cause == 1
+
+
+def test_new_parameters_come_after_the_old_ones():
+    # Positional calls written for an earlier release keep their meaning.
+    names = list(inspect.signature(CompetingRiskForest).parameters)
+    assert names[-3:] == ["equivalence", "device", "rfsrc_rng_version"]

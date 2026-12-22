@@ -1,8 +1,10 @@
 # Saving and loading models
 
 comprisk offers two ways to persist a fitted estimator. Both are lossless:
-round-tripped predictions are bit-identical to the in-memory model, enforced
-by the test suite.
+with the same comprisk version on the same machine, round-tripped predictions
+are bit-identical to the in-memory model, enforced by the test suite. For a
+forest fitted on a GPU, the last bits may differ, because loading rebuilds its
+tables on the CPU.
 
 ## `save()` / `load()` — the recommended way to ship a model
 

@@ -26,7 +26,8 @@ def test_batched_matches_exact_choice(seed, rule, cause):
     f, b, stat = batched_search(*inputs, 5, rule, cause)
     f_exact, b_exact, stat_exact = exact_search(*inputs, 5, rule, cause)
     assert (f, b) == (f_exact, b_exact)
-    assert stat == pytest.approx(stat_exact, rel=1e-8)
+    assert (stat == 0.0) == (stat_exact == 0.0)
+    assert stat == pytest.approx(stat_exact, rel=1e-8, abs=0.0)
 
 
 def test_batched_picks_the_separating_feature():

@@ -7,6 +7,7 @@ import pickle
 import numpy as np
 import pytest
 
+import comprisk
 from comprisk import CompetingRiskForest
 from comprisk._aligned_rng import derive_per_tree_seeds
 
@@ -64,3 +65,10 @@ def test_forests_pickled_before_the_option_refit_with_3_2_3():
     g.__setstate__(state)
     assert g.rfsrc_rng_version == "3.2.3"
     assert CompetingRiskForest().rfsrc_rng_version == "3.10.0"
+
+
+def test_a_saved_default_forest_keeps_the_parameter(tmp_path):
+    X = np.random.default_rng(0).normal(size=(60, 2))
+    f = CompetingRiskForest(n_estimators=2, random_state=0, rfsrc_rng_version="3.2.3")
+    f.fit(X, np.arange(1.0, 61.0), np.arange(60) % 3).save(tmp_path / "f.crm")
+    assert comprisk.load(tmp_path / "f.crm").rfsrc_rng_version == "3.2.3"

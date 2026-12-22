@@ -277,7 +277,8 @@ exact rule of the other modes:
 - each cut scores `|num| / sqrt(var)` in floating point, summed over causes
   with the cause weights. Every cause has weight 1 unless `cause` or
   `cause_weights` is given, for both split rules, as with randomForestSRC's
-  `cause`;
+  `cause`. Given weights are divided by their sum first, so only their
+  ratios matter;
 - features are drawn and tried one at a time; within a feature, cuts are
   tried in increasing order; a later cut or feature replaces the best only
   when its statistic is larger by more than `1e-9`, so the first of two
@@ -290,6 +291,11 @@ exact rule of the other modes:
   protocol: `rfsrc_rng_version="3.10.0"` (the default, as randomForestSRC
   3.10.0) or `"3.2.3"` (randomForestSRC before 3.10.0, or 3.10.0 after
   `rfsrc.RNGversion("3.2.3")`).
+
+`rng_mode="rfsrc_aligned"` without the preset uses the same seeds and draws
+and the same rules for equal and zero statistics. It keeps the bins and time
+grids of the default mode, and `cause` and `cause_weights` mean what they
+mean there.
 
 `validation/alignment/rfsrc_nodes.py` fits the same data in both libraries
 and walks every tree from the root. Two nodes agree when both are leaves,
@@ -864,29 +870,37 @@ computed term differs from its exact value by at most `γ_3·(dl_t + e_t)`.
 Summing `n` terms in any order adds at most `γ_{n−1}` times the sum of
 their absolute values (Higham, (4.4)). Together,
 `|Ñ − N| ≤ γ_{n+2}·M` with `M = Σ_t (dl_t + e_t)`; `stat_bounds` receives
-`M` as `magnitude`, computed with relative error at most `γ_{n+2}` as
-well. It uses `err = (n + 16)·eps·M̃ = 2(n + 16)·u·M̃`, at least twice
-the bound for any `n·u < 0.01`. So `|N|` lies in
-`[|Ñ| − err, |Ñ| + err]`, and `|Ñ| > err` proves `N ≠ 0`.
+`M` as `magnitude`, and the computed `M̃` is at least `M(1 − γ_{n+2})`.
+
+The rest assumes `(n + 16)·u ≤ 0.01`, which holds for fewer than 10¹³
+terms. Then `γ_{n+2} ≤ 1.02(n + 2)u` and `M̃ ≥ 0.98·M`. The code uses
+`err = (n + 16)·eps·M̃ = 2(n + 16)·u·M̃ ≥ 1.96(n + 16)·u·M`, which is
+larger than the bound `1.02(n + 2)·u·M` by at least `0.9(n + 30)·u·M`.
+So `|N|` lies in `[|Ñ| − err, |Ñ| + err]`, and `|Ñ| > err` proves
+`N ≠ 0`.
 
 **Variance.** Each term `d·AL·(A − AL)·(A − d) / (A²·(A − 1))` has
 non-negative integer factors and six roundings, and every term is
-non-negative, so the computed sum `Ṽ` satisfies `Ṽ = V(1 + θ)` with
-`|θ| ≤ γ_{n+5}`: a relative bound, since there is no cancellation. Then
-`V = Ṽ(1 + ρ)` with `|ρ| ≤ γ_{n+5} / (1 − γ_{n+5})`, and
-`rel = (n + 16)·eps` exceeds that for any `n·u < 0.01`.
+non-negative. A weight on a cause adds at most two more, one for its
+square and one for the product. So the computed sum satisfies
+`Ṽ = V(1 + θ)` with `|θ| ≤ γ_{n+7}`, a relative bound, since there is no
+cancellation. Then `V = Ṽ(1 + ρ)` with
+`|ρ| ≤ γ_{n+7} / (1 − γ_{n+7}) ≤ 1.03(n + 7)·u`, and
+`rel = (n + 16)·eps = 2(n + 16)·u` is larger by at least
+`0.9(n + 25)·u`.
 
 **Statistic.** The exact statistic is `N² / V` with
 `|N| ∈ [low, high]` and `V ∈ [Ṽ(1 − rel), Ṽ(1 + rel)]`, so it lies in
 `[low² / (Ṽ(1 + rel)), high² / (Ṽ(1 − rel))]`, which is what
-`stat_bounds` computes. Computing `err`, `low`, `high`, `lo` and `hi`
-takes at most seven more roundings. The part of `err` beyond the
-numerator bound is at least `(n + 25)·u·M ≥ (n + 25)·u·high`, since
-`|N| ≤ M`, and the part of `rel` beyond the variance bound is at least
-`(n + 25)·u`; both absorb those roundings. A weighted sum over causes
-(`_weighted_log_rank`) scales the weights by a power of two, which is
-exact, multiplies each cause's numerator and variance by its weight, and
-counts those operations and the sum over causes in `n`.
+`stat_bounds` computes. The computation of `err`, `low`, `high`, `lo` and
+`hi` adds at most eight more roundings, a relative error of about `8u`.
+The spare parts of `err` and `rel` absorb it. Since
+`|N| ≤ M`, `high ≤ |N| + 2·err ≤ 1.05·M`, so the spare part of `err` is
+at least `0.8(n + 30)·u·high ≥ 24·u·high`, and that of `rel` is at least
+`22u`. A weighted sum over causes (`_weighted_log_rank`) scales the
+weights by a power of two, which is exact, multiplies each cause's
+numerator by its weight and its variance by the square of the weight, and
+counts the sum over causes in `n`.
 
 **Use.** `select` keeps every candidate whose `hi` reaches the largest
 `lo` among the candidates whose numerator is certainly not zero. When one

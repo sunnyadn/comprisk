@@ -21,7 +21,13 @@ from comprisk._sparse_leaves import (
     to_sparse_at_risk,
     to_sparse_event_counts,
 )
-from comprisk._tree_flat import FlatTree, flatten_tree, predict_leaf_indices, predict_with_flat
+from comprisk._tree_flat import (
+    FlatTree,
+    flatten_tree,
+    iter_preorder,
+    predict_leaf_indices,
+    predict_with_flat,
+)
 
 _TRANSIENT_CACHE_ATTRS = (
     "_flat_icif",
@@ -82,6 +88,27 @@ class HistTreeNode:
         for attr in _TRANSIENT_CACHE_ATTRS:
             state[attr] = None
         return state
+
+    def __reduce__(self):
+        # Pickle would recurse once per level, and a tree can be deeper than
+        # Python's recursion limit.
+        nodes, links = [], []
+        for node, parent, is_right in iter_preorder(self):
+            nodes.append({**node.__getstate__(), "left": None, "right": None})
+            links.append((parent, is_right))
+        return _link_nodes, (nodes, links)
+
+
+def _link_nodes(states, links) -> HistTreeNode:
+    """Rebuild a tree from the states and parents of its nodes, in preorder."""
+    nodes = []
+    for state, (parent, is_right) in zip(states, links, strict=True):
+        node = HistTreeNode()
+        node.__dict__.update(state)
+        if parent >= 0:
+            setattr(nodes[parent], "right" if is_right else "left", node)
+        nodes.append(node)
+    return nodes[0]
 
 
 def _leaf_counts(

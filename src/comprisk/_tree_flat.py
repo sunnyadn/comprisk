@@ -219,6 +219,25 @@ def unpack_leaf_counts(packed: dict) -> tuple[np.ndarray, np.ndarray]:
     return ec, ar
 
 
+def iter_preorder(tree):
+    """Yield ``(node, parent, is_right)`` for each node of a linked tree, a node
+    before its left subtree and that before its right one. ``parent`` is the
+    position of the parent in this order, -1 for the root. Without recursion:
+    a tree can be deeper than Python's recursion limit."""
+    stack, position = [(tree, -1, False)], 0
+    while stack:
+        node, parent, is_right = stack.pop()
+        yield node, parent, is_right
+        if not node.is_leaf:
+            stack += [(node.right, position, True), (node.left, position, False)]
+        position += 1
+
+
+def leaves_in_order(tree) -> list:
+    """Leaves from left to right, the order ``flatten_tree`` numbers them."""
+    return [node for node, _, _ in iter_preorder(tree) if node.is_leaf]
+
+
 def flatten_tree(
     tree,
     get_split_value: Callable,
@@ -245,26 +264,17 @@ def flatten_tree(
     is_leaf: list[bool] = []
     leaf_nodes: list[tuple[int, np.ndarray]] = []
 
-    def visit(node) -> int:
+    for node, parent, is_right in iter_preorder(tree):
         idx = len(features)
-        features.append(0)
-        splits.append(0)
+        if parent >= 0:
+            (rights if is_right else lefts)[parent] = idx
+        features.append(0 if node.is_leaf else node.feature)
+        splits.append(0 if node.is_leaf else get_split_value(node))
         lefts.append(0)
         rights.append(0)
-        is_leaf.append(False)
+        is_leaf.append(bool(node.is_leaf))
         if node.is_leaf:
-            is_leaf[idx] = True
             leaf_nodes.append((idx, get_leaf_table(node)))
-            return idx
-        li = visit(node.left)
-        ri = visit(node.right)
-        features[idx] = node.feature
-        splits[idx] = get_split_value(node)
-        lefts[idx] = li
-        rights[idx] = ri
-        return idx
-
-    visit(tree)
 
     n_nodes = len(features)
     n_leaves = len(leaf_nodes)

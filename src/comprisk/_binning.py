@@ -76,7 +76,8 @@ def value_edges(X: np.ndarray) -> list[np.ndarray]:
     above a training value.
     """
     X = np.asarray(X, dtype=np.float64)
-    return [np.nextafter(np.unique(X[:, j])[:-1], np.inf) for j in range(X.shape[1])]
+    with np.errstate(under="ignore"):  # the next float above 0 is subnormal
+        return [np.nextafter(np.unique(X[:, j])[:-1], np.inf) for j in range(X.shape[1])]
 
 
 def apply_bins(X: np.ndarray, edges: list[np.ndarray]) -> np.ndarray:

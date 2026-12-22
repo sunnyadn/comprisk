@@ -189,8 +189,9 @@ def _save_forest(forest, zf: zipfile.ZipFile) -> None:
 
     meta = _base_meta(forest, "CompetingRiskForest", _FOREST_SCALAR_ATTRS)
     # Only default-path forests are saved, and rfsrc_rng_version does not
-    # touch them; 0.11.0 reads this format and does not take the parameter.
-    meta["params"].pop("rfsrc_rng_version", None)
+    # touch them; 0.11.0 reads this format and does not take the parameter,
+    # but it skips a key it does not know.
+    meta["rfsrc_rng_version"] = meta["params"].pop("rfsrc_rng_version")
     # Earlier releases need an integer cause. On this path None means cause 1;
     # the extra key, which they skip, lets this one restore None.
     meta["cause_is_default"] = meta["params"]["cause"] is None
@@ -232,6 +233,8 @@ def _load_forest(meta: dict, zf: zipfile.ZipFile):
     forest = CompetingRiskForest(**meta["params"])
     if meta.get("cause_is_default"):
         forest.cause = None
+    if "rfsrc_rng_version" in meta:
+        forest.rfsrc_rng_version = meta["rfsrc_rng_version"]
     for attr, value in meta["scalars"].items():
         setattr(forest, attr, value)
     if meta["feature_names_in"] is not None:

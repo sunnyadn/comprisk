@@ -81,11 +81,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every cause by 1, as randomForestSRC's default does, and a `cause` you
   give splits on that cause alone, under both split rules. For other
   weights pass `cause_weights`, for example `[2, 1]` for randomForestSRC's
-  `cause = c(2, 1)`; it now works in this mode for both split rules.
+  `cause = c(2, 1)`; it now works in this mode for both split rules, and
+  only the ratios of the weights matter.
   Before, the preset split `splitrule="logrank"` on cause 1 only, so every
   such tree differed from randomForestSRC at the root, and it ignored
   `cause` under `splitrule="logrankCR"`. Now every node agrees, also with
-  the weights [2, 1], [1, 0] and [0.5, 3].
+  the weights [2, 1], [1, 0] and [0.5, 3]. A forest pickled by an earlier
+  version with `splitrule="logrankCR"` and `cause=1`, its default then,
+  gets `cause=None` on load, so a new fit still splits on every cause.
 - `equivalence="rfsrc"` (and `rng_mode="rfsrc_aligned"`) turns
   `random_state` into one seed per tree as randomForestSRC 3.10.0 does by
   default, so the same seed grows different trees than before. The new
@@ -95,6 +98,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on pbc, follic, hd and synthetic agrees with randomForestSRC 3.10.0 under both
   protocols, and with 3.6.2 under `"3.2.3"`. A forest pickled by an
   earlier version keeps `"3.2.3"` if it is fitted again.
+- The random numbers inside these trees are rounded to single precision, as
+  in randomForestSRC. Before, about one draw in 5,000 differed when a feature
+  had 20,000 candidate cuts.
+- `rng_mode="rfsrc_aligned"` without `equivalence="rfsrc"` follows
+  randomForestSRC only in its seeds, its draws and its rules for equal and
+  zero statistics. `cause` and `cause_weights` mean what they mean in the
+  default mode.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
@@ -135,6 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   types and are unchanged. A forest saved by an earlier version with such
   a leaf already holds the wrapped count, which loading cannot repair:
   refit it.
+- Forests with `equivalence="rfsrc"` and `max_depth=None` can grow trees
+  with more levels than Python's recursion limit. Prediction, importance,
+  SHAP values, pickling and copying now work on them.
 - `separation_check="thorough"` no longer falls back on SciPy's
   interior-point solver, which can run far past its time limit. On a busy
   machine, a fit of 20,000 people near a separating direction ran for more

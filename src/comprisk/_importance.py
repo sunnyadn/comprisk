@@ -246,7 +246,7 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
     point, and the second part is 0."""
     from comprisk._estimators import integrated_cif_exact_leaves
     from comprisk._hist_tree import HistTreeNode
-    from comprisk._tree_flat import FlatTree, flatten_tree
+    from comprisk._tree_flat import FlatTree, flatten_tree, leaves_in_order
 
     cached = getattr(tree, "_flat_icif", None)
     if cached is not None:
@@ -267,7 +267,7 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
         split_value, split_dtype = (lambda n: n.threshold), np.float64
     # Fill every leaf's table before flattening: flatten_tree caches its result,
     # so no reader can see a tree with unfilled tables.
-    pairs = [_node_counts(n) for n in _leaves_in_order(tree)]
+    pairs = [_node_counts(n) for n in leaves_in_order(tree)]
     table = integrated_cif_exact_leaves(
         np.stack([ec for ec, _ in pairs]), np.stack([ar for _, ar in pairs]), time_grid, parts=True
     )
@@ -279,18 +279,6 @@ def _integrated_leaf_flat(tree, time_grid: np.ndarray):
         split_dtype=split_dtype,
         cache_attr="_flat_icif",
     )
-
-
-def _leaves_in_order(tree) -> list:
-    """Leaves from left to right, the order flatten_tree numbers them."""
-    leaves, stack = [], [tree]
-    while stack:
-        node = stack.pop()
-        if node.is_leaf:
-            leaves.append(node)
-        else:
-            stack += [node.right, node.left]
-    return leaves
 
 
 def _node_counts(node):
@@ -309,13 +297,13 @@ def _node_counts(node):
 
 def _leaf_counts(tree, leaf: int):
     """Event and at-risk counts of a tree's leaf, numbered as in its flat form."""
-    from comprisk._tree_flat import FlatTree
+    from comprisk._tree_flat import FlatTree, leaves_in_order
 
     if isinstance(tree, FlatTree):
         if tree.leaf_event_counts is None or tree.leaf_at_risk is None:
             return None, None
         return tree.leaf_event_counts[leaf], tree.leaf_at_risk[leaf]
-    return _node_counts(_leaves_in_order(tree)[leaf])
+    return _node_counts(leaves_in_order(tree)[leaf])
 
 
 def _leaf_exact(tree, leaf: int, time_grid) -> list:

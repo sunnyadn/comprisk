@@ -25,7 +25,7 @@ from sklearn.utils.validation import check_is_fitted
 from comprisk._binning import apply_bins
 from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
-from comprisk._tree_flat import FlatTree
+from comprisk._tree_flat import FlatTree, leaves_in_order
 from comprisk._validation import check_prediction_times, time_projection, validate_forest_X
 
 # ---------------------------------------------------------------------------
@@ -33,36 +33,22 @@ from comprisk._validation import check_prediction_times, time_projection, valida
 # ---------------------------------------------------------------------------
 
 
-def _extract_leaf_counts_reftree(node) -> list[int]:
-    """Recursively extract leaf sample counts from a RefTreeNode."""
-    if node.is_leaf:
-        if node.at_risk is not None and len(node.at_risk) > 0:
-            return [round(node.at_risk[0])]
-        return [0]
-    counts: list[int] = []
-    if node.left is not None:
-        counts.extend(_extract_leaf_counts_reftree(node.left))
-    if node.right is not None:
-        counts.extend(_extract_leaf_counts_reftree(node.right))
-    return counts
+def _leaf_count_ref(leaf) -> int:
+    """In-bag samples in a leaf of a reference tree."""
+    if leaf.at_risk is not None and len(leaf.at_risk) > 0:
+        return round(leaf.at_risk[0])
+    return 0
 
 
-def _extract_leaf_counts_histtree(node) -> list[int]:
-    """Recursively extract leaf sample counts from a HistTreeNode."""
-    if node.is_leaf:
-        if node.n_samples is not None:
-            return [node.n_samples]
-        # Trees built before n_samples was recorded: every in-bag sample was
-        # at risk at the first grid time then.
-        if node.at_risk_sparse is not None and len(node.at_risk_sparse.values) > 0:
-            return [int(node.at_risk_sparse.values[0])]
-        return [0]
-    counts: list[int] = []
-    if node.left is not None:
-        counts.extend(_extract_leaf_counts_histtree(node.left))
-    if node.right is not None:
-        counts.extend(_extract_leaf_counts_histtree(node.right))
-    return counts
+def _leaf_count_hist(leaf) -> int:
+    """In-bag samples in a leaf of a histogram tree."""
+    if leaf.n_samples is not None:
+        return leaf.n_samples
+    # Trees built before n_samples was recorded: every in-bag sample was
+    # at risk at the first grid time then.
+    if leaf.at_risk_sparse is not None and len(leaf.at_risk_sparse.values) > 0:
+        return int(leaf.at_risk_sparse.values[0])
+    return 0
 
 
 def _get_flat_and_leaf_counts(tree):
@@ -81,12 +67,12 @@ def _get_flat_and_leaf_counts(tree):
         from comprisk._tree import _flatten_tree
 
         flat = _flatten_tree(tree)
-        leaf_counts = np.asarray(_extract_leaf_counts_reftree(tree), dtype=np.int64)
+        leaf_counts = np.array([_leaf_count_ref(n) for n in leaves_in_order(tree)], dtype=np.int64)
     elif hasattr(tree, "bin_idx"):
         from comprisk._hist_tree import _flatten_tree_hist
 
         flat = _flatten_tree_hist(tree)
-        leaf_counts = np.asarray(_extract_leaf_counts_histtree(tree), dtype=np.int64)
+        leaf_counts = np.array([_leaf_count_hist(n) for n in leaves_in_order(tree)], dtype=np.int64)
     else:
         raise TypeError(f"Unknown tree type: {type(tree)}")
     return flat, leaf_counts
@@ -103,17 +89,13 @@ def _compute_node_covers(
     n_nodes = len(is_leaf_flags)
     covers = np.zeros(n_nodes, dtype=np.int64)
 
-    def visit(j: int) -> None:
+    for j in range(n_nodes - 1, -1, -1):  # children have larger indices than their parent
         if is_leaf_flags[j]:
             li = leaf_idx_of_node[j]
             if li >= 0:
                 covers[j] = leaf_counts[li]
         else:
-            visit(left_children[j])
-            visit(right_children[j])
             covers[j] = covers[left_children[j]] + covers[right_children[j]]
-
-    visit(0)
     return covers
 
 
