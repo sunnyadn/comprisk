@@ -272,6 +272,7 @@ def test_rfsrc_var_select_match_follic():
         n_estimators=oracle["ntree"],
         equivalence="rfsrc",
         random_state=oracle["seed"],
+        rfsrc_rng_version="3.2.3",  # the oracle comes from 3.6.2, which seeds trees this way
         min_samples_split=30,  # rfSRC nodesize=15 → min_samples_split=2*15 (see equivalence docstring)
         min_samples_leaf=1,  # remove comprisk child-min floor; rfSRC has none
         samptype="swor",  # full-data swor (sampsize=1.0) = rfSRC samp=matrix(1L,...)

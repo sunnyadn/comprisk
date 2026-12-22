@@ -22,9 +22,8 @@ Settings that align the two libraries:
 * randomForestSRC ``ntime=0`` (every event time), comprisk uses every event
   time under the preset.
 
-Features with more distinct values than ``n_bins`` are binned by comprisk
-and not by randomForestSRC; nodes that split on such a feature can differ
-for that reason alone (all ten features of ``synthetic``, two of ``pbc``).
+Numbers pass between Python and R as binary doubles, so a cut read back from
+randomForestSRC separates the same rows here as it did there.
 
 Run (maintainer):
     python -m validation.alignment.rfsrc_nodes --datasets pbc hd --seeds 1 2 3
@@ -32,12 +31,14 @@ Run (maintainer):
 
 ``--rlib`` selects the randomForestSRC library directory (default: R's own
 library path). ``--rng`` passes a protocol to ``rfsrc.RNGversion`` (3.10.0
-and later only); leave it out to use the package default.
+and later only); leave it out to use the package default. comprisk's
+``rfsrc_rng_version`` follows the protocol randomForestSRC uses.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -60,7 +61,14 @@ if (nzchar(lib)) {
 }
 cfg <- jsonlite::fromJSON(file.path(dir, "cfg.json"))
 if (nzchar(cfg$rng)) rfsrc.RNGversion(cfg$rng)
-tr <- read.csv(file.path(dir, "train.csv")); te <- read.csv(file.path(dir, "test.csv"))
+frame <- function(stem) {
+  cols <- jsonlite::fromJSON(file.path(dir, paste0(stem, ".json")))
+  path <- file.path(dir, paste0(stem, ".bin"))
+  m <- matrix(readBin(path, "double", file.size(path) / 8), ncol = length(cols))
+  colnames(m) <- cols
+  as.data.frame(m)
+}
+tr <- frame("train"); te <- frame("test")
 args <- list(formula = Surv(time, event) ~ ., data = tr, ntree = cfg$ntree,
              nodesize = cfg$nodesize, nodedepth = -1, mtry = cfg$mtry,
              nsplit = cfg$nsplit, splitrule = cfg$splitrule, ntime = 0,
@@ -74,11 +82,12 @@ if (cfg$subsample) {
 }
 fit <- do.call(rfsrc, args)
 na <- fit$forest$nativeArray
-write.csv(na[, c("treeID", "nodeID", "parmID", "contPT")], file.path(dir, "nodes.csv"),
+write.csv(na[, c("treeID", "nodeID", "parmID")], file.path(dir, "nodes.csv"),
           row.names = FALSE)
+writeBin(as.double(na$contPT), file.path(dir, "cuts.bin"))
 pr <- predict(fit, newdata = te)
-write.csv(data.frame(t = fit$time.interest), file.path(dir, "grid.csv"), row.names = FALSE)
-write.csv(as.vector(pr$cif), file.path(dir, "cif.csv"), row.names = FALSE)
+writeBin(as.double(fit$time.interest), file.path(dir, "grid.bin"))
+writeBin(as.double(pr$cif), file.path(dir, "cif.bin"))
 cat(as.character(packageVersion("randomForestSRC", lib.loc = if (nzchar(lib)) lib else NULL)),
     file = file.path(dir, "version.txt"))
 """
@@ -202,8 +211,10 @@ def match(rf, cr):
 
 
 def run_rfsrc(dirpath, train_df, test_df, cfg: Config, seed, mtry, inbag, rlib, rng, cause):
-    train_df.to_csv(os.path.join(dirpath, "train.csv"), index=False)
-    test_df.to_csv(os.path.join(dirpath, "test.csv"), index=False)
+    for stem, df in (("train", train_df), ("test", test_df)):
+        df.to_numpy(np.float64).ravel(order="F").tofile(os.path.join(dirpath, f"{stem}.bin"))
+        with open(os.path.join(dirpath, f"{stem}.json"), "w") as fh:
+            json.dump(list(df.columns), fh)
     if cfg.subsample:
         pd.DataFrame(inbag).to_csv(os.path.join(dirpath, "samp.csv"), index=False, header=False)
     c = dict(asdict(cfg), seed=seed, mtry=mtry, rng=rng or "", cause=cause or [])
@@ -215,19 +226,61 @@ def run_rfsrc(dirpath, train_df, test_df, cfg: Config, seed, mtry, inbag, rlib, 
     env = dict(os.environ, OMP_NUM_THREADS="1", RF_CORES="1")
     subprocess.run(["Rscript", script, rlib or "", dirpath], check=True, env=env)
     nodes = pd.read_csv(os.path.join(dirpath, "nodes.csv"))
-    grid = pd.read_csv(os.path.join(dirpath, "grid.csv"))["t"].to_numpy(float)
-    cif = pd.read_csv(os.path.join(dirpath, "cif.csv")).iloc[:, 0].to_numpy(float)
+    nodes["contPT"] = np.fromfile(os.path.join(dirpath, "cuts.bin"))
+    grid = np.fromfile(os.path.join(dirpath, "grid.bin"))
+    cif = np.fromfile(os.path.join(dirpath, "cif.bin"))
     with open(os.path.join(dirpath, "version.txt")) as fh:
         version = fh.read().strip()
     return nodes, grid, cif.reshape(len(test_df), len(grid), -1, order="F"), version
 
 
-def compare_cell(X, time, event, tr, te, cfg, seed, *, rlib=None, rng=None, cause=None, extra=None):
+def rfsrc_version(rlib=None) -> str:
+    """Version of the randomForestSRC that ``Rscript`` loads from ``rlib``."""
+    lib = f', lib.loc = "{rlib}"' if rlib else ""
+    out = subprocess.run(
+        ["Rscript", "-e", f'cat(format(packageVersion("randomForestSRC"{lib})))'],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout.strip()
+
+
+def rng_protocol(version: str, rng=None) -> str:
+    """Seed protocol randomForestSRC ``version`` uses, given ``--rng``."""
+    if rng:
+        return rng
+    major, minor = (int(x) for x in version.split(".")[:2])
+    return "3.10.0" if (major, minor) >= (3, 10) else "3.2.3"
+
+
+@functools.lru_cache(maxsize=1)
+def installed_protocol() -> str:
+    """Seed protocol of the randomForestSRC in R's own library path."""
+    return rng_protocol(rfsrc_version())
+
+
+def _protocol_kw(protocol: str) -> dict:
+    # Releases before r10 have no rfsrc_rng_version and always use 3.2.3.
+    import inspect
+
+    from comprisk import CompetingRiskForest
+
+    params = inspect.signature(CompetingRiskForest).parameters
+    return {"rfsrc_rng_version": protocol} if "rfsrc_rng_version" in params else {}
+
+
+def compare_cell(
+    X, time, event, tr, te, cfg, seed, *, rlib=None, rng=None, cause=None, extra=None, protocol=None
+):
     """One dataset split, one seed: node counts and the CIF gap."""
     from validation.alignment.equivalence_gate import build_reference_grid, eval_on_ref_grid
 
     p = X.shape[1]
-    forest = fit_comprisk(X[tr], time[tr], event[tr], cfg, seed, **(extra or {}))
+    if protocol is None:
+        protocol = rng_protocol(rfsrc_version(rlib), rng)
+    kw = {**_protocol_kw(protocol), **(extra or {})}
+    forest = fit_comprisk(X[tr], time[tr], event[tr], cfg, seed, **kw)
     inbag = getattr(forest, "inbag_", None)
     if cfg.subsample and inbag is None:
         raise RuntimeError("subsampled fit has no inbag_")
@@ -263,7 +316,9 @@ def compare_cell(X, time, event, tr, te, cfg, seed, *, rlib=None, rng=None, caus
         trees=len(rf_trees),
         identical_trees=int(identical),
         p95_cif=float(np.percentile(gap, 95)),
+        max_cif=float(gap.max()),
         rfsrc=version,
+        protocol=protocol,
     )
 
 
@@ -271,6 +326,7 @@ def run(datasets, seeds, configs, *, rlib=None, rng=None, logrank_cause=None):
     from validation.datasets import load as load_dataset
     from validation.splits import _SPLITS_DIR
 
+    protocol = rng_protocol(rfsrc_version(rlib), rng)
     rows = []
     for ds in datasets:
         X, time, event = load_dataset(ds)
@@ -282,7 +338,17 @@ def run(datasets, seeds, configs, *, rlib=None, rng=None, logrank_cause=None):
                 te = np.sort(r.loc[r["fold"] == "test", "sample_id"].to_numpy(np.int64))
                 cause = logrank_cause if cfg.splitrule == "logrank" else None
                 res = compare_cell(
-                    X, time, event, tr, te, cfg, seed, rlib=rlib, rng=rng, cause=cause
+                    X,
+                    time,
+                    event,
+                    tr,
+                    te,
+                    cfg,
+                    seed,
+                    rlib=rlib,
+                    rng=rng,
+                    cause=cause,
+                    protocol=protocol,
                 )
                 res.update(dataset=ds, config=cfg.name, seed=seed)
                 print(json.dumps(res), flush=True)

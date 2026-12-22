@@ -44,17 +44,22 @@ Holding the data constant and removing all sources of randomness, do
 the two tree-construction + CIF-estimation kernels produce the same
 output?
 
-**Yes on 2 of 4 gate datasets at full deterministic config, measured with
-0.12.0**
+**Yes on 2 of 4 gate datasets at full deterministic config**
 (`samptype="swor", sampsize=1.0`, `max_features=p`, `nsplit=0`,
-`n_estimators=1`, `split_ntime=None`, rfSRC `ntime=0`):
+`n_estimators=1`, `split_ntime=None`, rfSRC `ntime=0`; seeds 0 to 9;
+`tiebreak_diagnostic --configs G_strict_alignment`, R 4.5.2):
 
-| dataset    | `cross_p95_cif` at G cell | note |
-|------------|---------------------------|------|
-| pbc        | **0.0000**                | bit-identical in 0.12.0; now 1,206 values differ in the last bits (see below) |
-| hd         | **0.0000**                | bit-identical |
-| follic     | 0.0366                    | small-n tiebreak residual (~4pp) |
-| synthetic  | 0.5635                    | **stopping-rule semantic mismatch** (see below); not a kernel gap |
+| dataset    | 0.12.0 vs rfSRC 3.6.2 | this release vs rfSRC 3.6.2 | this release vs rfSRC 3.10.0 | note |
+|------------|------------|------------|------------|------|
+| pbc        | **0.0000** | **0.0000** | **0.0000** | bit-identical in 0.12.0; now 1,206 values differ in the last bits (see below) |
+| hd         | **0.0000** | **0.0000** | **0.0000** | bit-identical |
+| follic     | 0.0250     | 0.0250     | 0.0250     | small-n tiebreak residual |
+| synthetic  | 0.5635     | 0.5630     | 0.5630     | **stopping-rule semantic mismatch** (see below); not a kernel gap |
+
+Each cell is `cross_p95_cif` at the G cell. randomForestSRC 3.10.0 ran
+with its default seed protocol. An earlier version of this table gave
+0.0366 for follic; that value came from crforest 0.1.0 and was not
+re-measured until now.
 
 From the release after 0.12.0, a cumulative incidence is exactly 1 when
 the counts show that one cause removed every subject at risk. At this cell
@@ -62,15 +67,13 @@ on pbc, this changes 1,206 of 111,760 values, from 1 plus or minus at most
 2 units in the last place to exactly 1. On hd, no value changes.
 
 From the same release, when two split candidates have exactly the same
-log-rank statistic, every mode keeps the one tried first, and a node whose
-best statistic is exactly zero is a leaf. At this cell this changes no
+log-rank statistic, every mode outside `equivalence="rfsrc"` keeps the one
+tried first, and a node whose best statistic is exactly zero is a leaf. At this cell this changes no
 prediction on pbc or hd. On follic and synthetic it changes the tree of
 one seed out of ten, and in both that tree moves closer to
 randomForestSRC 3.6.2: the mean |ΔCIF| of that seed falls from 0.0085 to
-0.0010 on follic and from 0.137 to 0.135 on synthetic. Rerun against
-randomForestSRC 3.6.2 just before and after this change, `cross_p95_cif`
-is 0.0250 on follic both times (the table's 0.0366 was not re-measured)
-and goes from 0.5635 to 0.5630 on synthetic.
+0.0010 on follic and from 0.137 to 0.135 on synthetic. `cross_p95_cif`
+stays 0.0250 on follic and goes from 0.5635 to 0.5630 on synthetic.
 
 On hd, and on pbc for 0.12.0, this shows that the underlying log-rank
 computation, split selection given identical candidates, tree
@@ -244,7 +247,8 @@ Reproduce:
 uv run --extra maintainer python -m validation.alignment.tiebreak_diagnostic \
     --dataset hd --seeds 10 --configs G_strict_alignment
 
-# Root-divergence localization (same-partition alignment) on synthetic:
+# Root-divergence localization (same-partition alignment) on synthetic
+# (this and the cascade walk need comprisk 0.12.0, which wrote traces):
 uv run --extra maintainer python -m validation.alignment.rank_flip_diagnostic \
     --dataset synthetic --seed 1
 
@@ -261,9 +265,79 @@ Sources: [`validation/alignment/tiebreak_diagnostic.py`](https://github.com/sunn
 [`validation/alignment/cascade_diagnostic.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/cascade_diagnostic.py),
 [`validation/alignment/grid_mismatch_falsification.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/grid_mismatch_falsification.py).
 
+### Tier 1, `equivalence="rfsrc"`: node-by-node agreement
+
+With `equivalence="rfsrc"`, matching randomForestSRC comes first. The
+forest then chooses each split by randomForestSRC's own rules, not by the
+exact rule of the other modes:
+
+- features are not binned: every distinct value is a possible cut, and
+  `n_bins` is ignored. A row goes left when its value is at most the
+  training value at the cut, also when the row is new;
+- each cut scores `|num| / sqrt(var)` in floating point, summed over causes
+  with the cause weights. Every cause has weight 1 unless `cause` or
+  `cause_weights` is given, for both split rules, as with randomForestSRC's
+  `cause`;
+- features are drawn and tried one at a time; within a feature, cuts are
+  tried in increasing order; a later cut or feature replaces the best only
+  when its statistic is larger by more than `1e-9`, so the first of two
+  equal candidates wins;
+- a node with only censored rows, or with one event type and one time, is
+  a leaf and draws no features;
+- any other node splits on its best valid cut, even when the statistic is
+  zero;
+- per-tree seeds come from `random_state` by randomForestSRC's seed
+  protocol: `rfsrc_rng_version="3.10.0"` (the default, as randomForestSRC
+  3.10.0) or `"3.2.3"` (randomForestSRC before 3.10.0, or 3.10.0 after
+  `rfsrc.RNGversion("3.2.3")`).
+
+`validation/alignment/rfsrc_nodes.py` fits the same data in both libraries
+and walks every tree from the root. Two nodes agree when both are leaves,
+or both split on the same feature and send the same rows left. It also
+compares the cumulative incidence of the held-out rows. Settings:
+randomForestSRC `nodesize=5`, `nodedepth=-1`, `ntime=0`,
+`mtry=ceiling(sqrt(p))`; comprisk `min_samples_split=10`,
+`min_samples_leaf=1`, `max_depth=None`. With subsampling, randomForestSRC
+uses `bootstrap="by.user"` and the forest's `inbag_`. Seeds 1 to 3,
+randomForestSRC 3.6.2, `rfsrc_rng_version="3.2.3"`:
+
+| configuration | trees per seed | pbc | follic | hd | synthetic |
+|---|---|---|---|---|---|
+| one tree, `nsplit=0` | 1 | 0 / 257 | 0 / 601 | 0 / 879 | 0 / 1,173 |
+| one tree, `nsplit=0`, `splitrule="logrank"` | 1 | 0 / 285 | 0 / 611 | 0 / 893 | 0 / 1,221 |
+| five trees, `nsplit=10` | 5 | 0 / 1,297 | 0 / 2,871 | 0 / 4,295 | 0 / 5,453 |
+| five trees, `nsplit=10`, subsampled | 5 | 0 / 805 | 0 / 1,745 | 0 / 2,765 | 0 / 3,513 |
+
+Each cell gives the randomForestSRC nodes that differ over all nodes. The
+cumulative incidence of cause 1 for the held-out rows differs by at most
+4e-16. In
+0.12.0 the same `logrankCR` cells differed at 126, 951 and 481 nodes on
+pbc, 118, 191 and 274 on follic, and 410, 2,976 and 1,306 on hd, and the
+`logrank` trees differed from the root, because 0.12.0 split on cause 1
+only while randomForestSRC weights every cause by 1. Under the preset,
+`cause_weights` is randomForestSRC's `cause` vector; the weights [2, 1],
+[1, 0], [0, 1] and [0.5, 3] also agree at every node on all four datasets
+(seeds 1 and 2, both split rules, randomForestSRC 3.6.2). The features of `synthetic` have 1,000 distinct
+values. 0.12.0 binned them to 256 bins, and every tree differed from the root.
+
+randomForestSRC 3.10.0 with `rfsrc.RNGversion("3.2.3")` grows the same
+trees as 3.6.2, and every cell above is the same. With its default
+protocol and comprisk's default `rfsrc_rng_version="3.10.0"`, every node
+also agrees:
+
+| configuration | trees per seed | pbc | follic | hd | synthetic |
+|---|---|---|---|---|---|
+| one tree, `nsplit=0` | 1 | 0 / 245 | 0 / 573 | 0 / 847 | 0 / 1,125 |
+| one tree, `nsplit=0`, `splitrule="logrank"` | 1 | 0 / 275 | 0 / 617 | 0 / 871 | 0 / 1,237 |
+| five trees, `nsplit=10` | 5 | 0 / 1,273 | 0 / 2,997 | 0 / 4,305 | 0 / 5,487 |
+| five trees, `nsplit=10`, subsampled | 5 | 0 / 779 | 0 / 1,841 | 0 / 2,779 | 0 / 3,483 |
+
+0.12.0 has only the earlier protocol. On pbc, follic and hd it differs from
+this run at 17,388 of the 17,402 nodes.
+
 ### Tier 3 — production statistical equivalence
 
-At production config (`bootstrap=True`, `max_features="sqrt"`,
+At production config (bootstrap resampling, `samptype="swr"`, `max_features="sqrt"`,
 `nsplit=10`, `n_estimators=500`), is the cross-library agreement at
 least as tight as each library's own seed-to-seed variance?
 
@@ -472,6 +546,10 @@ dominate.
       nsplit = 10, ntime = 0, seed = -42
   )
   ```
+
+  With randomForestSRC before 3.10.0, or after `rfsrc.RNGversion("3.2.3")`,
+  also pass `rfsrc_rng_version="3.2.3"`, so both libraries seed the trees
+  the same way.
 
   This collapses the cross-lib `p95 |ΔCIF|` to the Z-cell numerical
   floor (~0.005-0.03 depending on dataset-specific numerical

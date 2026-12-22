@@ -32,6 +32,7 @@ from validation.alignment.equivalence_gate import (
     build_reference_grid,
     eval_on_ref_grid,
 )
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -111,6 +112,7 @@ def _fit_comprisk_aligned(
         random_state=seed,
         mode=mode,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     )
     if mode == "default":
         kwargs["time_grid"] = 200

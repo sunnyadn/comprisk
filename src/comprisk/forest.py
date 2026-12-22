@@ -12,10 +12,10 @@ from joblib import Parallel, delayed
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
-from comprisk._binning import apply_bins, fit_bin_edges
+from comprisk._binning import apply_bins, fit_bin_edges, value_edges
 from comprisk._estimators import _finish_cif
 from comprisk._gpu_detect import detect_cuda
-from comprisk._hist_tree import build_tree_hist, predict_tree_hist, predict_tree_hist_chf
+from comprisk._hist_tree import predict_tree_hist, predict_tree_hist_chf
 from comprisk._importance import (
     _OOB_REQUIREMENT,
     _compute_importance_impl,
@@ -115,7 +115,8 @@ class CompetingRiskForest(BaseEstimator):
         ``"reference"`` uses a pure-NumPy exact split search over raw
         feature values (slower; mainly used for equivalence checks).
     n_bins : int, default=256
-        Number of histogram bins per feature; ignored in reference mode.
+        Number of histogram bins per feature; ignored in reference mode and
+        under ``equivalence="rfsrc"``, which keeps every distinct value.
         Must be in [2, 256].
     time_grid : int, default=200
         Max points on the shared event-time grid for compact leaf storage;
@@ -138,30 +139,41 @@ class CompetingRiskForest(BaseEstimator):
     splitrule : {"logrankCR", "logrank"}, default="logrankCR"
         Split criterion. ``"logrankCR"`` is the composite competing-risks
         log-rank (pooled across causes with Lau-inclusive at-risk);
-        matches rfSRC 3.6.1 ``SURV_CR_LAU``. ``"logrank"`` is the
+        randomForestSRC's ``logrankCR``. ``"logrank"`` is the
         cause-specific log-rank (standard at-risk — competing-cause
         events remove the subject from the target-cause risk set);
-        matches rfSRC 3.6.1 ``SURV_LR``. Without ``cause_weights``, every
-        mode and device compares the candidates on the exact statistic of
-        the counts: when two candidates tie exactly, the one tried first
-        wins, and a node whose best statistic is exactly zero is a leaf.
-    cause : int, default=1
-        1-based cause index for ``splitrule="logrank"``, of any integer
-        type. It splits exactly as the one-hot ``cause_weights``. Ignored when
-        ``splitrule="logrankCR"`` or when ``cause_weights`` is given.
+        randomForestSRC's ``logrank``. Without ``cause_weights`` and
+        outside ``equivalence="rfsrc"``, every mode and device compares the
+        candidates on the exact statistic of the counts: when two
+        candidates tie exactly, the one tried first wins, and a node whose
+        best statistic is exactly zero is a leaf. Under
+        ``equivalence="rfsrc"`` the forest follows randomForestSRC's own
+        rules instead (docs/equivalence-vs-rfsrc.md).
+    cause : int or None, default=None
+        1-based cause of interest, of any integer type. ``predict_risk``,
+        ``score``, ``oob_score`` and the importances use it when they are
+        not given one. ``splitrule="logrank"`` splits on it, exactly as with
+        the one-hot ``cause_weights``. ``splitrule="logrankCR"`` splits do
+        not use it, and ``cause_weights`` replaces it for splitting.
+        ``None`` means cause 1. Under ``equivalence="rfsrc"`` it acts like
+        randomForestSRC's ``cause``: ``None`` weights every cause by 1 when
+        splitting, and a cause given here splits on that cause alone under
+        both split rules.
     cause_weights : array-like of float or None, default=None
         Finite, non-negative per-cause weight vector of length
-        ``n_causes``, with at least one positive weight, for
-        ``splitrule="logrank"``. When supplied, uses the weighted
-        combination ``(Σ_k w_k num_k)² / (Σ_k w_k² var_k)`` and
-        ``cause`` is ignored. Each weight is used at its exact binary
-        value, so exactly proportional weights select the same splits.
-        A decimal weight is its nearest float: ``[0.3, 0.1]`` is not
-        exactly 3:1; for an exact ratio pass whole numbers such as
-        ``[3, 1]``. Supported in ``mode="reference"`` only;
-        passing this in ``mode="default"`` raises
-        ``NotImplementedError`` (see CHANGELOG note on weighted
-        histogram kernel deferral).
+        ``n_causes``, with at least one positive weight. It weights the
+        causes in the composite out-of-bag importance under either split
+        rule. For ``splitrule="logrank"`` in ``mode="reference"`` it also
+        weights the split statistic ``(Σ_k w_k num_k)² / (Σ_k w_k² var_k)``
+        and ``cause`` is ignored; each weight is used at its exact binary
+        value, so exactly proportional weights select the same splits. A
+        decimal weight is its nearest float: ``[0.3, 0.1]`` is not exactly
+        3:1; for an exact ratio pass whole numbers such as ``[3, 1]``. Under
+        ``equivalence="rfsrc"`` it is randomForestSRC's ``cause`` vector for
+        both split rules and enters its floating-point statistic. Outside
+        that preset, ``splitrule="logrankCR"`` splits do not use it, and
+        ``splitrule="logrank"`` with it in ``mode="default"`` raises
+        ``NotImplementedError``.
     nsplit : int or None, default=None
         Number of random split-point draws per feature at each node.
         ``nsplit=0`` evaluates every candidate threshold exhaustively;
@@ -184,7 +196,7 @@ class CompetingRiskForest(BaseEstimator):
         ``rng_mode="rfsrc_aligned"``, disables split-scoring time-grid
         coarsening (``split_ntime=None``), and removes the ``time_grid``
         cap so all unique event times are used — matching rfSRC's default
-        behaviour. Costs ~2-3x fit time vs the default numpy RNG path.
+        behaviour.
         Requires an explicit ``random_state``. Conflicts with explicit
         ``rng_mode`` / ``split_ntime`` raise at fit time.
 
@@ -198,16 +210,26 @@ class CompetingRiskForest(BaseEstimator):
             ntime=0            -> handled internally (all event times used)
             (no max-depth)     -> max_depth=None
 
-        rfSRC's ``nodesize`` is a parent-min-size constraint: both children
-        must reach ``K`` observations.  comprisk matches this with
-        ``min_samples_split=2*K`` (guarantees each child can reach K) and
-        ``min_samples_leaf=1`` (removes comprisk's own child-size floor).
+        randomForestSRC splits a node of at least ``2*K`` rows and puts no
+        floor on the daughters; ``min_samples_split=2*K`` and
+        ``min_samples_leaf=1`` reproduce this. A daughter can therefore hold
+        fewer than ``K`` rows. randomForestSRC does not bin features, so the
+        preset ignores ``n_bins`` and keeps every distinct value.
 
-        Known limitation: under resampling (``"swr"`` or subsampled
-        ``"swor"``) a residual ~0.003 p95 ΔCIF persists because rfSRC
-        consumes an additional RNG stream during bootstrap book-keeping
-        (SUN-44 tracks the Phase 1d fix). For bit-identity, fit with
-        ``samptype="swor", sampsize=1.0``.
+        Under subsampling, pass ``forest.inbag_`` to randomForestSRC as
+        ``bootstrap="by.user", samp=forest.inbag_``: comprisk draws its
+        samples with NumPy, not randomForestSRC's own sampling stream.
+        ``validation/alignment/rfsrc_nodes.py`` checks the trees node by
+        node, with and without subsampling ``"swor"``; ``"swr"`` has not
+        been compared this way.
+    rfsrc_rng_version : {"3.10.0", "3.2.3"}, default="3.10.0"
+        Which randomForestSRC seed protocol ``equivalence="rfsrc"`` (and
+        ``rng_mode="rfsrc_aligned"``) follows when it turns
+        ``random_state`` into one seed per tree. ``"3.10.0"`` is
+        randomForestSRC's default since 3.10.0; ``"3.2.3"`` matches its
+        earlier releases and ``rfsrc.RNGversion("3.2.3")``. Ignored
+        otherwise. Forests pickled before this option existed refit with
+        ``"3.2.3"``, the protocol they were grown with.
     device : {"auto", "cpu", "cuda"}, default="auto"
         Compute backend for the flat-tree path. ``"auto"`` resolves
         to ``"cpu"`` — the cuda backend is shipped as a preview and is
@@ -251,12 +273,13 @@ class CompetingRiskForest(BaseEstimator):
         time_grid: int = 200,
         n_jobs: int = -1,
         splitrule: str = "logrankCR",
-        cause: int = 1,
+        cause: int | None = None,
         cause_weights: np.ndarray | None = None,
         nsplit: int | None = None,
         split_ntime: int | None = DEFAULT_SPLIT_NTIME,
         rng_mode: str = "numpy",
         equivalence: str | None = None,
+        rfsrc_rng_version: str = "3.10.0",
         device: Literal["auto", "cpu", "cuda"] = "auto",
     ):
         self.n_estimators = n_estimators
@@ -278,6 +301,7 @@ class CompetingRiskForest(BaseEstimator):
         self.split_ntime = split_ntime
         self.rng_mode = rng_mode
         self.equivalence = equivalence
+        self.rfsrc_rng_version = rfsrc_rng_version
         self.device = device
 
     # Raise when a release changes the predictions of saved forests. Importance
@@ -293,6 +317,7 @@ class CompetingRiskForest(BaseEstimator):
         state = dict(state)
         if state.pop("_pickle_version", None) != self._PICKLE_VERSION:
             state.pop("_feature_importances_cache", None)
+        state.setdefault("rfsrc_rng_version", "3.2.3")
         super().__setstate__(state)
 
     def fit(self, X, time=None, event=None, *, y=None):
@@ -358,7 +383,7 @@ class CompetingRiskForest(BaseEstimator):
         record_feature_names(self, X)
         self.__dict__.pop("_feature_importances_cache", None)  # belongs to the previous fit
         X, time, event, n_causes = check_inputs(X, time, event)
-        cause_code(self.cause, n_causes)
+        cause_code(self._default_cause(), n_causes)
         self.n_causes_ = n_causes
         self.n_features_in_ = X.shape[1]
         self._resolved_sampsize_ = self._resolve_sampsize(X.shape[0])
@@ -403,7 +428,7 @@ class CompetingRiskForest(BaseEstimator):
                 max_features=max_features,
                 rng=tree_rng,
                 splitrule=self.splitrule,
-                cause=int(self.cause),
+                cause=int(self._default_cause()),
                 cause_weights=self._cause_weights_arr,
                 nsplit=self._resolved_nsplit_,
             )
@@ -412,7 +437,11 @@ class CompetingRiskForest(BaseEstimator):
         return self
 
     def _fit_default(self, X, time, event, max_features):
-        if self.splitrule == "logrank" and self._cause_weights_arr is not None:
+        if (
+            self.splitrule == "logrank"
+            and self._cause_weights_arr is not None
+            and self._rng_mode_eff_ != "rfsrc_aligned"
+        ):
             raise NotImplementedError(
                 "splitrule='logrank' with cause_weights is only available in "
                 "mode='reference'; the weighted histogram kernel is not yet implemented."
@@ -428,7 +457,10 @@ class CompetingRiskForest(BaseEstimator):
                 "(65,535). Reduce the `time_grid` parameter."
             )
         n = X.shape[0]
-        self.bin_edges_ = fit_bin_edges(X, n_bins=self.n_bins)
+        if self.equivalence == "rfsrc":
+            self.bin_edges_ = value_edges(X)
+        else:
+            self.bin_edges_ = fit_bin_edges(X, n_bins=self.n_bins)
         X_binned = apply_bins(X, self.bin_edges_)
         # Under equivalence='rfsrc', _time_grid_max_eff_ is None → no cap on the
         # event-time grid (rfSRC uses all unique event times). A cap here would
@@ -453,9 +485,7 @@ class CompetingRiskForest(BaseEstimator):
 
         rng_mode = self._rng_mode_eff_
 
-        # Flat-tree path is the default for rng_mode='numpy'. The rfsrc-
-        # aligned path keeps the legacy HistTreeNode flow for bit-identity
-        # with rfSRC.
+        # rng_mode="numpy" builds flat trees; "rfsrc_aligned" grows its own.
         use_flat_path = rng_mode == "numpy"
 
         # Validate device against the resolved path BEFORE backend resolution
@@ -517,7 +547,7 @@ class CompetingRiskForest(BaseEstimator):
                     max_features=_flat_max_features,
                     nsplit=self._resolved_nsplit_,
                     splitrule_code=splitrule_code,
-                    cause=int(self.cause),
+                    cause=int(self._default_cause()),
                     seed=int(seed),
                 )
 
@@ -525,35 +555,32 @@ class CompetingRiskForest(BaseEstimator):
         else:
             self._effective_device_ = "cpu"
             n_jobs_local = self.n_jobs
-            # Legacy HistTreeNode path: split kernel can run batched (across
-            # features in one njit call) when split_ntime is coarser than the
-            # full grid. rfsrc_aligned mode requires per-feature interleaving
-            # so it never uses the batched kernel, which also keeps rfSRC's
-            # cause-order sum in the composite statistic (the batched kernel
-            # sums causes in value order).
-            use_batched = n_time_bins_split < n_time_bins_full
-            aligned_use_batched = False if rng_mode == "rfsrc_aligned" else use_batched
+            from comprisk._rfsrc_tree import build_tree_rfsrc
 
-            def build_one(idx, tree_rng):
-                return build_tree_hist(
+            if self._cause_weights_arr is not None:
+                split_weights = self._cause_weights_arr
+            elif self.cause is None:
+                split_weights = np.ones(self.n_causes_)
+            else:
+                split_weights = np.eye(self.n_causes_)[int(self.cause) - 1]
+
+            def build_one(idx, seed):
+                return build_tree_rfsrc(
                     X_binned[idx],
                     t_idx_split[idx],
                     event[idx],
+                    seed=seed,
                     n_causes=self.n_causes_,
-                    n_bins=self.n_bins,
                     n_time_bins=n_time_bins_split,
+                    time_indices_full=t_idx_full[idx],
+                    n_time_bins_full=n_time_bins_full,
                     max_depth=self.max_depth,
                     min_samples_split=self.min_samples_split,
                     min_samples_leaf=self.min_samples_leaf,
                     max_features=max_features,
-                    rng=tree_rng,
-                    splitrule=self.splitrule,
-                    cause=int(self.cause),
                     nsplit=self._resolved_nsplit_,
-                    time_indices_full=t_idx_full[idx],
-                    n_time_bins_full=n_time_bins_full,
-                    use_batched=aligned_use_batched,
-                    rng_mode=rng_mode,
+                    splitrule=self.splitrule,
+                    cause_weights=split_weights,
                 )
 
             builder = build_one
@@ -571,37 +598,32 @@ class CompetingRiskForest(BaseEstimator):
                 f"rng_mode must be 'numpy' or 'rfsrc_aligned'; got {self._rng_mode_eff_!r}"
             )
         rng = np.random.RandomState(self.random_state)
-        # Pre-derive per-tree "stream B" RNGs for rfsrc_aligned mode. In numpy mode
-        # the per-tree RNG is seeded inside the loop (interleaved with the per-tree
-        # sample draw) to preserve the historical RNG consumption order; changing
-        # that order would change the sampled indices even when rng_mode is numpy.
-        rfsrc_tree_rngs: list | None = None
+        # In rfsrc_aligned mode each tree has a seed derived from random_state
+        # alone. In numpy mode the tree seed is drawn in the loop below, between
+        # the per-tree sample draws; moving it would change the sampled rows.
+        rfsrc_seeds: list[int] | None = None
         if self._rng_mode_eff_ == "rfsrc_aligned":
             if self.random_state is None:
                 raise ValueError(
                     "rng_mode='rfsrc_aligned' requires an explicit random_state "
                     "(rfSRC derives per-tree seeds deterministically from the user seed)."
                 )
-            from comprisk._aligned_rng import AlignedRng, derive_per_tree_seeds
+            from comprisk._aligned_rng import derive_per_tree_seeds
 
-            seeds_b = derive_per_tree_seeds(int(self.random_state), self.n_estimators)
-            rfsrc_tree_rngs = [AlignedRng(int(s)) for s in seeds_b]
+            rfsrc_seeds = derive_per_tree_seeds(
+                int(self.random_state), self.n_estimators, self.rfsrc_rng_version
+            ).tolist()
 
         prepared = []
-        # Per-tree sample draws always use numpy MT in both modes (stream A
-        # alignment is empirically a ~1.5% effect on cross-lib gap; see
-        # bootstrap_aligned_spike). Keeping sampling on numpy lets
-        # rng_mode='rfsrc_aligned' isolate the stream-B contribution
-        # (mtry + nsplit candidate subsetting).
+        # NumPy draws the samples in both modes, so rng_mode="rfsrc_aligned"
+        # changes only the draws inside the trees.
         for i in range(self.n_estimators):
             idx, oob = self._sample_indices(rng, n)
-            if rfsrc_tree_rngs is not None:
-                tree_rng = rfsrc_tree_rngs[i]
-                tree_seed = int(rng.randint(0, 2**31))  # advance rng identically to numpy mode
+            tree_seed = int(rng.randint(0, 2**31))
+            if rfsrc_seeds is not None:
+                tree_arg = rfsrc_seeds[i]
             else:
-                tree_seed = int(rng.randint(0, 2**31))
-                tree_rng = np.random.RandomState(tree_seed)
-            tree_arg = tree_seed if use_flat_path else tree_rng
+                tree_arg = tree_seed if use_flat_path else np.random.RandomState(tree_seed)
             prepared.append((idx, oob, tree_arg))
 
         effective_n_jobs = self.n_jobs if n_jobs is None else n_jobs
@@ -806,7 +828,11 @@ class CompetingRiskForest(BaseEstimator):
     def _resolve_cause(self, cause: int | None) -> int:
         """``cause``, defaulting to the forest's, checked against the fitted causes."""
         check_is_fitted(self, "trees_")
-        return cause_code(self.cause if cause is None else cause, self.n_causes_)
+        return cause_code(self._default_cause() if cause is None else cause, self.n_causes_)
+
+    def _default_cause(self):
+        # None means cause 1, except for the splits of equivalence="rfsrc".
+        return 1 if self.cause is None else self.cause
 
     def predict_risk(self, X, cause: int | None = None, kind: str = "integrated_cif") -> np.ndarray:
         """Per-subject risk scalar for cause-specific concordance scoring.

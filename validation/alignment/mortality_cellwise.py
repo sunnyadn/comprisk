@@ -22,6 +22,7 @@ from scipy.stats import pearsonr, spearmanr
 from comprisk import CompetingRiskForest
 from comprisk._importance import _ensemble_oob_predictions
 from validation.alignment import _rpy2_converter
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -51,6 +52,7 @@ def measure(dataset: str, seed: int, ntree: int = 100) -> list[dict]:
         bootstrap=True,
         random_state=seed,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     ).fit(X[tr], time_all[tr], event_all[tr])
 
     bin_edges = forest.bin_edges_

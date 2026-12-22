@@ -106,7 +106,6 @@ def _make_patched_find_best_split_hist():
         nsplit=0,
         rng=None,
         use_batched=False,
-        skip_nsplit_rng_when_deterministic=False,
     ):
         if not (use_batched and nsplit > 0):
             # Defer to original for any path we don't optimize.
@@ -124,7 +123,6 @@ def _make_patched_find_best_split_hist():
                 nsplit=nsplit,
                 rng=rng,
                 use_batched=use_batched,
-                skip_nsplit_rng_when_deterministic=skip_nsplit_rng_when_deterministic,
             )
 
         # Fast batched-with-nsplit path.

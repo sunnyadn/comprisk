@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from comprisk._binning import apply_bins, fit_bin_edges
+from comprisk._binning import apply_bins, fit_bin_edges, value_edges
 
 
 def test_fit_bin_edges_midpoints_when_few_unique_values():
@@ -87,12 +87,16 @@ def test_apply_bins_multiple_features():
     np.testing.assert_array_equal(bins, np.array([[0, 0], [1, 1]], dtype=np.uint8))
 
 
-def test_apply_bins_rejects_edges_with_too_many_bins():
-    # 256 edges => 257 bins, out of range
-    edges = [np.arange(256, dtype=np.float64)]
-    X = np.zeros((1, 1))
-    with pytest.raises(ValueError, match="must be ≤ 256"):
-        apply_bins(X, edges)
+def test_every_value_keeps_its_own_bin_without_a_bin_limit():
+    values = np.random.default_rng(0).permutation(1000).astype(float)
+    X = np.column_stack([values, values % 3])
+    edges = value_edges(X)
+    bins = apply_bins(X, edges)
+    assert bins.dtype == np.int32
+    np.testing.assert_array_equal(bins, X)
+    # 256 distinct values still fit uint8.
+    few = values[values < 256].reshape(-1, 1)
+    assert apply_bins(few, value_edges(few)).dtype == np.uint8
 
 
 def test_apply_bins_accepts_single_bin_feature():
@@ -104,3 +108,9 @@ def test_apply_bins_accepts_single_bin_feature():
     assert bins.dtype == np.uint8
     assert bins.shape == (3, 1)
     np.testing.assert_array_equal(bins, np.zeros((3, 1), dtype=np.uint8))
+
+
+def test_value_edges_send_a_new_value_with_the_next_training_value():
+    X = np.array([[1.0], [2.0], [5.0]])
+    new = np.array([[0.0], [1.0], [np.nextafter(1.0, 2.0)], [2.0], [2.1], [4.9], [5.0], [9.0]])
+    assert apply_bins(new, value_edges(X)).ravel().tolist() == [0, 0, 1, 1, 2, 2, 2, 2]

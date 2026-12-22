@@ -6,10 +6,10 @@ vocabulary) is implemented as a single pooled standardized statistic:
     L = (sum_k num_k)^2 / sum_k var_k
 
 where num_k and var_k are the cause-specific log-rank numerator and
-variance contributions.  This matches rfSRC 3.6.1 `logRankCR`
-(SURV_CR_LAU) for the cause-combination rule — signed numerators pool
-across causes before squaring, so cancellation across causes reshapes the
-argmax.  See `docs/superpowers/specs/2026-04-18-p2.5-logrankcr-derivation.md`.
+variance contributions.  This is the cause combination of randomForestSRC's
+``logrankCR`` (3.6.1 through 3.10.0, whose split statistics are the same):
+signed numerators pool across causes before squaring, so cancellation
+across causes reshapes the argmax.
 
 The per-cause numerator and variance use the Lau-inclusive at-risk
 convention: for cause k at time m, the risk set adds back all subjects
@@ -155,7 +155,7 @@ def cause_specific_log_rank_statistic(
     weights: np.ndarray | None = None,
     n_causes: int | None = None,
 ) -> float:
-    """Exact cause log-rank statistic, rounded once, as rfSRC 3.6.1
+    """Exact cause log-rank statistic, rounded once, as randomForestSRC
     ``splitrule="logrank"``: standard risk set, ``(Σ_k w_k num_k)² / Σ_k w_k² var_k``.
     Without ``weights``, the single ``cause`` (weight 1 on it)."""
     if left_mask.all() or (~left_mask).all():
@@ -230,7 +230,7 @@ def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -
 
 def composite_log_rank_statistic(tb: _TimeBinning, left_mask: np.ndarray, n_causes: int) -> float:
     """Composite log-rank ``(Σ_k num_k)² / Σ_k var_k`` with Lau-inclusive risk
-    sets, as rfSRC 3.6.1 ``logRankCR``: signed numerators pool before squaring."""
+    sets, as randomForestSRC ``logRankCR``: signed numerators pool before squaring."""
     return _composite_bounds(tb, left_mask, n_causes)[0]
 
 

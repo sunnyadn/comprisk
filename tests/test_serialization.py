@@ -199,6 +199,7 @@ def test_forest_archive_v1_keeps_0_11_0_params(tmp_path) -> None:
         meta = json.loads(zf.read("meta.json"))
     assert meta["format_version"] == 1
     assert set(meta["params"]) == _FOREST_PARAMS_0_11_0
+    assert meta["params"]["cause"] == 1  # 0.11.0 cannot read None
 
 
 def test_fine_gray_save_load_bit_identical(tmp_path) -> None:

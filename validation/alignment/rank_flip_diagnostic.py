@@ -21,6 +21,8 @@ rfSRC must be loaded from the instrumented library at
 /tmp/rfsrc_patched_lib (has feat_stat_CR + bin_stat_CR + node_start
 events). Rebuild via ``bash validation/alignment/_rfsrc_patches/regen.sh``.
 
+Needs comprisk 0.12.0: later versions write no trace.
+
 Run:
     uv run --extra maintainer python -m validation.alignment.rank_flip_diagnostic \\
         --dataset synthetic --seed 1

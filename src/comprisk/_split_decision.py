@@ -11,8 +11,6 @@ from fractions import Fraction
 import numpy as np
 from numba import njit
 
-EPS = float(np.finfo(np.float64).eps)
-
 
 @njit(cache=True, nogil=True)
 def stat_bounds(num, var, magnitude, n_terms):

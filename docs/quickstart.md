@@ -443,10 +443,8 @@ during a fit. Fixing it requires rebuilding R against a Homebrew
 gcc/clang with OpenMP support. comprisk gets parallelism out of the box
 (`n_jobs=-1` default) without any compile-time setup.
 
-Cost: the aligned RNG runs the per-tree state in pure Python (correctness
-over speed), so `equivalence="rfsrc"` is ~2–3× slower than the default
-numpy-RNG path. Use it for cross-checks; leave the default on for
-production fits.
+Use it for cross-checks. It needs a `random_state`, runs on the CPU only,
+and `save()` does not support it (use pickle).
 
 ## What's not here yet
 

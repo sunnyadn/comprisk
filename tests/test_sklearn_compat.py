@@ -209,7 +209,7 @@ def test_set_params_changes_the_value(cls):
     # Every estimator takes `cause`; set it to something other than the default
     # so a no-op set_params would fail rather than pass vacuously.
     est = cls()
-    assert est.get_params()["cause"] == 1
+    assert est.get_params()["cause"] is (None if cls is CompetingRiskForest else 1)
     assert est.set_params(cause=2) is est
     assert est.get_params()["cause"] == 2
     assert est.cause == 2

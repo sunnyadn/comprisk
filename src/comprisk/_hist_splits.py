@@ -13,15 +13,12 @@ Every search chooses by the exact rule of ``_split_decision``.
 Composite log-rank matches the reference-mode formula in ``_splits.py``:
 pooled standardized across causes (``(Σ_k num_k)^2 / Σ_k var_k``) with
 Lau-inclusive at-risk (subjects who had a competing-cause event stay in
-the cause-k risk set).  See
-``docs/superpowers/specs/2026-04-18-p2.5-logrankcr-derivation.md``.
+the cause-k risk set).
 
 ``find_best_split_hist`` is the Python entry point used by the tree builder.
 """
 
 from __future__ import annotations
-
-import os
 
 import numpy as np
 from numba import njit, objmode
@@ -628,60 +625,11 @@ def _observed_bins_sorted_ascending(column: np.ndarray, n_bins: int) -> np.ndarr
     return np.flatnonzero(np.bincount(column, minlength=n_bins))
 
 
-def _nsplit_draw_mask(
-    valid_candidates: np.ndarray,
-    nsplit: int,
-    n_bins: int,
-    rng,
-    skip_rng_when_all_used: bool,
-) -> np.ndarray:
-    """Build the nsplit candidate mask for one feature.
-
-    When ``skip_rng_when_all_used`` is True AND the feature has at most
-    ``nsplit + 1`` unique values, rfSRC takes a deterministic branch
-    that evaluates every candidate without consuming any stream-B draws.
-    Matching this is required for bit-identity under
-    ``rng_mode='rfsrc_aligned'`` -- skipping the RNG here keeps stream
-    state aligned for the next mtry draw. Default ``False`` preserves
-    the legacy numpy-mode behavior (always call ``rng.choice``).
-    """
+def _nsplit_draw_mask(valid_candidates: np.ndarray, nsplit: int, n_bins: int, rng) -> np.ndarray:
+    """Build the nsplit candidate mask for one feature."""
     mask = np.zeros(n_bins - 1, dtype=np.bool_)
-    if skip_rng_when_all_used and nsplit >= len(valid_candidates):
-        mask[valid_candidates] = True
-        return mask
     k = min(nsplit, len(valid_candidates))
-    trace_path = os.environ.get("CRFOREST_TRACE")
-    if trace_path and hasattr(rng, "stream"):
-        # Replicate rfSRC's SWOR on a 1-based position vector (sworVector)
-        # for log-format parity: rfSRC's "b" in nsplit_pick logs the value
-        # at the drawn slot in sworVector (the position of the picked
-        # threshold within the node's sorted uniques, 1-based).
-        with open(trace_path, "a") as tfp:
-            tfp.write(f"nsplit_start a={len(valid_candidates) + 1} b={k}\n")
-            swor = list(range(1, len(valid_candidates) + 1))  # 1-based positions
-            swor_size = len(swor)
-            picked_positions: list[int] = []
-            for _ in range(k):
-                u = rng.stream.next()
-                tfp.write(f"ran1B val={u:.10f}\n")
-                slot_1 = int(np.ceil(u * swor_size))
-                if slot_1 < 1:
-                    slot_1 = 1
-                elif slot_1 > swor_size:
-                    slot_1 = swor_size
-                pos = swor[slot_1 - 1]
-                picked_positions.append(pos)
-                tfp.write(f"nsplit_pick a={slot_1} b={pos}\n")
-                swor[slot_1 - 1] = swor[swor_size - 1]
-                swor_size -= 1
-            # valid_candidates is sorted ascending; position i (1-based) -> valid_candidates[i-1].
-            chosen = np.asarray(
-                [valid_candidates[p - 1] for p in picked_positions],
-                dtype=np.int64,
-            )
-    else:
-        chosen = rng.choice(valid_candidates, size=k, replace=False)
-    mask[chosen] = True
+    mask[rng.choice(valid_candidates, size=k, replace=False)] = True
     return mask
 
 
@@ -700,7 +648,6 @@ def find_best_split_hist(
     nsplit: int = 0,
     rng: np.random.RandomState | None = None,
     use_batched: bool = False,
-    skip_nsplit_rng_when_deterministic: bool = False,
 ) -> tuple[int, int, float]:
     """Python entry for histogram split search.
 
@@ -804,7 +751,6 @@ def find_best_split_hist(
                 nsplit,
                 n_bins,
                 rng,
-                skip_rng_when_all_used=skip_nsplit_rng_when_deterministic,
             )
 
         bin_idx, stat, lo, hi, nz, rest_hi = _scan_feature(
@@ -817,13 +763,6 @@ def find_best_split_hist(
             cause,
         )
         feat_hi[f_sel] = max(hi, rest_hi)
-        _trace_path = os.environ.get("CRFOREST_TRACE")
-        if _trace_path:
-            with open(_trace_path, "a") as _tfp:
-                _tfp.write(
-                    f"feat_stat_CR covariate={int(selected_features[f_sel]) + 1} "
-                    f"bin={int(bin_idx)} stat={float(stat):.10f}\n"
-                )
         others_hi = max(others_hi, rest_hi)
         if bin_idx >= 0 and stat > best_stat:
             if best_feature_selected >= 0:

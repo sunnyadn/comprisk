@@ -34,6 +34,7 @@ from scipy.stats import pearsonr, spearmanr
 
 from comprisk import CompetingRiskForest
 from validation.alignment import _rpy2_converter
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -65,6 +66,7 @@ def run_cell(dataset: str, seed: int, n_estimators: int, n_repeats: int, mode: s
         bootstrap=True,
         random_state=seed,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     ).fit(X[tr], time_all[tr], event_all[tr])
     if mode == "oob":
         cr_vimp = forest.compute_importance(random_state=seed)

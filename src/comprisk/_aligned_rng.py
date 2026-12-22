@@ -1,244 +1,99 @@
-"""Deterministic RNG stream + per-tree seed derivation for aligned mode.
+"""Random numbers of ``rng_mode="rfsrc_aligned"``.
 
-This module exposes a pseudo-random number generator whose bit-exact output
-sequence (given a seed) is fully specified by published algorithms:
+Two things live here. :func:`derive_per_tree_seeds` turns the user's seed into
+one seed per tree. The numba functions below it are the stream of uniform
+deviates that a tree uses to draw features and cuts. Both follow the seed
+protocols of randomForestSRC, see docs/equivalence-vs-rfsrc.md.
 
-* Park, S.K. & Miller, K.W. (1988). "Random number generators: good ones
-  are hard to find." *Communications of the ACM* 31(10): 1192-1201.
-  Source of the minimum-standard LCG parameters
-  ``(IA, IM, IQ, IR) = (16807, 2**31-1, 127773, 2836)``.
-* Bays, C. & Durham, S.D. (1976). "Improving a poor random number
-  generator." *ACM Transactions on Mathematical Software* 2(1): 59-64.
-  Source of the 32-slot shuffle table.
-* Press, W.H., Teukolsky, S.A., Vetterling, W.T., Flannery, B.P. (1992).
-  *Numerical Recipes in C*, 2nd ed., Cambridge University Press, §7.1.
-  Combines Park-Miller + Bays-Durham as the routine named ``ran1``;
-  fixes the endpoint cap ``RNMX = 1 - 1.2e-7``; tabulates the auxiliary
-  Lehmer-LCG parameters ``(m, a, c) = (714025, 1366, 150889)`` used by
-  :func:`derive_per_tree_seeds`.
-* Knuth, D.E. (1997). *The Art of Computer Programming, Vol. 2:
-  Seminumerical Algorithms*, 3rd ed., §3.4.2. Reservoir / partial
-  Fisher-Yates sampling without replacement, used by
-  :meth:`AlignedRng.choice`.
-
-The two-stage seed-derivation bookkeeping in :func:`derive_per_tree_seeds`
-is empirically determined for stream-B alignment with a specific
-reference implementation (see that function's docstring). It is a
-short, behavioural specification - not a translation of any source.
-
-The module is intentionally minimal and self-contained; no part of it is
-a mechanical translation of any GPL-licensed implementation.
+The stream is the Park-Miller minimal standard generator with a Bays-Durham
+shuffle (Press et al., Numerical Recipes, 2nd ed., section 7.1). Its state is
+a plain int64 array owned by the caller, so trees can grow in parallel.
 """
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
+from numba import njit
 
-# ---------------------------------------------------------------------------
-# ran1 constants (Numerical Recipes §7.1).
-# ---------------------------------------------------------------------------
-_IA = 16807
-_IM = 2147483647  # 2**31 - 1
-_IQ = 127773
-_IR = 2836
-_NTAB = 32
-_NDIV = 1 + (_IM - 1) // _NTAB
-_AM = 1.0 / _IM
-_RNMX = 1.0 - 1.2e-7
-
-# ---------------------------------------------------------------------------
-# Auxiliary Lehmer LCG constants (Numerical Recipes §7.1, "well-known LCGs").
-# ---------------------------------------------------------------------------
-_LCG_IM = 714025
-_LCG_IA = 1366
-_LCG_IC = 150889
+_M = 2**31 - 1
+_TABLE = 32  # entries of the shuffle table
+_X, _Y = _TABLE, _TABLE + 1  # places of the two registers, after the table
 
 
-class _Ran1Stream:
-    """Park-Miller LCG with Bays-Durham shuffle (Numerical Recipes §7.1).
+def derive_per_tree_seeds(user_seed: int, ntree: int, rng_version: str = "3.10.0") -> np.ndarray:
+    """Return the ``ntree`` negative tree seeds that belong to ``user_seed``.
 
-    Holds ``idum`` (int), ``iy`` (int), and a length-32 shuffle table. The
-    constructor accepts a NEGATIVE seed; the lazy-initialisation branch in
-    :meth:`next` fires exactly once on the first call to populate the table.
+    ``rng_version`` is ``"3.10.0"`` (the default of randomForestSRC since that
+    release) or ``"3.2.3"`` (earlier releases).
     """
+    if rng_version == "3.10.0":
+        z = abs(int(user_seed)) % _M or 1
 
-    __slots__ = ("idum", "iv", "iy")
+        def step(z):
+            return 48271 * z % _M
 
-    def __init__(self, seed: int) -> None:
-        # Plain Python int (arbitrary precision) — no overflow concerns.
-        self.idum: int = int(seed)
-        self.iy: int = 0
-        self.iv: list[int] = [0] * _NTAB
+    elif rng_version == "3.2.3":
+        z = abs(int(user_seed)) % 714025
 
-    def next(self) -> float:
-        """Advance the stream and return the next deviate in (0, 1)."""
-        idum = self.idum
-        iy = self.iy
-        iv = self.iv
+        def step(z):
+            z = _congruential(_congruential(z))
+            while z == 0:
+                z = _congruential(z)
+            return z
 
-        # (1) Lazy initialisation: fires when idum is non-positive (the
-        # constructor seed is negative) and on the very first call (iy == 0).
-        if idum <= 0 or iy == 0:
-            idum = 1 if -idum < 1 else -idum
-            # Warmup loop: NTAB+7 down to 0 inclusive. Only the iterations
-            # with j < NTAB write into iv; the leading 8 are throwaway warmup.
-            for j in range(_NTAB + 7, -1, -1):
-                k = idum // _IQ
-                idum = _IA * (idum - k * _IQ) - _IR * k
-                if idum < 0:
-                    idum += _IM
-                if j < _NTAB:
-                    iv[j] = idum
-            iy = iv[1]
+    else:
+        raise ValueError(f"rng_version must be '3.10.0' or '3.2.3'; got {rng_version!r}")
 
-        # (2) Park-Miller step.
-        k = idum // _IQ
-        idum = _IA * (idum - k * _IQ) - _IR * k
-        if idum < 0:
-            idum += _IM
-
-        # (3) Bays-Durham shuffle: pick a slot via iy, swap-replace.
-        j = iy // _NDIV
-        iy = iv[j]
-        iv[j] = idum
-
-        # Persist mutated state.
-        self.idum = idum
-        self.iy = iy
-        # iv was mutated in place — no rebind needed.
-
-        # (4) Convert to float, clamp away from 1.0.
-        temp = _AM * iy
-        if temp > _RNMX:
-            return _RNMX
-        return temp
-
-
-class AlignedRng:
-    """Per-tree deterministic RNG for sampling-without-replacement draws.
-
-    Wraps a single :class:`_Ran1Stream` (Park-Miller LCG + Bays-Durham
-    shuffle, Numerical Recipes §7.1) and exposes:
-
-    * ``stream`` — the underlying ran1 stream; ``rng.stream.next()`` is the
-      direct path used by code that needs raw uniform deviates.
-    * ``choice`` — sampling without replacement via swap-with-last index
-      pool (Knuth TAOCP §3.4.2; partial Fisher-Yates shuffle driven by
-      ``stream.next()``).
-    """
-
-    __slots__ = ("stream",)
-
-    def __init__(self, seed: int) -> None:
-        self.stream: _Ran1Stream = _Ran1Stream(int(seed))
-
-    def choice(self, a, size: int, replace: bool = False) -> np.ndarray:
-        """Draw ``size`` samples without replacement from ``a``.
-
-        Sampling without replacement via swap-with-last index pool.
-
-        Parameters
-        ----------
-        a:
-            Either an integer ``n`` (sample from ``range(n)``) or a 1-D
-            array-like.
-        size:
-            Number of samples to draw (must satisfy ``size <= n``).
-        replace:
-            Must be ``False``; ``True`` raises ``NotImplementedError``.
-
-        Returns
-        -------
-        out : ndarray of int64, shape ``(size,)``
-            The drawn samples in draw order.
-        """
-        if replace:
-            raise NotImplementedError("AlignedRng.choice supports SWOR only")
-
-        # Build the index pool.
-        if isinstance(a, (int, np.integer)):
-            n = int(a)
-            pool = np.arange(n, dtype=np.int64)
-        else:
-            arr = np.asarray(a)
-            if arr.ndim != 1:
-                raise ValueError("a must be 1-D or an integer")
-            pool = arr.astype(np.int64, copy=True)
-            n = int(pool.shape[0])
-
-        size_i = int(size)
-        if size_i > n:
-            raise ValueError(f"size {size_i} > n {n}")
-
-        out = np.empty(size_i, dtype=np.int64)
-        pool_size = n
-        stream = self.stream
-        for i in range(size_i):
-            u = stream.next()
-            slot_1 = math.ceil(u * pool_size)
-            # Defensive clamp: u is in (0, RNMX] so u*pool_size lives in
-            # (0, pool_size); ceil therefore lands in [1, pool_size]
-            # already, but the clamp matches the documented contract.
-            if slot_1 < 1:
-                slot_1 = 1
-            elif slot_1 > pool_size:
-                slot_1 = pool_size
-            slot_0 = slot_1 - 1
-            out[i] = pool[slot_0]
-            # Swap-with-last: shrink the pool by one without copying.
-            pool[slot_0] = pool[pool_size - 1]
-            pool_size -= 1
-
-        return out
-
-
-def derive_per_tree_seeds(user_seed: int, ntree: int) -> np.ndarray:
-    """Map a single user seed to ``ntree`` per-tree seeds.
-
-    Uses the auxiliary Lehmer LCG (Numerical Recipes §7.1, parameters
-    ``m=714025, a=1366, c=150889``). Two stages, each advancing the LCG
-    twice per tree and skipping any zero state:
-
-    * **Stage 1** advances ``2 * ntree`` LCG steps and discards the
-      results. This places the LCG in a specific state before stage 2.
-    * **Stage 2** advances another ``2 * ntree`` steps, recording the
-      negation of each post-step state as one per-tree seed. Each seed is
-      later consumed by :class:`AlignedRng` (whose lazy init expects a
-      negative idum, per Numerical Recipes §7.1).
-
-    Note
-    ----
-    The two-stage layout is an empirically-determined behavioural
-    specification: it yields a per-tree seed sequence that aligns with a
-    specific reference implementation we benchmark against. The
-    specification is six lines of integer arithmetic and is not derived
-    from any source listing.
-
-    Returns
-    -------
-    seeds : ndarray of int64, shape ``(ntree,)``
-        The per-tree seeds, all strictly negative.
-    """
-    state = abs(int(user_seed))
-    if state >= _LCG_IM:
-        state = state % _LCG_IM
-
-    # Stage 1: advance twice per tree, with skip-zero. Values discarded.
-    for _ in range(int(ntree)):
-        state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-        state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-        while state == 0:
-            state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-
-    # Stage 2: advance twice per tree, with skip-zero, recording each.
-    seeds = np.empty(int(ntree), dtype=np.int64)
-    for b in range(int(ntree)):
-        state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-        state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-        while state == 0:
-            state = (_LCG_IA * state + _LCG_IC) % _LCG_IM
-        seeds[b] = -state
-
+    seeds = np.empty(ntree, dtype=np.int64)
+    for _ in range(ntree):  # the first ntree states are not used
+        z = step(z)
+    for b in range(ntree):
+        z = step(z)
+        seeds[b] = -z
     return seeds
+
+
+def _congruential(z: int) -> int:
+    return (1366 * z + 150889) % 714025
+
+
+@njit(cache=True, nogil=True)
+def start_stream(seed):
+    """Return the state of a new stream: the shuffle table, then x and y."""
+    state = np.empty(_TABLE + 2, dtype=np.int64)
+    x = max(1, abs(seed))
+    for _ in range(8):
+        x = 16807 * x % _M
+    for j in range(_TABLE - 1, -1, -1):
+        x = 16807 * x % _M
+        state[j] = x
+    state[_X] = x
+    # Numerical Recipes starts y from entry 0. randomForestSRC does not.
+    state[_Y] = state[1]
+    return state
+
+
+@njit(cache=True, nogil=True)
+def next_uniform(state):
+    """Advance the stream and return a deviate in (0, 1)."""
+    x = 16807 * state[_X] % _M
+    j = state[_Y] // 67108864  # 1 + (M - 1) // 32, so j is in 0..31
+    y = state[j]
+    state[j] = x
+    state[_X] = x
+    state[_Y] = y
+    return min(y * (1.0 / _M), 1.0 - 1.2e-7)
+
+
+@njit(cache=True, nogil=True)
+def draw_from_pool(state, pool, size):
+    """Draw one of the first ``size`` items of ``pool`` and remove it.
+
+    The last item takes the place of the drawn one. The caller goes on with
+    ``size - 1`` items.
+    """
+    k = int(np.ceil(next_uniform(state) * size))
+    k = min(max(k, 1), size) - 1
+    item = pool[k]
+    pool[k] = pool[size - 1]
+    return item

@@ -3,7 +3,7 @@
 ``fit_bin_edges`` computes per-feature *midpoint* edges on training X —
 midpoints between consecutive unique values (lossless case) or interior
 quantile cutpoints (lossy case). ``apply_bins`` uses those edges to map
-any X to uint8 bin indices via ``searchsorted(side="right")``. The
+any X to integer bin indices via ``searchsorted(side="right")``. The
 two modes place equality on opposite sides of a cut. When the midpoint
 rounds to an endpoint, each mode keeps the two training values apart.
 
@@ -66,8 +66,24 @@ def fit_bin_edges(X: np.ndarray, n_bins: int = 256) -> list[np.ndarray]:
     return edges
 
 
+def value_edges(X: np.ndarray) -> list[np.ndarray]:
+    """Edges that keep every distinct value and cut at the values themselves.
+
+    randomForestSRC sends a row left when its value is at most the training
+    value at the cut. So a new value between two training values gets the bin
+    of the larger one, and not the bin of the nearer one as with midpoints.
+    ``apply_bins`` puts equality to the right, so each edge is the next float
+    above a training value.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    return [np.nextafter(np.unique(X[:, j])[:-1], np.inf) for j in range(X.shape[1])]
+
+
 def apply_bins(X: np.ndarray, edges: list[np.ndarray]) -> np.ndarray:
-    """Map a (n, p) float array to (n, p) uint8 bin indices using ``edges``.
+    """Map a (n, p) float array to (n, p) bin indices using ``edges``.
+
+    The indices are uint8 when every feature has at most 256 bins, and int32
+    otherwise (:func:`value_edges`).
 
     ``bin_idx = searchsorted(edges[j], X[:, j], side="right")`` clipped
     into ``[0, n_bins - 1]`` where ``n_bins = len(edges[j]) + 1``.
@@ -78,13 +94,10 @@ def apply_bins(X: np.ndarray, edges: list[np.ndarray]) -> np.ndarray:
     if X.shape[1] != len(edges):
         raise ValueError(f"X has {X.shape[1]} features but edges has {len(edges)}")
     n, p = X.shape
-    out = np.zeros((n, p), dtype=np.uint8)
+    wide = any(len(e) + 1 > 256 for e in edges)
+    out = np.zeros((n, p), dtype=np.int32 if wide else np.uint8)
     for j, e in enumerate(edges):
         n_bins = len(e) + 1
-        if n_bins > 256:
-            raise ValueError(
-                f"edges[{j}] has {len(e)} entries, implying {n_bins} bins (must be ≤ 256)"
-            )
         idx = np.searchsorted(e, X[:, j], side="right")
-        out[:, j] = np.clip(idx, 0, n_bins - 1).astype(np.uint8)
+        out[:, j] = np.clip(idx, 0, n_bins - 1)
     return out

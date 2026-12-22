@@ -25,8 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is its nearest float: [0.3, 0.1] is not exactly 3:1, and [0.1, 0.2, 0.3]
   does not cancel. For an exact ratio pass whole numbers, for example
   [3, 1].
-- Without cause weights, every forest chooses its splits by one exact
-  rule, in reference and default mode and on the GPU. Each candidate's
+- Without cause weights, every forest outside `equivalence="rfsrc"`
+  chooses its splits by one exact rule, in reference and default mode and
+  on the GPU. Each candidate's
   log-rank statistic gets a rounding bound. When the bounds cannot tell
   the best candidate from the others, or from zero, the forest compares
   those candidates exactly from the integer counts. When two candidates
@@ -39,9 +40,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with randomForestSRC on pbc and hd gives the same predictions as
   before this change.
   `cause=k` splits exactly as the one-hot weight vector with 1 at cause
-  k. Fitting takes up to about 60% longer in default mode on small data
-  (pbc: 0.22 s to 0.36 s per 100 trees); reference mode takes about the
-  same time.
+  k. Candidates with the same counts at every event time, or mirrored
+  counts, tie without exact arithmetic. Fitting takes about 5% to 15%
+  longer in default mode (100 trees, one thread: pbc 0.20 s to 0.23 s, hd
+  0.30 s to 0.32 s); reference mode takes about the same time.
+- With `equivalence="rfsrc"` (or `rng_mode="rfsrc_aligned"`), the forest
+  chooses splits by randomForestSRC's own rules. Each cut scores
+  |num| / √var in floating point, as randomForestSRC computes it. A later
+  cut, or a later feature in draw order, replaces the best only when its
+  statistic is larger by more than 1e-9. A node with only censored rows,
+  or with one event type and a single time, is a leaf. Any other node
+  splits on its best valid cut, even at a statistic of zero. Before,
+  rounding noise decided between features with equal statistics, cuts
+  with zero variance were skipped, and these nodes could draw features
+  that randomForestSRC does not draw, which moved the rest of the tree.
+  In the node-by-node comparison with randomForestSRC 3.6.2 and 3.10.0
+  (`validation/alignment/rfsrc_nodes.py`, seeds 1 to 3, one tree or five
+  trees, `nsplit` 0 or 10, with and without subsampling), every tree on
+  pbc, follic, hd and synthetic is now identical. With 0.12.0, 6,833 of the 15,515
+  `logrankCR` nodes of randomForestSRC 3.6.2 differed.
+- `equivalence="rfsrc"` no longer bins features. It ignores `n_bins` and
+  keeps every distinct value, as randomForestSRC does. Before, a feature
+  with more than 256 distinct values was binned, so on synthetic every
+  tree differed from randomForestSRC at the root. Now every tree on it is
+  identical too.
+- `equivalence="rfsrc"` cuts at a training value, as randomForestSRC does,
+  and not halfway to the next one. A new row whose value lies between two
+  training values now goes the same way as in randomForestSRC. Held-out
+  rows of all four datasets now get the same cumulative incidence in both
+  libraries, to within 1e-15.
+- `equivalence="rfsrc"` grows trees more than 10 times faster than 0.12.0
+  on simulated data with 500 to 50,000 rows (one thread; 50,000 rows and
+  six features: 2.2 s to 0.1 s for one tree).
+- The default `cause` of a forest is now `None`. It means cause 1, as
+  before, except for the splits of `equivalence="rfsrc"`. There it weights
+  every cause by 1, as randomForestSRC's default does, and a `cause` you
+  give splits on that cause alone, under both split rules. For other
+  weights pass `cause_weights`, for example `[2, 1]` for randomForestSRC's
+  `cause = c(2, 1)`; it now works in this mode for both split rules.
+  Before, the preset split `splitrule="logrank"` on cause 1 only, so every
+  such tree differed from randomForestSRC at the root, and it ignored
+  `cause` under `splitrule="logrankCR"`. Now every node agrees, also with
+  the weights [2, 1], [1, 0] and [0.5, 3].
+- `equivalence="rfsrc"` (and `rng_mode="rfsrc_aligned"`) turns
+  `random_state` into one seed per tree as randomForestSRC 3.10.0 does by
+  default, so the same seed grows different trees than before. The new
+  parameter `rfsrc_rng_version="3.2.3"` keeps the earlier protocol, which
+  randomForestSRC used before 3.10.0 and uses after
+  `rfsrc.RNGversion("3.2.3")`. In the node-by-node comparison every tree
+  on pbc, follic, hd and synthetic agrees with randomForestSRC 3.10.0 under both
+  protocols, and with 3.6.2 under `"3.2.3"`. A forest pickled by an
+  earlier version keeps `"3.2.3"` if it is fitted again.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
@@ -112,7 +161,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Calibration uses the same grid time for predictions and outcomes.
   It accepts an exact match or one unambiguous floating-point step.
 - `Surv.from_arrays` keeps the roles of custom field names. It rejects
-  the use of `time` for events or `event` for times.
+  the use of `time` for events or `event` for times. It reads each event
+  code of a list on its own, so a list of different integer types such as
+  `[np.uint64(1), 2]` no longer fails as a float array.
 - `load` rejects a Fine–Gray archive if its format requires a baseline
   array that is missing. Version 1 archives remain readable.
 - A `FineGrayRegression` fitted by this version is saved as `.crm` format

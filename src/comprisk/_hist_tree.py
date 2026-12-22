@@ -1,7 +1,7 @@
 """Histogram-mode tree builder, predictor, and leaf CIF materialization.
 
 Mirrors the structure of ``_tree.py`` (recursive build, vectorized predict
-via a flattened-tree descent) but operates on pre-binned uint8 feature
+via a flattened-tree descent) but operates on pre-binned integer feature
 arrays and stores compact per-cause event/at-risk counts at leaves.
 """
 
@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from comprisk._estimators import aalen_johansen_from_counts, nelson_aalen_from_counts
-from comprisk._hist_splits import find_best_split_hist
+from comprisk._hist_splits import (
+    find_best_split_hist,
+)
 from comprisk._sparse_leaves import (
     SparseAtRisk,
     SparseEventCounts,
@@ -124,8 +126,6 @@ class _HistBuildConfig:
     cause: int = 1
     nsplit: int = 0
     use_batched: bool = False
-    rng_mode: str = "numpy"  # "numpy" or "rfsrc_aligned"; governs per-node flow
-    rfsrc_permissible_: np.ndarray | None = None  # per-node inherited mask; mutated in-place
 
 
 def build_tree_hist(
@@ -147,7 +147,6 @@ def build_tree_hist(
     time_indices_full: np.ndarray | None = None,
     n_time_bins_full: int | None = None,
     use_batched: bool = False,
-    rng_mode: str = "numpy",
 ) -> HistTreeNode:
     """Build a histogram-mode tree. Returns the root node.
 
@@ -159,19 +158,11 @@ def build_tree_hist(
     drive leaf population (full grid).  When the full-grid kwargs are omitted
     they default to the split-grid values, reproducing the uncoarsened
     behaviour.
-
-    ``rng_mode`` selects the per-node mtry/nsplit call order. ``"numpy"``
-    (default) draws all mtry features upfront then evaluates.
-    ``"rfsrc_aligned"`` interleaves draw + evaluate per feature to match
-    rfSRC's per-feature ordering. The two produce different trees when
-    ``rng`` consumes stream B differently.
     """
     if max_features is not None and rng is None:
         raise ValueError("max_features requires an rng; pass both or neither")
     if nsplit > 0 and rng is None:
         raise ValueError("nsplit > 0 requires an rng")
-    if rng_mode not in ("numpy", "rfsrc_aligned"):
-        raise ValueError(f"rng_mode must be 'numpy' or 'rfsrc_aligned'; got {rng_mode!r}")
     if time_indices_full is None:
         time_indices_full = time_indices
         n_time_bins_full = n_time_bins
@@ -191,7 +182,6 @@ def build_tree_hist(
         cause=cause,
         nsplit=nsplit,
         use_batched=use_batched,
-        rng_mode=rng_mode,
     )
     return _build_node_hist(X_binned, time_indices, time_indices_full, event, cfg, depth=0)
 
@@ -210,42 +200,32 @@ def _build_node_hist(
     if too_small or too_deep:
         return _make_leaf(time_indices_full, event, cfg.n_causes, cfg.n_time_bins_full)
 
-    if cfg.rng_mode == "rfsrc_aligned":
-        feature, bin_idx = _find_best_split_rfsrc_aligned(
-            X_binned, time_indices_split, event, n_features, cfg, depth
-        )
+    if cfg.max_features is not None:
+        k = min(cfg.max_features, n_features)
+        selected = cfg.rng.choice(n_features, size=k, replace=False).astype(np.int64)
     else:
-        if cfg.max_features is not None:
-            k = min(cfg.max_features, n_features)
-            selected = cfg.rng.choice(n_features, size=k, replace=False).astype(np.int64)
-        else:
-            selected = np.arange(n_features, dtype=np.int64)
+        selected = np.arange(n_features, dtype=np.int64)
 
-        feature, bin_idx, _ = find_best_split_hist(
-            X_binned,
-            time_indices_split,
-            event,
-            selected,
-            cfg.n_bins,
-            cfg.n_causes,
-            cfg.n_time_bins,
-            cfg.min_samples_leaf,
-            splitrule=cfg.splitrule,
-            cause=cfg.cause,
-            nsplit=cfg.nsplit,
-            rng=cfg.rng,
-            use_batched=cfg.use_batched,
-        )
+    feature, bin_idx, _ = find_best_split_hist(
+        X_binned,
+        time_indices_split,
+        event,
+        selected,
+        cfg.n_bins,
+        cfg.n_causes,
+        cfg.n_time_bins,
+        cfg.min_samples_leaf,
+        splitrule=cfg.splitrule,
+        cause=cfg.cause,
+        nsplit=cfg.nsplit,
+        rng=cfg.rng,
+        use_batched=cfg.use_batched,
+    )
     if feature < 0:
         return _make_leaf(time_indices_full, event, cfg.n_causes, cfg.n_time_bins_full)
 
     left_mask = X_binned[:, feature] <= bin_idx
     node = HistTreeNode(feature=feature, bin_idx=bin_idx)
-    # Snapshot the rfsrc_permissible mask so left and right subtrees see
-    # the same inherited state from this node (mutations inside one
-    # subtree must not leak into the sibling).
-    _parent_permissible = cfg.rfsrc_permissible_
-    cfg.rfsrc_permissible_ = _parent_permissible.copy() if _parent_permissible is not None else None
     node.left = _build_node_hist(
         X_binned[left_mask],
         time_indices_split[left_mask],
@@ -254,7 +234,6 @@ def _build_node_hist(
         cfg,
         depth + 1,
     )
-    cfg.rfsrc_permissible_ = _parent_permissible.copy() if _parent_permissible is not None else None
     node.right = _build_node_hist(
         X_binned[~left_mask],
         time_indices_split[~left_mask],
@@ -263,129 +242,7 @@ def _build_node_hist(
         cfg,
         depth + 1,
     )
-    cfg.rfsrc_permissible_ = _parent_permissible
     return node
-
-
-def _find_best_split_rfsrc_aligned(
-    X_binned: np.ndarray,
-    time_indices_split: np.ndarray,
-    event: np.ndarray,
-    n_features: int,
-    cfg: _HistBuildConfig,
-    depth: int,
-) -> tuple[int, int]:
-    """Reproduce rfSRC's interleaved per-feature mtry + nsplit draw order.
-
-    Draws mtry features one at a time from stream B via SWOR (ceil +
-    swap-with-last), evaluating the split on each drawn feature before
-    drawing the next. Within each evaluation, ``nsplit`` candidate
-    thresholds are sampled from the same stream B (handled inside
-    ``find_best_split_hist``). This interleaving is the only reason this
-    helper exists — comprisk's default ``numpy`` flow batches all mtry
-    draws upfront, which consumes stream B in a different order and
-    therefore picks different features even at an aligned seed.
-    """
-    import os
-
-    from comprisk._aligned_rng import AlignedRng
-
-    if not isinstance(cfg.rng, AlignedRng):
-        raise TypeError(
-            "rng_mode='rfsrc_aligned' requires an AlignedRng instance; "
-            f"got {type(cfg.rng).__name__}"
-        )
-    stream = cfg.rng.stream
-    k = min(cfg.max_features, n_features) if cfg.max_features is not None else n_features
-
-    # rfSRC maintains a per-node `permissible` mask, inherited from parent and
-    # mutated: after drawing a feature, if Phase 1 finds it constant at the
-    # current node (vectorSize < 2), the mask entry flips to FALSE so
-    # descendants inherit the exclusion. Pool at any given node = features
-    # still marked permissible in that node's inherited mask.
-    #
-    # We replicate this by threading an in-place ``permissible`` ndarray
-    # through the tree-building recursion via ``cfg.rfsrc_permissible_``.
-    # Before descending into a child we take a copy so sibling subtrees
-    # don't see each other's updates (rfSRC does the same via per-tree-
-    # parent ownership of the mask).
-    permissible = cfg.rfsrc_permissible_
-    if permissible is None:
-        permissible = np.ones(n_features, dtype=bool)
-        cfg.rfsrc_permissible_ = permissible
-
-    _trace_path = os.environ.get("CRFOREST_TRACE")
-
-    def _log(kind: str, a: int, b: int) -> None:
-        if _trace_path:
-            with open(_trace_path, "a") as tfp:
-                tfp.write(f"{kind} a={a} b={b}\n")
-
-    def _log_ran1(val: float) -> None:
-        if _trace_path:
-            with open(_trace_path, "a") as tfp:
-                tfp.write(f"ran1B val={val:.10f}\n")
-
-    if _trace_path:
-        with open(_trace_path, "a") as tfp:
-            tfp.write(f"node_start n={len(time_indices_split)} depth={depth}\n")
-
-    pool = np.asarray([f for f in range(n_features) if permissible[f]], dtype=np.int64)
-    pool_size = len(pool)
-
-    best_feature = -1
-    best_bin = 0
-    best_stat = 0.0
-
-    for mtry_i in range(k):
-        if pool_size == 0:
-            break
-        # Draw one feature: slot_1 = ceil(u * pool_size) gives 1-based slot.
-        u = stream.next()
-        _log_ran1(u)
-        slot_1 = int(np.ceil(u * pool_size))
-        if slot_1 < 1:
-            slot_1 = 1
-        elif slot_1 > pool_size:
-            slot_1 = pool_size
-        slot_0 = slot_1 - 1
-        f = int(pool[slot_0])
-        pool[slot_0] = pool[pool_size - 1]
-        pool_size -= 1
-        # rfSRC uses 1-based feature indices in its mtry_pick log; add 1 to match.
-        _log("mtry_pick", mtry_i + 1, f + 1)
-
-        # rfSRC Phase 1: if the drawn feature's column has <2 unique values
-        # in this node's subset, mark it non-permissible for descendants.
-        # min == max is equivalent for "all values identical" but skips the
-        # unique-set allocation that np.unique would do (was top hotspot).
-        col = X_binned[:, f]
-        if col[0] == col[-1] and col.min() == col.max():
-            permissible[f] = False
-            continue
-        single = np.array([f], dtype=np.int64)
-        f_sel, bin_idx, stat = find_best_split_hist(
-            X_binned,
-            time_indices_split,
-            event,
-            single,
-            cfg.n_bins,
-            cfg.n_causes,
-            cfg.n_time_bins,
-            cfg.min_samples_leaf,
-            splitrule=cfg.splitrule,
-            cause=cfg.cause,
-            nsplit=cfg.nsplit,
-            rng=cfg.rng,
-            use_batched=cfg.use_batched,
-            skip_nsplit_rng_when_deterministic=True,
-        )
-        if f_sel >= 0 and stat > best_stat:
-            best_feature = f_sel
-            best_bin = bin_idx
-            best_stat = stat
-
-    return best_feature, best_bin
 
 
 def _make_leaf(
@@ -433,8 +290,8 @@ def predict_tree_hist(tree: HistTreeNode | FlatTree, X_binned: np.ndarray) -> np
     -------
     cif : ndarray, shape (n_samples, n_causes, n_time_bins), float64
     """
-    if X_binned.dtype != np.uint8:
-        raise ValueError(f"X_binned must be uint8; got {X_binned.dtype}")
+    if X_binned.dtype not in (np.uint8, np.int32):
+        raise ValueError(f"X_binned must be uint8 or int32; got {X_binned.dtype}")
     if X_binned.ndim != 2:
         raise ValueError(f"X_binned must be 2-D; got ndim={X_binned.ndim}")
     if isinstance(tree, FlatTree):
@@ -499,8 +356,8 @@ def predict_tree_hist_chf(tree: HistTreeNode | FlatTree, X_binned: np.ndarray) -
     -------
     chf : ndarray, shape (n_samples, n_causes, n_time_bins), float64
     """
-    if X_binned.dtype != np.uint8:
-        raise ValueError(f"X_binned must be uint8; got {X_binned.dtype}")
+    if X_binned.dtype not in (np.uint8, np.int32):
+        raise ValueError(f"X_binned must be uint8 or int32; got {X_binned.dtype}")
     if X_binned.ndim != 2:
         raise ValueError(f"X_binned must be 2-D; got ndim={X_binned.ndim}")
     if isinstance(tree, FlatTree):

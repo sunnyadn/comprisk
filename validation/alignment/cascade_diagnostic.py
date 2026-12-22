@@ -25,6 +25,8 @@ Requires instrumented rfSRC at /tmp/rfsrc_patched_lib (node_start
 with depth + nodeID, bin_stat_CR + feat_stat_CR in logrankCR).
 Rebuild via ``bash validation/alignment/_rfsrc_patches/regen.sh``.
 
+Needs comprisk 0.12.0: later versions write no trace.
+
 Run:
     uv run --extra maintainer python -m validation.alignment.cascade_diagnostic \\
         --dataset synthetic --seeds 10
