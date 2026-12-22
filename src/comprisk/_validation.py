@@ -298,10 +298,7 @@ def integer_list_codes(event):
         return None
     if not all(isinstance(v, (numbers.Integral, np.bool_)) for v in event):
         return None
-    as_array(event, "event", object)  # refuses masked entries and durations
-    held = np.empty(len(event), dtype=object)
-    held[:] = list(event)
-    return _object_codes(held)
+    return _object_codes(as_array(event, "event", object))
 
 
 def check_int64_range(event_raw: np.ndarray) -> None:
