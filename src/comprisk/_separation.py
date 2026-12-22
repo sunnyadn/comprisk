@@ -23,8 +23,7 @@ _REFINE = 2.0**-20
 _SOLVERS = (
     ("highs-ds", {"primal_feasibility_tolerance": 1e-10, "dual_feasibility_tolerance": 1e-10}),
     ("highs-ds", {}),
-    ("highs-ipm", {}),
-)
+)  # not highs-ipm: it can run far past its time limit (seen: 11 minutes)
 # Tried next once a solver stops at a limit: without presolve there is no postsolve,
 # after which the solvers with presolve crawled (20,000 to 100,000 people). The
 # refinement after the tight solver's limit starts at the default tolerance.

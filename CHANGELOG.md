@@ -131,6 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   types and are unchanged. A forest saved by an earlier version with such
   a leaf already holds the wrapped count, which loading cannot repair:
   refit it.
+- `separation_check="thorough"` no longer falls back on SciPy's
+  interior-point solver, which can run far past its time limit. On a busy
+  machine, a fit of 20,000 people near a separating direction ran for more
+  than 11 minutes; it takes 2 s when the machine is idle. If the simplex
+  solver does not finish in time, the fit now says so and goes on.
 - `predict_oob_risk`, `oob_score` and out-of-bag importance refuse a
   forest whose saved training data are not finite, and say to refit.
   comprisk 0.12.0 kept a reference to the caller's array instead of a

@@ -1902,7 +1902,7 @@ def test_check_that_does_not_finish_says_so(monkeypatch, model):
     messages = [str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning)]
     assert any(_UNFINISHED in m and "was not checked" in m for m in messages)
     assert not any(_JOINT in m for m in messages)
-    assert [m for m, _, _ in calls] == ["highs-ds", "highs-ds-nopre", "highs-ds", "highs-ipm"]
+    assert [m for m, _, _ in calls] == ["highs-ds", "highs-ds-nopre", "highs-ds"]
 
 
 @pytest.mark.usefixtures("joint_check_on")
