@@ -97,7 +97,7 @@ def main() -> int:
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         equivalence="rfsrc",
         rfsrc_rng_version=installed_protocol(),

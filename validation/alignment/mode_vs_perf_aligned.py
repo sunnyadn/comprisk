@@ -108,7 +108,7 @@ def _fit_comprisk_aligned(
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         mode=mode,
         equivalence="rfsrc",

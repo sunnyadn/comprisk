@@ -60,7 +60,7 @@ def fit_and_get_vimp(
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=fit_seed,
         equivalence="rfsrc",
     ).fit(X, T, event)
