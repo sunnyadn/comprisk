@@ -1,14 +1,10 @@
-"""Flat-tree njit builder — productionized from validation/spikes/theta.
+"""Default-mode tree builder.
 
 Builds a tree end-to-end inside one ``@njit(nogil=True)`` call:
   - explicit-stack iterative recursion (no Python recursion)
-  - flat (n_nodes, ...) ndarray output (no ``HistTreeNode``)
-  - reuses the existing ``find_best_split_hist_batched`` njit kernel
+  - flat (n_nodes, ...) ndarray output
+  - ``find_best_split_hist_batched`` at each node
   - leaf event_counts + at_risk accumulated inline
-
-Replaces the per-node Python orchestration of ``_hist_tree.build_tree_hist``
-in default mode. The ``equivalence='rfsrc'`` code path is unchanged and
-still uses ``_hist_tree``.
 """
 
 from __future__ import annotations
@@ -50,7 +46,10 @@ def _build_flat_tree_njit(
     out_leaf_at_risk,  # (N_max_leaves, n_time_bins_full) uint32
     out_leaf_n,  # (N_max_leaves,) uint32; in-bag samples per leaf
 ):
-    """Fill output arrays in place; return (n_nodes_used, n_leaves_used)."""
+    """Fill output arrays in place; return (n_nodes_used, n_leaves_used).
+
+    The caller allocates them with zeros, and -1 in ``out_leaf_idx_of_node``;
+    only the entries that differ are written."""
     np.random.seed(seed)
     n_bag = bootstrap_idx.shape[0]
     p = X_binned.shape[1]
@@ -91,14 +90,6 @@ def _build_flat_tree_njit(
     stack_depth[0] = 0
     stack_size = 1
 
-    # Initialize root output node (will be overwritten below).
-    out_features[0] = 0
-    out_split_values[0] = 0
-    out_left_children[0] = 0
-    out_right_children[0] = 0
-    out_is_leaf_flags[0] = False
-    out_leaf_idx_of_node[0] = -1
-
     while stack_size > 0:
         stack_size -= 1
         node_idx = stack_node_idx[stack_size]
@@ -130,9 +121,6 @@ def _build_flat_tree_njit(
                 n_leaves_used,
             )
             out_features[node_idx] = -1
-            out_split_values[node_idx] = 0
-            out_left_children[node_idx] = 0
-            out_right_children[node_idx] = 0
             out_is_leaf_flags[node_idx] = True
             out_leaf_idx_of_node[node_idx] = n_leaves_used
             n_leaves_used += 1
@@ -189,7 +177,9 @@ def _build_flat_tree_njit(
             cand_mask,
         )
 
-        if f_sel < 0:
+        # Without room for two children the node becomes a leaf. The stack never
+        # holds more than n_nodes_used entries, so it has room too.
+        if f_sel < 0 or n_nodes_used + 2 > N_max_nodes:
             _accumulate_leaf(
                 t_idx_full_node,
                 event_node,
@@ -202,9 +192,6 @@ def _build_flat_tree_njit(
                 n_leaves_used,
             )
             out_features[node_idx] = -1
-            out_split_values[node_idx] = 0
-            out_left_children[node_idx] = 0
-            out_right_children[node_idx] = 0
             out_is_leaf_flags[node_idx] = True
             out_leaf_idx_of_node[node_idx] = n_leaves_used
             n_leaves_used += 1
@@ -225,31 +212,6 @@ def _build_flat_tree_njit(
                 j -= 1
         mid = i  # first right-side index
 
-        # Stack-overflow guard: if we cannot allocate two children + push
-        # them onto the stack, coerce this node into a leaf instead of
-        # creating orphan children. This preserves the tree invariant
-        # under pathological N_max_nodes sizing.
-        if n_nodes_used + 2 > N_max_nodes or stack_size + 2 > N_max_nodes:
-            _accumulate_leaf(
-                t_idx_full_node,
-                event_node,
-                n_node,
-                n_causes,
-                n_time_bins_full,
-                out_leaf_event_counts,
-                out_leaf_at_risk,
-                out_leaf_n,
-                n_leaves_used,
-            )
-            out_features[node_idx] = -1
-            out_split_values[node_idx] = 0
-            out_left_children[node_idx] = 0
-            out_right_children[node_idx] = 0
-            out_is_leaf_flags[node_idx] = True
-            out_leaf_idx_of_node[node_idx] = n_leaves_used
-            n_leaves_used += 1
-            continue
-
         left_idx = n_nodes_used
         right_idx = n_nodes_used + 1
         n_nodes_used += 2
@@ -258,8 +220,6 @@ def _build_flat_tree_njit(
         out_split_values[node_idx] = bin_idx
         out_left_children[node_idx] = left_idx
         out_right_children[node_idx] = right_idx
-        out_is_leaf_flags[node_idx] = False
-        out_leaf_idx_of_node[node_idx] = -1
 
         # Push right then left so left processes first.
         stack_node_idx[stack_size] = right_idx
@@ -290,11 +250,6 @@ def _accumulate_leaf(
 ):
     """Tally event_counts[c, t], at_risk[t] and the sample count for one leaf."""
     out_leaf_n[leaf_idx] = n_node
-    for c in range(n_causes):
-        for t in range(n_time_bins):
-            out_leaf_event_counts[leaf_idx, c, t] = 0
-    for t in range(n_time_bins):
-        out_leaf_at_risk[leaf_idx, t] = 0
     for i in range(n_node):
         ti = t_idx_node[i]
         if ti < 0:  # censored before the first grid time: never at risk

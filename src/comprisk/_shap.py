@@ -25,8 +25,8 @@ from sklearn.utils.validation import check_is_fitted
 from comprisk._binning import apply_bins
 from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
-from comprisk._tree_flat import FlatTree, flatten_tree
-from comprisk._validation import as_array, prediction_indices, validate_forest_X
+from comprisk._tree_flat import FlatTree
+from comprisk._validation import check_prediction_times, time_projection, validate_forest_X
 
 # ---------------------------------------------------------------------------
 # Tree representation helpers (cover counts, flattening)
@@ -78,12 +78,9 @@ def _get_flat_and_leaf_counts(tree):
         else:
             leaf_counts = None
     elif hasattr(tree, "threshold"):
-        flat = flatten_tree(
-            tree,
-            get_split_value=lambda n: n.threshold,
-            get_leaf_table=lambda n: _ensure_cif_refnode(n),
-            split_dtype=np.float64,
-        )
+        from comprisk._tree import _flatten_tree
+
+        flat = _flatten_tree(tree)
         leaf_counts = np.asarray(_extract_leaf_counts_reftree(tree), dtype=np.int64)
     elif hasattr(tree, "bin_idx"):
         from comprisk._hist_tree import _flatten_tree_hist
@@ -93,16 +90,6 @@ def _get_flat_and_leaf_counts(tree):
     else:
         raise TypeError(f"Unknown tree type: {type(tree)}")
     return flat, leaf_counts
-
-
-def _ensure_cif_refnode(node):
-    """Lazy materialise CIF on a RefTreeNode (mirrors _tree.py logic)."""
-    from comprisk._estimators import aalen_johansen_from_counts
-
-    if node._cif is None:
-        n_causes = node.event_counts.shape[0]
-        node._cif = aalen_johansen_from_counts(node.event_counts, node.at_risk, n_causes)
-    return node._cif
 
 
 def _compute_node_covers(
@@ -187,17 +174,17 @@ def shap_values(
     n_features = X.shape[1]
     if times is None:
         times_out = forest.unique_times_
-        time_projection = None
+        project = None
     else:
-        times_out = as_array(times, "Prediction times", np.float64)
-        time_projection = _make_time_projection(forest.unique_times_, times_out)
+        times_out = check_prediction_times(times)
+        project = time_projection(forest.unique_times_, times_out)
     n_times_out = len(times_out)
     n_causes = forest.n_causes_
 
     X_input = apply_bins(X, forest.bin_edges_) if forest.mode == "default" else X
     X_input = np.ascontiguousarray(X_input, dtype=np.float64)
 
-    arrays = _build_concat(forest, time_projection, time_aggregate, times_out)
+    arrays = _build_concat(forest, project, time_aggregate, times_out)
 
     nthreads = _resolve_threads(n_jobs)
     old_nthreads = numba.get_num_threads()
@@ -266,7 +253,7 @@ _CONCAT_DTYPES = {
 }
 
 
-def _build_concat(forest, time_projection, time_aggregate, times_out) -> dict:
+def _build_concat(forest, project, time_aggregate, times_out) -> dict:
     """Flatten every tree into single concatenated arrays for the prange kernel.
 
     ``left``/``right``/``leaf_idx`` are pre-offset to *global* indices (and -1 at
@@ -304,9 +291,9 @@ def _build_concat(forest, time_projection, time_aggregate, times_out) -> dict:
             flat._shap_base = b
 
         leaf_table = flat.leaf_table  # (n_leaves, n_causes, n_times_full)
-        if time_projection is not None:
-            leaf_table = time_projection(leaf_table)
-            b = time_projection(b)
+        if project is not None:
+            leaf_table = project(leaf_table)
+            b = project(b)
         if time_aggregate is not None:
             leaf_table = _reduce_time_axis(leaf_table, time_aggregate, times_out)  # (n_leaves, nc)
             bt = _reduce_time_axis(b, time_aggregate, times_out)  # (n_causes,)
@@ -358,19 +345,3 @@ def _base_value(flat: FlatTree, covers: np.ndarray) -> np.ndarray:
             leaf_idx = flat.leaf_idx_of_node[j]
             base += (covers[j] / root_cover) * flat.leaf_table[leaf_idx]
     return base
-
-
-def _make_time_projection(unique_times: np.ndarray, target_times: np.ndarray):
-    """Project ``(..., n_times_full)`` onto ``target_times`` (right-continuous step)."""
-    idx = prediction_indices(unique_times, target_times)
-    take = np.clip(idx, 0, None)
-    before = idx < 0
-    before_any = bool(before.any())
-
-    def _project(arr):
-        out = arr[..., take]
-        if before_any:
-            out[..., before] = 0.0
-        return out
-
-    return _project

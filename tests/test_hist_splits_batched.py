@@ -1,14 +1,11 @@
-"""Parity and edge-case tests for find_best_split_hist_batched (ε Task 2.2)."""
+"""The across-feature split kernel against the exact choice, and its edge cases."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from comprisk._hist_splits import (
-    find_best_split_hist,
-    find_best_split_hist_batched,
-)
+from tests._hist_search import batched_search, exact_search
 
 
 def _make_inputs(seed: int, n: int = 2000, mtry: int = 6):
@@ -22,171 +19,54 @@ def _make_inputs(seed: int, n: int = 2000, mtry: int = 6):
     return X_binned, t_idx, event, n_bins, n_causes, n_time_bins
 
 
-def _legacy_best(
-    X_binned,
-    t_idx,
-    event,
-    n_bins,
-    n_causes,
-    n_time_bins,
-    min_samples_leaf,
-    splitrule: str,
-    cause: int,
-):
-    """Reference: the per-feature scan of find_best_split_hist, exhaustive path."""
-    mtry = X_binned.shape[1]
-    return find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        np.arange(mtry, dtype=np.int64),
-        n_bins,
-        n_causes,
-        n_time_bins,
-        min_samples_leaf,
-        splitrule=splitrule,
-        cause=cause,
-    )
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("rule,cause", [(0, 1), (1, 1), (1, 2)])
+def test_batched_matches_exact_choice(seed, rule, cause):
+    inputs = _make_inputs(seed)
+    f, b, stat = batched_search(*inputs, 5, rule, cause)
+    f_exact, b_exact, stat_exact = exact_search(*inputs, 5, rule, cause)
+    assert (f, b) == (f_exact, b_exact)
+    assert stat == pytest.approx(stat_exact, rel=1e-8)
 
 
-@pytest.mark.parametrize("seed", list(range(5)))
-@pytest.mark.parametrize(
-    "splitrule_code,splitrule,cause", [(0, "logrankCR", 1), (1, "logrank", 1), (1, "logrank", 2)]
-)
-def test_batched_matches_legacy_exhaustive(
-    seed: int, splitrule_code: int, splitrule: str, cause: int
-) -> None:
-    X_binned, t_idx, event, n_bins, n_causes, n_time_bins = _make_inputs(seed)
-    mtry = X_binned.shape[1]
-    mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
+def test_batched_picks_the_separating_feature():
+    # Feature 1 separates the events (cause 1 at time 0) from the censored rows.
+    X_binned = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.uint8)
+    t_idx = np.array([0, 1, 0, 1], dtype=np.int32)
+    event = np.array([1, 0, 1, 0], dtype=np.int64)
+    f, b, stat = batched_search(X_binned, t_idx, event, 2, 1, 2, 1, 0, 1)
+    assert (f, b) == (1, 0)
+    assert stat > 0.0
 
-    f_leg, b_leg, s_leg = _legacy_best(
-        X_binned,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        min_samples_leaf=5,
-        splitrule=splitrule,
-        cause=cause,
-    )
-    f_new, b_new, s_new = find_best_split_hist_batched(
-        X_binned,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        min_samples_leaf=5,
-        splitrule_code=splitrule_code,
-        cause=cause,
-        candidate_mask=mask,
-    )
-    assert f_new == f_leg, f"feature mismatch seed={seed}: {f_new} vs {f_leg}"
-    assert b_new == b_leg, f"bin mismatch seed={seed}: {b_new} vs {b_leg}"
-    # stat may differ by a tiny amount under fastmath; cap at 1e-8 relative.
-    if s_leg == 0.0:
-        assert s_new == 0.0
-    else:
-        assert abs(s_new - s_leg) / abs(s_leg) < 1e-8, f"stat drift seed={seed}: {s_new} vs {s_leg}"
+
+def test_batched_without_a_second_bin_returns_minus_one():
+    X_binned = np.zeros((4, 2), dtype=np.uint8)
+    t_idx = np.zeros(4, dtype=np.int32)
+    event = np.array([1, 1, 0, 0], dtype=np.int64)
+    assert batched_search(X_binned, t_idx, event, 2, 1, 1, 1, 0, 1) == (-1, 0, 0.0)
 
 
 def test_batched_degenerate_variance_returns_minus_one() -> None:
-    """All events at a single time → no valid split → best_feature_selected = -1."""
+    """All events at a single time → no valid split → feature -1."""
     rng = np.random.default_rng(42)
     n, mtry, n_bins, n_causes, n_time_bins = 200, 4, 16, 2, 20
     X_binned = rng.integers(0, n_bins, size=(n, mtry), dtype=np.uint8)
     event = np.full(n, 1, dtype=np.int64)
     t_idx = np.full(n, 5, dtype=np.int32)  # all at one time → variance is 0
-    mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
-
-    f, _b, s = find_best_split_hist_batched(
-        X_binned,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        min_samples_leaf=5,
-        splitrule_code=0,
-        cause=1,
-        candidate_mask=mask,
-    )
+    f, _b, s = batched_search(X_binned, t_idx, event, n_bins, n_causes, n_time_bins, 5, 0, 1)
     assert f == -1, f"expected -1 (no valid split); got {f}"
     assert np.isfinite(s), f"stat must be finite even when no split found; got {s}"
 
 
 def test_batched_all_false_mask_returns_minus_one() -> None:
-    X_binned, t_idx, event, n_bins, n_causes, n_time_bins = _make_inputs(7)
-    mtry = X_binned.shape[1]
-    mask = np.zeros((mtry, n_bins - 1), dtype=np.bool_)
-    f, _, _ = find_best_split_hist_batched(
-        X_binned,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        min_samples_leaf=5,
-        splitrule_code=0,
-        cause=1,
-        candidate_mask=mask,
-    )
-    assert f == -1
+    inputs = _make_inputs(7)
+    mask = np.zeros((inputs[0].shape[1], inputs[3] - 1), dtype=np.bool_)
+    assert batched_search(*inputs, 5, 0, 1, mask)[0] == -1
 
 
-def test_find_best_split_hist_use_batched_matches_legacy() -> None:
-    """Full-path dispatcher: use_batched=True should agree with use_batched=False on the same inputs."""
-
-    rng = np.random.default_rng(3)
-    n, p = 1500, 8
-    n_bins = 32
-    n_causes = 2
-    n_time_bins = 40
-    X_binned = rng.integers(0, n_bins, size=(n, p), dtype=np.uint8)
-    t_idx = rng.integers(0, n_time_bins, size=n, dtype=np.int32)
-    event = rng.integers(0, 3, size=n, dtype=np.int64)
-    selected = np.arange(p, dtype=np.int64)
-
-    f_leg, b_leg, s_leg = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        selected,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        5,
-        splitrule="logrankCR",
-        cause=1,
-        nsplit=0,
-        rng=None,
-        use_batched=False,
-    )
-    f_new, b_new, s_new = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        selected,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        5,
-        splitrule="logrankCR",
-        cause=1,
-        nsplit=0,
-        rng=None,
-        use_batched=True,
-    )
-    assert f_new == f_leg
-    assert b_new == b_leg
-    assert abs(s_new - s_leg) / max(abs(s_leg), 1e-12) < 1e-8
-
-
-@pytest.mark.parametrize("use_batched", [False, True])
-@pytest.mark.parametrize("splitrule", ["logrankCR", "logrank"])
-def test_min_samples_leaf_counts_subjects_censored_before_first_grid_time(use_batched, splitrule):
+@pytest.mark.parametrize("search", [batched_search, exact_search])
+@pytest.mark.parametrize("rule", [0, 1])
+def test_min_samples_leaf_counts_subjects_censored_before_first_grid_time(search, rule):
     """A subject censored before the first grid time (t_idx = -1) is at risk
     nowhere but is still in the node, so it counts toward min_samples_leaf on
     the side it falls. Bin 0: three such subjects and one early event. Bin 1:
@@ -194,18 +74,6 @@ def test_min_samples_leaf_counts_subjects_censored_before_first_grid_time(use_ba
     X_binned = np.array([[0]] * 4 + [[1]] * 4, dtype=np.uint8)
     t_idx = np.array([-1, -1, -1, 0, 1, 1, 1, 1], dtype=np.int32)
     event = np.array([0, 0, 0, 1, 1, 1, 1, 1], dtype=np.int64)
-    f, b, s = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        np.array([0], dtype=np.int64),
-        2,
-        1,
-        2,
-        4,
-        splitrule=splitrule,
-        cause=1,
-        use_batched=use_batched,
-    )
+    f, b, s = search(X_binned, t_idx, event, 2, 1, 2, 4, rule, 1)
     assert (f, b) == (0, 0)
     assert s > 0.0

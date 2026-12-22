@@ -22,7 +22,7 @@ remains on the standard parent at-risk count ``nP(m) >= 2``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 
 import numpy as np
@@ -42,6 +42,7 @@ class _TimeBinning:
     n_times: int  # number of unique times
     n_total: np.ndarray  # samples per bin, shape (n_times,)
     d_any: np.ndarray  # any-event count per bin, shape (n_times,)
+    risk_sets: dict = field(default_factory=dict)  # _risk_set's results
 
 
 def bin_times(time: np.ndarray, event: np.ndarray) -> _TimeBinning:
@@ -59,84 +60,59 @@ def bin_times(time: np.ndarray, event: np.ndarray) -> _TimeBinning:
     return _TimeBinning(order, event_sorted, inverse, n_times, n_total, d_any)
 
 
-def _logrank_parts_lau(
-    tb: _TimeBinning, left_mask: np.ndarray, cause: int
+def _risk_set(tb: _TimeBinning, cause: int, lau: bool):
+    """``(d, at_risk, valid, denominator)`` of ``cause`` in the whole node: its
+    events and at-risk counts per time, the times that have a variance, and the
+    denominator of their variance terms. Kept for the node's other cuts."""
+    found = tb.risk_sets.get((cause, lau))
+    if found is None:
+        is_cause = (tb.event_sorted == cause).astype(np.float64)
+        d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
+        at_risk = reverse_cumsum(tb.n_total)
+        valid = at_risk >= 2  # every time bin has a subject, so at_risk >= 1
+        if lau:
+            at_risk = at_risk + _strictly_before(tb.d_any - d)
+        ar = at_risk[valid]
+        found = tb.risk_sets[cause, lau] = d, at_risk, valid, ar**2 * (ar - 1)
+    return found
+
+
+def _strictly_before(counts: np.ndarray) -> np.ndarray:
+    return np.cumsum(counts) - counts
+
+
+def _logrank_parts(
+    tb: _TimeBinning, left_mask: np.ndarray, cause: int, *, lau: bool
 ) -> tuple[float, float, float]:
     """Cause-specific log-rank numerator, variance and the numerator terms'
-    absolute sum, with the Lau-inclusive risk set (competing events stay at
-    risk), as rfSRC ``logrankCR``. The variance is guarded on standard ``nP >= 2``."""
+    absolute sum. The numerator is a sum of observed-minus-expected counts: its
+    rounding error is bounded relative to the third value, not to itself.
+
+    ``lau`` keeps competing events in the risk set, as rfSRC ``logrankCR``;
+    otherwise the risk set is the standard one, as rfSRC ``logrank``. Both
+    guard the variance on the standard ``nP >= 2``."""
     if left_mask.all() or (~left_mask).all():
         return 0.0, 0.0, 0.0
 
+    d, at_risk, valid, denominator = _risk_set(tb, cause, lau)
     left_sorted = left_mask[tb.order].astype(np.float64)
-    is_cause = (tb.event_sorted == cause).astype(np.float64)
-    is_any_event = (tb.event_sorted > 0).astype(np.float64)
 
-    d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
-    d_left = np.bincount(tb.inverse, weights=is_cause * left_sorted, minlength=tb.n_times)
-    d_any_left = np.bincount(tb.inverse, weights=is_any_event * left_sorted, minlength=tb.n_times)
-    n_left = np.bincount(tb.inverse, weights=left_sorted, minlength=tb.n_times)
+    def left_count(rows):
+        return np.bincount(tb.inverse, weights=rows * left_sorted, minlength=tb.n_times)
 
-    at_risk = reverse_cumsum(tb.n_total)
-    at_risk_left = reverse_cumsum(n_left)
+    d_left = left_count(tb.event_sorted == cause)
+    at_risk_left = reverse_cumsum(left_count(1.0))
+    if lau:  # competing-cause events stay at risk after their time
+        d_any_left = left_count(tb.event_sorted > 0)
+        at_risk_left = at_risk_left + _strictly_before(d_any_left - d_left)
 
-    # Lau-inclusive at-risk: add back competing-cause events that happened
-    # strictly before time m.  cumsum(x) - x gives the strict-prefix sum.
-    other = tb.d_any - d
-    other_left = d_any_left - d_left
-    at_risk_inc = at_risk + (np.cumsum(other) - other)
-    at_risk_left_inc = at_risk_left + (np.cumsum(other_left) - other_left)
-
-    # Every time bin has at least one observed subject, so at-risk >= 1.
-    expected = d * at_risk_left_inc / at_risk_inc
+    expected = d * at_risk_left / at_risk
     numerator = float((d_left - expected).sum())
     magnitude = float((d_left + expected).sum())
 
-    valid = at_risk >= 2
-    d_v = d[valid]
-    arinc_v = at_risk_inc[valid]
-    arlinc_v = at_risk_left_inc[valid]
-    variance = (
-        d_v * arlinc_v * (arinc_v - arlinc_v) * (arinc_v - d_v) / (arinc_v**2 * (arinc_v - 1))
-    )
+    d, ar, arl = d[valid], at_risk[valid], at_risk_left[valid]
+    variance = d * arl * (ar - arl) * (ar - d) / denominator
     return numerator, float(variance.sum()), magnitude
-
-
-def _logrank_parts_std(
-    tb: _TimeBinning, left_mask: np.ndarray, cause: int
-) -> tuple[float, float, float]:
-    """Cause-specific log-rank numerator, variance and the numerator terms'
-    absolute sum, with the standard risk set, as rfSRC ``logrank``.
-
-    The numerator is a sum of observed-minus-expected counts. Its rounding
-    error is bounded relative to the third value, not relative to itself.
-    """
-    if left_mask.all() or (~left_mask).all():
-        return 0.0, 0.0, 0.0
-
-    left_sorted = left_mask[tb.order].astype(np.float64)
-    is_cause = (tb.event_sorted == cause).astype(np.float64)
-
-    d = np.bincount(tb.inverse, weights=is_cause, minlength=tb.n_times)
-    d_left = np.bincount(tb.inverse, weights=is_cause * left_sorted, minlength=tb.n_times)
-    n_left = np.bincount(tb.inverse, weights=left_sorted, minlength=tb.n_times)
-
-    at_risk = reverse_cumsum(tb.n_total)
-    at_risk_left = reverse_cumsum(n_left)
-
-    expected = d * at_risk_left / at_risk  # at_risk >= 1 by construction of time bins
-    numerator = float((d_left - expected).sum())
-    magnitude = float((d_left + expected).sum())
-
-    valid = at_risk >= 2
-    d_v = d[valid]
-    ar_v = at_risk[valid]
-    arl_v = at_risk_left[valid]
-
-    variance = d_v * arl_v * (ar_v - arl_v) * (ar_v - d_v) / (ar_v**2 * (ar_v - 1))
-    variance_sum = float(variance.sum())
-
-    return numerator, variance_sum, magnitude
 
 
 def _sum_sorted(parts: list[float]) -> float:
@@ -146,6 +122,17 @@ def _sum_sorted(parts: list[float]) -> float:
     for v in sorted(parts):
         total += v
     return total
+
+
+def _split_weights(weights, cause: int, n_causes: int) -> np.ndarray:
+    """``weights``, or without them the vector with one nonzero entry, at
+    ``cause``: both choose splits by the same exact rule."""
+    if weights is None:
+        weights = np.zeros(n_causes)
+        weights[cause - 1] = 1.0
+    elif len(weights) != n_causes:
+        raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
+    return np.asarray(weights, dtype=np.float64)
 
 
 def cause_specific_log_rank_statistic(
@@ -162,14 +149,9 @@ def cause_specific_log_rank_statistic(
         return 0.0
     if weights is None:
         n_causes = max(int(tb.event_sorted.max(initial=0)), cause)
-        weights = np.zeros(n_causes)
-        weights[cause - 1] = 1.0
     elif n_causes is None:
         raise ValueError("n_causes is required when weights is given")
-    if len(weights) != n_causes:
-        raise ValueError(f"len(weights)={len(weights)} must equal n_causes={n_causes}")
-    weights = np.asarray(weights, dtype=np.float64)
-    exact = _exact_weighted_log_rank(tb, left_mask, weights)
+    exact = _exact_weighted_log_rank(tb, left_mask, _split_weights(weights, cause, n_causes))
     return 0.0 if exact is None else float(exact)
 
 
@@ -183,14 +165,13 @@ def _weighted_log_rank(
     when its numerator is certainly not zero, and None when only
     `_exact_weighted_log_rank` can tell.
     """
-    eps = np.finfo(np.float64).eps
     # A cause with no variance contributes no contrast. An arbitrarily
     # large weight on it must not erase the other causes on scaling.
     parts = []
     for k, weight in enumerate(weights, start=1):
         if weight == 0:
             continue
-        num, var, magnitude = _logrank_parts_std(tb, left_mask, cause=k)
+        num, var, magnitude = _logrank_parts(tb, left_mask, k, lau=False)
         if var > 0:
             parts.append((float(weight), num, var, magnitude))
     if not parts:
@@ -208,17 +189,9 @@ def _weighted_log_rank(
     terms = weight * num
     num_sum = _sum_sorted(terms.tolist())
     var_sum = _sum_sorted((weight * weight * var).tolist())
-    # Rounding bounds: n operations per numerator term, relative for sums of
-    # positive terms. Twice the usual unit roundoff, to stay conservative.
-    n = tb.n_times + len(parts) + 16
-    num_err = n * eps * float(np.sum(np.abs(weight) * magnitude))
-    var_rel = n * eps
-    nonzero = True if abs(num_sum) > num_err else None
-    low = max(abs(num_sum) - num_err, 0.0)
-    high = abs(num_sum) + num_err
-    lo = low * low / (var_sum * (1 + var_rel))
-    hi = high * high / (var_sum * (1 - var_rel))
-    return float(num_sum * num_sum / var_sum), lo, hi, nonzero
+    magnitude = float(np.sum(np.abs(weight) * magnitude))
+    stat, lo, hi, nonzero = stat_bounds(num_sum, var_sum, magnitude, tb.n_times + len(parts))
+    return float(stat), float(lo), float(hi), True if nonzero else None
 
 
 def _exact_weighted_log_rank(tb: _TimeBinning, left_mask: np.ndarray, weights) -> Fraction | None:
@@ -240,7 +213,7 @@ def _composite_bounds(
     """``(stat, lo, hi, nonzero)`` of the composite statistic, as `_weighted_log_rank`."""
     if left_mask.all() or (~left_mask).all():
         return 0.0, 0.0, 0.0, False
-    parts = [_logrank_parts_lau(tb, left_mask, cause=k) for k in range(1, n_causes + 1)]
+    parts = [_logrank_parts(tb, left_mask, k, lau=True) for k in range(1, n_causes + 1)]
     var_sum = _sum_sorted([var for _, var, _ in parts])
     if var_sum <= 0.0:  # each variance term is >= 0, so the exact variance is 0
         return 0.0, 0.0, 0.0, False
@@ -314,14 +287,7 @@ def find_best_split(
     n_samples, n_features = X.shape
     tb = bin_times(time, event)
     if splitrule == "logrank":
-        # A single cause is the weight vector with one nonzero entry, so
-        # cause=k and that vector choose by the same exact rule.
-        if cause_weights is None:
-            cause_weights = np.zeros(n_causes)
-            cause_weights[cause - 1] = 1.0
-        elif len(cause_weights) != n_causes:
-            raise ValueError(f"len(weights)={len(cause_weights)} must equal n_causes={n_causes}")
-        weights = np.asarray(cause_weights, dtype=np.float64)
+        weights = _split_weights(cause_weights, cause, n_causes)
 
         def bounds(left_mask):
             return _weighted_log_rank(tb, left_mask, weights)

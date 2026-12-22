@@ -229,7 +229,7 @@ def _forest_past_16_bit_grid():
     event = np.where(rng.random(n) < 0.5, 1, 2)
     x = rng.random((n, 1))
     forest = comprisk.CompetingRiskForest(
-        n_estimators=2, max_depth=1, min_samples_leaf=30_000, n_jobs=1, random_state=0,
+        n_estimators=2, max_depth=1, min_samples_leaf=300, sampsize=700, n_jobs=1, random_state=0,
         max_features=1, equivalence="rfsrc", split_ntime=None,
     ).fit(x, time, event)  # fmt: skip
     assert len(forest.time_grid_) == n
@@ -252,7 +252,6 @@ def test_rfsrc_forest_with_more_than_65536_event_times_predicts() -> None:
     assert np.isfinite(forest.oob_score())
 
 
-@pytest.mark.slow
 def test_rfsrc_forest_with_more_than_65536_event_times_integrates_risk() -> None:
     forest, x = _forest_past_16_bit_grid()
     risk = forest.predict_risk(x[:3])

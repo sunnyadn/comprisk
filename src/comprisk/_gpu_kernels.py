@@ -13,7 +13,7 @@ import numpy as np
 from numba import njit
 
 from comprisk._estimators import _exhausted_by_one_cause, _finish_cif
-from comprisk._split_decision import resolve_histogram_split
+from comprisk._hist_splits import resolve_histogram_split
 
 # Device-helper buffer caps mirrored as module-level Python constants.
 # Bounds checked at launch time inside ``best_split_kernel_per_node``;
@@ -44,7 +44,7 @@ extern "C" __global__ void histogram_kernel_per_level(
     unsigned int* __restrict__ event_hist_out,    // (N_nodes, mtry, n_bins, n_causes, n_time_bins)
     unsigned int* __restrict__ n_at_out,          // (N_nodes, mtry, n_bins, n_time_bins)
     unsigned int* __restrict__ n_bin_out,         // (N_nodes, mtry, n_bins) every sample
-    int n_bins, int n_causes, int n_time_bins, int mtry, int N_total)
+    int n_bins, int n_causes, int n_time_bins, int mtry)
 {
     // grid: (N_nodes, mtry, 1); block: (THREADS, 1, 1)
     const int node = blockIdx.x;
@@ -99,7 +99,6 @@ def histogram_kernel_per_level(
     must pre-zero event_hist_out, n_at_out and n_bin_out.
     """
     N_nodes = node_starts.shape[0]
-    N_total = X_binned.shape[0]
     threads_per_block = 256
     grid = (N_nodes, mtry, 1)
     block = (threads_per_block, 1, 1)
@@ -121,7 +120,6 @@ def histogram_kernel_per_level(
             np.int32(n_causes),
             np.int32(n_time_bins),
             np.int32(mtry),
-            np.int32(N_total),
         ),
     )
 
@@ -129,9 +127,8 @@ def histogram_kernel_per_level(
 _BEST_SPLIT_V2_SRC = r"""
 // best_split_kernel_per_node_v2: running prefix-sum scan.
 //
-// Replaces v1's per-(feat, b_cut) recomputation of the full reverse cumsum
-// (O(B^2 * K * T) per node) with a serial-in-b, parallel-in-t scan that
-// advances running prefix sums once per cut point (O(B * K * T) per node).
+// A serial-in-b, parallel-in-t scan: running prefix sums advance once per cut
+// point (O(B * K * T) per node).
 //
 // Block layout:
 //   grid  = (N_nodes, mtry, 1)
@@ -151,9 +148,6 @@ _BEST_SPLIT_V2_SRC = r"""
 #define MAX_CAUSES 8
 #define MAX_TIME_BINS 256
 
-// Sum parts[0], parts[stride], ... (n of them) in ascending order, as the CPU
-// _sum_sorted does: a sum over causes taken in cause-number order changes in
-// its last bits when the causes are renumbered, which flips exact ties.
 // Bounds on the exact statistic for var > 0, as _split_decision.stat_bounds.
 __device__ void stat_bounds(double num, double var, double magnitude, int n_terms,
                             double* stat, double* lo, double* hi, int* nonzero) {
@@ -169,6 +163,9 @@ __device__ void stat_bounds(double num, double var, double magnitude, int n_term
     *nonzero = a > err ? 1 : 0;
 }
 
+// Sum parts[0], parts[stride], ... (n of them) in ascending order, as the CPU
+// _sum_sorted does: a sum over causes taken in cause-number order changes in
+// its last bits when the causes are renumbered, which flips exact ties.
 __device__ double sum_sorted_strided(const double* parts, int n, int stride) {
     double v[MAX_CAUSES];
     for (int i = 0; i < n; i++) {
@@ -353,8 +350,8 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
 
         n_left = s_scalars[0];
 
-        // (ii) cand_mask + min-samples gate. cand_mask is the SAME mechanism
-        // as v1: prefix sums advance regardless, mask only gates evaluation.
+        // (ii) cand_mask + min-samples gate: prefix sums advance regardless,
+        // the mask only gates evaluation.
         bool eligible = cand_mask[((long long)node * mtry + feat) * B_minus_1 + b];
         int n_right = n_total - n_left;
         if (n_left < min_samples_leaf || n_right < min_samples_leaf) eligible = false;
@@ -509,9 +506,6 @@ def best_split_kernel_per_node(
     n_at,  # cupy (N_nodes, mtry, n_bins, n_time_bins) uint32
     n_bin,  # cupy (N_nodes, mtry, n_bins) uint32: every sample per bin
     cand_mask,  # cupy (N_nodes, mtry, n_bins-1) bool
-    out_feat,  # cupy (N_nodes,) int32
-    out_bin,  # cupy (N_nodes,) int32
-    out_stat,  # cupy (N_nodes,) float64
     *,
     n_bins: int,
     n_causes: int,
@@ -521,9 +515,9 @@ def best_split_kernel_per_node(
     splitrule_code: int,
     cause: int,
 ):
-    """Per-node best (feature, bin) under the logrankCR/logrank statistic,
-    chosen by the exact rule of ``_split_decision``: the scan kernel bounds
-    each feature's best cut, the host settles undecided nodes exactly."""
+    """NumPy arrays ``(feature, bin, stat)``, one entry per node (feature -1:
+    no split), chosen by the exact rule of ``_split_decision``: the scan kernel
+    bounds each feature's best cut, the host settles undecided nodes exactly."""
     import cupy as cp
 
     if n_causes > MAX_GPU_CAUSES:
@@ -600,16 +594,13 @@ def best_split_kernel_per_node(
             cp.asnumpy(cand_mask[i, rows]),
         )
 
-    feat, bins, stat = _choose_splits(
+    return _choose_splits(
         *(cp.asnumpy(a) for a in (pf_bin, pf_stat, pf_lo, pf_hi, pf_nz, pf_ohi)),
         fetch,
         min_samples_leaf,
         splitrule_code,
         cause,
     )
-    out_feat[:] = cp.asarray(feat)
-    out_bin[:] = cp.asarray(bins)
-    out_stat[:] = cp.asarray(stat)
 
 
 def _choose_splits(
@@ -1248,17 +1239,11 @@ def build_flat_tree_gpu(
             mtry=mtry,
         )
 
-        out_feat_d = cp.full((N_active,), -1, dtype=cp.int32)
-        out_bin_d = cp.full((N_active,), -1, dtype=cp.int32)
-        out_stat_d = cp.full((N_active,), -np.inf, dtype=cp.float64)
-        best_split_kernel_per_node(
+        best_feat, best_bin, _ = best_split_kernel_per_node(
             ehist,
             nat,
             nbin,
             cand_mask_d,
-            out_feat_d,
-            out_bin_d,
-            out_stat_d,
             n_bins=n_bins,
             n_causes=n_causes,
             n_time_bins=n_time_bins_split,
@@ -1267,9 +1252,6 @@ def build_flat_tree_gpu(
             splitrule_code=splitrule_code,
             cause=cause,
         )
-        # cp.asnumpy implicitly syncs on the default stream — no explicit deviceSync needed.
-        out_feat_h = cp.asnumpy(out_feat_d)
-        out_bin_h = cp.asnumpy(out_bin_d)
 
         # Pre-pass: classify each splittable into success-vs-fail + apply the
         # n_nodes_used overflow gate up front so we know exactly which nodes
@@ -1279,8 +1261,8 @@ def build_flat_tree_gpu(
         # Each task is a tuple (node_idx, start, end, depth, actual_feat, bin_idx)
         partition_tasks = []
         for i, (node_idx, start, end, depth) in enumerate(splittable):
-            f_sel = int(out_feat_h[i])
-            bin_idx = int(out_bin_h[i])
+            f_sel = int(best_feat[i])
+            bin_idx = int(best_bin[i])
             if f_sel < 0 or len(partition_tasks) >= slots_left:
                 mid_leaf_batch.append((start, end, n_leaves_used))
                 out_features[node_idx] = -1

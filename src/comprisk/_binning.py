@@ -85,8 +85,8 @@ def apply_bins(X: np.ndarray, edges: list[np.ndarray]) -> np.ndarray:
     The indices are uint8 when every feature has at most 256 bins, and int32
     otherwise (:func:`value_edges`).
 
-    ``bin_idx = searchsorted(edges[j], X[:, j], side="right")`` clipped
-    into ``[0, n_bins - 1]`` where ``n_bins = len(edges[j]) + 1``.
+    ``bin_idx = searchsorted(edges[j], X[:, j], side="right")``, from 0 to
+    ``len(edges[j])``.
     """
     X = np.asarray(X, dtype=np.float64)
     if X.ndim != 2:
@@ -97,7 +97,5 @@ def apply_bins(X: np.ndarray, edges: list[np.ndarray]) -> np.ndarray:
     wide = any(len(e) + 1 > 256 for e in edges)
     out = np.zeros((n, p), dtype=np.int32 if wide else np.uint8)
     for j, e in enumerate(edges):
-        n_bins = len(e) + 1
-        idx = np.searchsorted(e, X[:, j], side="right")
-        out[:, j] = np.clip(idx, 0, n_bins - 1)
+        out[:, j] = np.searchsorted(e, X[:, j], side="right")
     return out

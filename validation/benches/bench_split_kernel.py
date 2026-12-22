@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from comprisk._hist_splits import _node_histograms, _scan_feature, find_best_split_hist
+from comprisk._hist_splits import _node_histograms, find_best_split_hist_batched
 
 
 def _make_node_inputs(n: int, p: int, seed: int, n_bins: int, n_time_bins: int):
@@ -21,8 +21,7 @@ def _make_node_inputs(n: int, p: int, seed: int, n_bins: int, n_time_bins: int):
     X_binned = rng.integers(0, n_bins, size=(n, p), dtype=np.uint8)
     t_idx = rng.integers(0, n_time_bins, size=n, dtype=np.int32)
     event = rng.integers(0, 3, size=n, dtype=np.int64)
-    selected = np.arange(p, dtype=np.int64)
-    return X_binned, t_idx, event, selected
+    return X_binned, t_idx, event
 
 
 def _time_fn(fn, reps: int = 5) -> tuple[float, float]:
@@ -41,43 +40,27 @@ def main() -> None:
     n_time_bins = 200
     mtry = 8
 
+    mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
+
+    def search(X_binned, t_idx, event):
+        return find_best_split_hist_batched(
+            X_binned, t_idx, event, n_bins, n_causes, n_time_bins, 3, 0, 1, mask
+        )
+
+    def histograms(X_binned, t_idx, event):
+        return _node_histograms(X_binned, t_idx, event, n_bins, n_causes, n_time_bins)
+
     # warm numba
-    X_binned, t_idx, event, sel = _make_node_inputs(1000, mtry, 0, n_bins, n_time_bins)
-    bin_sub = np.ascontiguousarray(X_binned[:, sel])
-    event_hist, at_risk, n_bin = _node_histograms(
-        bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
-    )
-    mask = np.ones(n_bins - 1, dtype=np.bool_)
-    _scan_feature(event_hist[0], at_risk[0], n_bin[0], 3, mask, 0, 1)
-    _ = find_best_split_hist(X_binned, t_idx, event, sel, n_bins, n_causes, n_time_bins, 3)
+    inputs = _make_node_inputs(1000, mtry, 0, n_bins, n_time_bins)
+    histograms(*inputs)
+    search(*inputs)
 
     rows = []
     for n in (5_000, 20_000):
-        X_binned, t_idx, event, sel = _make_node_inputs(n, mtry, 1, n_bins, n_time_bins)
-        bin_sub = np.ascontiguousarray(X_binned[:, sel])
-
-        med_hist, min_hist = _time_fn(
-            lambda bin_sub=bin_sub, t_idx=t_idx, event=event: _node_histograms(
-                bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
-            ),
-            reps=5,
-        )
-        event_hist, at_risk, n_bin = _node_histograms(
-            bin_sub, t_idx, event, n_bins, n_causes, n_time_bins
-        )
-        med_split, min_split = _time_fn(
-            lambda event_hist=event_hist, at_risk=at_risk, n_bin=n_bin: [
-                _scan_feature(event_hist[f], at_risk[f], n_bin[f], 3, mask, 0, 1)
-                for f in range(mtry)
-            ],
-            reps=5,
-        )
-        med_end, min_end = _time_fn(
-            lambda X_binned=X_binned, t_idx=t_idx, event=event, sel=sel: find_best_split_hist(
-                X_binned, t_idx, event, sel, n_bins, n_causes, n_time_bins, 3
-            ),
-            reps=5,
-        )
+        inputs = _make_node_inputs(n, mtry, 1, n_bins, n_time_bins)
+        med_hist, min_hist = _time_fn(lambda inputs=inputs: histograms(*inputs))
+        med_end, min_end = _time_fn(lambda inputs=inputs: search(*inputs))
+        med_split, min_split = med_end - med_hist, min_end - min_hist
         rows.append(
             dict(
                 n=n,
@@ -100,7 +83,7 @@ def main() -> None:
             f"Setup: p={mtry}, n_bins={n_bins}, n_causes={n_causes}, n_time_bins={n_time_bins}.\n\n"
         )
         f.write(
-            "| n | _node_histograms (ms) | _scan_feature x mtry (ms) | find_best_split_hist (ms) | hist % | split % |\n"
+            "| n | _node_histograms (ms) | rest of the search (ms) | find_best_split_hist_batched (ms) | hist % | split % |\n"
         )
         f.write("|---|---|---|---|---|---|\n")
         for r in rows:

@@ -1,21 +1,18 @@
-"""Histogram split search kernels and wrapper for default-mode trees.
-
-The jitted kernels:
+"""Histogram split search kernels for default-mode trees.
 
 - ``_node_histograms`` accumulates per-feature per-bin per-cause histograms
   of event counts and a stratified at-risk array over the node's samples.
-- ``_feature_candidates`` and ``_scan_feature`` score one feature's cuts
+- ``find_best_split_hist_batched`` scores every cut of every feature
   (composite log-rank or cause-specific log-rank) with bounds on the exact
-  statistic; ``find_best_split_hist_batched`` does every feature at once.
-
-Every search chooses by the exact rule of ``_split_decision``.
+  statistic, and chooses by the exact rule of ``_split_decision``.
+- ``resolve_histogram_split`` settles exactly the nodes that the bounds
+  cannot, with the candidates of ``_feature_candidates``. The GPU kernels
+  use it too.
 
 Composite log-rank matches the reference-mode formula in ``_splits.py``:
 pooled standardized across causes (``(Σ_k num_k)^2 / Σ_k var_k``) with
 Lau-inclusive at-risk (subjects who had a competing-cause event stay in
 the cause-k risk set).
-
-``find_best_split_hist`` is the Python entry point used by the tree builder.
 """
 
 from __future__ import annotations
@@ -23,7 +20,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, objmode
 
-from comprisk._split_decision import resolve_histogram_split, stat_bounds
+from comprisk._split_decision import exact_statistic, select, side_key, stat_bounds
 
 
 @njit(cache=True, nogil=True)
@@ -60,6 +57,8 @@ def _node_histograms(
     at_risk = np.zeros((k, n_bins, n_time_bins), dtype=np.uint32)
     for f in range(k):
         for b in range(n_bins):
+            if n_bin[f, b] == 0:
+                continue
             running = np.uint32(0)
             for t in range(n_time_bins - 1, -1, -1):
                 running += n_at[f, b, t]
@@ -117,9 +116,10 @@ def _feature_candidates(
     for b in range(n_bins - 1):
         # Running prefix sums advance whether or not this boundary is a
         # candidate, since later boundaries depend on them.
-        n_left_running += samples_per_bin[b]
-        at_risk_left += at_risk_hist[b]
-        d_k_left += event_hist[b]
+        if samples_per_bin[b] > 0:
+            n_left_running += samples_per_bin[b]
+            at_risk_left += at_risk_hist[b]
+            d_k_left += event_hist[b]
 
         if not candidate_mask[b]:
             continue
@@ -194,36 +194,6 @@ def _feature_candidates(
 
 
 @njit(cache=True, nogil=True)
-def _scan_feature(
-    event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask, rule, cause
-):
-    """Floating-point best cut of one feature: ``(bin, stat, lo, hi, nonzero,
-    others_hi)``, where ``others_hi`` bounds every other cut. ``bin`` is -1
-    when no cut has a positive statistic."""
-    bins, stat, lo, hi, nz = _feature_candidates(
-        event_hist,
-        at_risk_hist,
-        samples_per_bin,
-        min_samples_leaf,
-        candidate_mask,
-        rule,
-        cause,
-    )
-    best = -1
-    others_hi = 0.0
-    for i in range(len(bins)):
-        if stat[i] > (stat[best] if best >= 0 else 0.0):
-            if best >= 0 and hi[best] > others_hi:
-                others_hi = hi[best]
-            best = i
-        elif hi[i] > others_hi:
-            others_hi = hi[i]
-    if best < 0:
-        return -1, 0.0, 0.0, 0.0, False, others_hi
-    return bins[best], stat[best], lo[best], hi[best], nz[best], others_hi
-
-
-@njit(cache=True, nogil=True)
 def _sum_sorted(parts: np.ndarray, n: int) -> float:
     """Sum ``parts[:n]`` in ascending order, sorting in place.
 
@@ -278,34 +248,11 @@ def _one_statistic(
     n_causes = event_hist.shape[2]
     cause_idx = cause - 1
     d_total = event_hist[0].sum(axis=0)  # [cause, time], the same for every feature
-    a_total = at_risk[0].sum(axis=0)
-    n_t = 0
-    for t in range(d_total.shape[1]):
-        hit = d_total[cause_idx, t] > 0
-        if rule == 0:
-            hit = d_total[:, t].sum() > 0
-        if hit:
-            n_t += 1
-    times = np.empty(n_t, dtype=np.int64)
-    j = 0
-    for t in range(d_total.shape[1]):
-        hit = d_total[cause_idx, t] > 0
-        if rule == 0:
-            hit = d_total[:, t].sum() > 0
-        if hit:
-            times[j] = t
-            j += 1
-    width = n_t * (1 + (n_causes if rule == 0 else 1))
+    d_rule = d_total.sum(axis=0) if rule == 0 else d_total[cause_idx]
+    times = np.flatnonzero(d_rule)
+    width = len(times) * (1 + (n_causes if rule == 0 else 1))
     total = np.empty(width, dtype=np.int64)
-    j = 0
-    for t in times:
-        total[j] = a_total[t]
-        j += 1
-        for k in range(n_causes):
-            if rule == 1 and k != cause_idx:
-                continue
-            total[j] = d_total[k, t]
-            j += 1
+    _left_counts(at_risk, event_hist, 0, event_hist.shape[1] - 1, times, rule, cause_idx, total)
     first = -1
     nonzero = False
     ref = np.empty(width, dtype=np.int64)
@@ -355,32 +302,11 @@ def find_best_split_hist_batched(
     """
     n_node, mtry = X_binned.shape
 
-    # Histograms across all mtry features in a single sample pass.
-    event_hist = np.zeros((mtry, n_bins, n_causes, n_time_bins), dtype=np.uint32)
-    n_at = np.zeros((mtry, n_bins, n_time_bins), dtype=np.uint32)
-    n_bin = np.zeros((mtry, n_bins), dtype=np.uint32)  # see _node_histograms
-    for i in range(n_node):
-        for f in range(mtry):
-            n_bin[f, X_binned[i, f]] += 1
-        t = t_idx[i]
-        if t < 0:  # censored before the first grid time: never at risk
-            continue
-        e = event[i]
-        for f in range(mtry):
-            b = X_binned[i, f]
-            n_at[f, b, t] += 1
-            if e > 0:
-                event_hist[f, b, e - 1, t] += 1
+    event_hist, at_risk, n_bin = _node_histograms(
+        X_binned, t_idx, event, n_bins, n_causes, n_time_bins
+    )
 
-    at_risk = np.zeros((mtry, n_bins, n_time_bins), dtype=np.uint32)
-    for f in range(mtry):
-        for b in range(n_bins):
-            running = np.uint32(0)
-            for t in range(n_time_bins - 1, -1, -1):
-                running += n_at[f, b, t]
-                at_risk[f, b, t] = running
-
-    # Running left-side accumulators, reallocated per feature.
+    # Running left-side accumulators, reset per feature.
     at_risk_left = np.zeros(n_time_bins, dtype=np.float64)
     d_k_left = np.zeros((n_causes, n_time_bins), dtype=np.float64)
     d_any_left = np.zeros(n_time_bins, dtype=np.float64)
@@ -421,20 +347,15 @@ def find_best_split_hist_batched(
 
         at_risk_left.fill(0.0)
         d_k_left.fill(0.0)
-        # d_any_left is overwritten every inner-loop iteration (per-bin, per-t)
-        # before use, so a per-feature fill would be dead.
         samples_per_bin = n_bin[f]
         n_left_running = 0
         last_n_left = -1
 
         for b in range(n_bins - 1):
-            n_left_running += samples_per_bin[b]
-            at_risk_left += at_risk[f, b]
-            d_k_left += event_hist[f, b]
-            for t in range(n_time_bins):
-                d_any_left[t] = 0.0
-                for k in range(n_causes):
-                    d_any_left[t] += d_k_left[k, t]
+            if samples_per_bin[b] > 0:
+                n_left_running += samples_per_bin[b]
+                at_risk_left += at_risk[f, b]
+                d_k_left += event_hist[f, b]
 
             if not candidate_mask[f, b]:
                 continue
@@ -447,6 +368,10 @@ def find_best_split_hist_batched(
             last_n_left = n_left_running
 
             if splitrule_code == 0:
+                for t in range(n_time_bins):
+                    d_any_left[t] = 0.0
+                    for k in range(n_causes):
+                        d_any_left[t] += d_k_left[k, t]
                 for q in range(n_causes):
                     cumsum = 0.0
                     for t in range(n_time_bins):
@@ -557,6 +482,67 @@ def find_best_split_hist_batched(
     )
 
 
+def resolve_histogram_split(
+    event_hist, at_risk, n_bin, cand_mask, min_samples_leaf, rule, cause, features=None
+):
+    """Exact ``(feature, bin, stat)`` from a node's histograms (``at_risk`` reverse
+    cumulative over time), or ``(-1, 0, 0.0)``. ``features`` lists the rows that
+    can still win, in scan order."""
+    event_hist = np.asarray(event_hist)
+    at_risk = np.asarray(at_risk)
+    n_bin = np.asarray(n_bin)
+    n_causes = event_hist.shape[2]
+    weights = None
+    if rule == 1:
+        weights = [0] * n_causes
+        weights[cause - 1] = 1
+    if features is None:
+        features = range(event_hist.shape[0])
+    totals = {}
+    candidates = []
+    for f in features:
+        bins, stat, lo, hi, nonzero = _feature_candidates(
+            event_hist[f],
+            at_risk[f],
+            n_bin[f],
+            min_samples_leaf,
+            np.ascontiguousarray(cand_mask[f]),
+            rule,
+            cause,
+        )
+        for i in range(len(bins)):
+            nz = True if nonzero[i] else None
+            candidates.append(((int(f), int(bins[i])), float(stat[i]), lo[i], hi[i], nz))
+
+    def counts(ident):
+        f, b = ident
+        if f not in totals:
+            totals[f] = (
+                at_risk[f].sum(axis=0, dtype=np.int64),
+                event_hist[f].sum(axis=0, dtype=np.int64),
+            )
+        A, d = totals[f]
+        AL = at_risk[f, : b + 1].sum(axis=0, dtype=np.int64)
+        dl = event_hist[f, : b + 1].sum(axis=0, dtype=np.int64)
+        return A, AL, d, dl
+
+    def exact_of(ident):
+        A, AL, d, dl = counts(ident)
+        return exact_statistic(rule, A, AL, d, dl, weights)
+
+    def key_of(ident):
+        A, AL, d, dl = counts(ident)
+        if rule == 1:
+            d, dl = d[cause - 1], dl[cause - 1]
+        return side_key(AL, A, dl, d)
+
+    chosen = select(candidates, exact_of, key_of)
+    if chosen is None:
+        return -1, 0, 0.0
+    (f, b), stat = chosen
+    return f, b, stat
+
+
 def _resolve_node(X_binned, t_idx, event, n_bins, n_causes, n_time_bins, *args):
     """Python side of ``_resolve_exactly``: rebuild the node's histograms and
     choose exactly."""
@@ -600,187 +586,3 @@ def _resolve_exactly(
             [int(x) for x in features],
         )
     return f, b, stat
-
-
-def _observed_bins_sorted_ascending(column: np.ndarray, n_bins: int) -> np.ndarray:
-    """Return the sorted distinct bin values observed in a uint8 column.
-
-    Bincount over ``n_bins`` slots is ``O(n)`` vs ``O(n log n)`` sort.
-    Output is always sorted ascending because ``np.flatnonzero`` walks the
-    counts array in index order. Return dtype is ``int64`` (``np.flatnonzero``'s
-    native output); the result is per-call scratch and never persisted, so the
-    uint8 bin-index convention does not apply here. Keeping int64 avoids a
-    measured ~15% slowdown on the downstream ``mask[chosen] = True`` fancy
-    index (numpy fancy-index fast path is native integer only).
-
-    Parameters
-    ----------
-    column : np.ndarray
-        1-D array of dtype ``uint8``. All values must lie in ``[0, n_bins)``;
-        guaranteed by the caller because ``_binning.py`` caps bin indices at
-        ``n_bins - 1``.
-    n_bins : int
-        Bincount length. Matches the forest's bin-count hyperparameter.
-    """
-    return np.flatnonzero(np.bincount(column, minlength=n_bins))
-
-
-def _nsplit_draw_mask(valid_candidates: np.ndarray, nsplit: int, n_bins: int, rng) -> np.ndarray:
-    """Build the nsplit candidate mask for one feature."""
-    mask = np.zeros(n_bins - 1, dtype=np.bool_)
-    k = min(nsplit, len(valid_candidates))
-    mask[rng.choice(valid_candidates, size=k, replace=False)] = True
-    return mask
-
-
-def find_best_split_hist(
-    X_binned_node: np.ndarray,
-    time_indices_node: np.ndarray,
-    event_node: np.ndarray,
-    selected_features: np.ndarray,
-    n_bins: int,
-    n_causes: int,
-    n_time_bins: int,
-    min_samples_leaf: int,
-    *,
-    splitrule: str = "logrankCR",
-    cause: int = 1,
-    nsplit: int = 0,
-    rng: np.random.RandomState | None = None,
-    use_batched: bool = False,
-) -> tuple[int, int, float]:
-    """Python entry for histogram split search.
-
-    ``splitrule="logrankCR"`` uses the pooled composite (Lau-inclusive)
-    kernel; ``splitrule="logrank"`` uses the cause-specific
-    (standard at-risk) kernel with the given ``cause``.
-
-    ``nsplit > 0`` activates random split-point subsampling: for each
-    candidate feature, ``nsplit`` distinct observed bin indices are drawn
-    without replacement from the set of unique bins present at the node,
-    excluding the maximum bin (splitting at max leaves an empty right
-    child). Matches rfSRC's sampling-without-replacement semantics for
-    candidate split values. Requires ``rng``. ``nsplit=0`` (default)
-    evaluates every boundary.
-
-    ``use_batched=True`` routes to ``find_best_split_hist_batched`` — the
-    fused across-feature kernel that pairs with the ``split_ntime``
-    coarsening path. Default ``False`` preserves the per-feature path
-    for bit-identity with the uncoarsened behaviour.
-    """
-    if splitrule not in ("logrankCR", "logrank"):
-        raise ValueError(f"splitrule must be 'logrankCR' or 'logrank'; got {splitrule!r}")
-    if selected_features.ndim != 1:
-        raise ValueError("selected_features must be 1-D")
-    if X_binned_node.dtype != np.uint8:
-        raise ValueError(f"X_binned_node must be uint8; got {X_binned_node.dtype}")
-    if time_indices_node.dtype != np.int32:
-        raise ValueError(f"time_indices_node must be int32; got {time_indices_node.dtype}")
-    if event_node.dtype != np.int64:
-        raise ValueError(f"event_node must be int64; got {event_node.dtype}")
-    if nsplit < 0:
-        raise ValueError(f"nsplit must be >= 0; got {nsplit}")
-    if nsplit > 0 and rng is None:
-        raise ValueError("nsplit > 0 requires an rng")
-
-    bin_sub = np.ascontiguousarray(X_binned_node[:, selected_features])
-
-    if use_batched:
-        mtry = bin_sub.shape[1]
-        if nsplit == 0:
-            cand_mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
-        else:
-            cand_mask = np.zeros((mtry, n_bins - 1), dtype=np.bool_)
-            for f in range(mtry):
-                observed_bins = _observed_bins_sorted_ascending(bin_sub[:, f], n_bins)
-                if len(observed_bins) < 2:
-                    continue
-                valid = observed_bins[:-1]
-                k = min(nsplit, len(valid))
-                chosen = rng.choice(valid, size=k, replace=False)
-                cand_mask[f, chosen] = True
-
-        splitrule_code = 0 if splitrule == "logrankCR" else 1
-        f_sel, bin_idx, stat = find_best_split_hist_batched(
-            bin_sub,
-            time_indices_node,
-            event_node,
-            n_bins,
-            n_causes,
-            n_time_bins,
-            min_samples_leaf,
-            splitrule_code,
-            cause,
-            cand_mask,
-        )
-        if f_sel == -1:
-            return -1, 0, 0.0
-        return int(selected_features[f_sel]), int(bin_idx), float(stat)
-
-    # --- per-feature path ---
-    event_hist, at_risk_hist, n_bin = _node_histograms(
-        bin_sub, time_indices_node, event_node, n_bins, n_causes, n_time_bins
-    )
-
-    # Shared all-True mask for the nsplit=0 path (allocated once, reused across
-    # features). In the nsplit>0 path each feature builds its own sparse mask.
-    all_true_mask = np.ones(n_bins - 1, dtype=np.bool_)
-
-    rule = 0 if splitrule == "logrankCR" else 1
-    k = len(selected_features)
-    masks = np.zeros((k, n_bins - 1), dtype=np.bool_)
-    feat_hi = np.zeros(k)
-    best_feature_selected = -1
-    best_bin = 0
-    best_stat = best_lo = best_hi = others_hi = 0.0
-    best_nz = False
-    for f_sel in range(k):
-        if nsplit == 0:
-            masks[f_sel] = all_true_mask
-        else:
-            # Sample `nsplit` distinct observed unique values at the node
-            # without replacement, excluding the maximum. Each sampled value
-            # is interpreted as a bin boundary (split "bin <= b" goes left).
-            # Matches rfSRC's split-candidate sampling semantics.
-            observed_bins = _observed_bins_sorted_ascending(bin_sub[:, f_sel], n_bins)
-            if len(observed_bins) < 2:
-                continue  # no valid split
-            valid_candidates = observed_bins[:-1]  # exclude max bin
-            masks[f_sel] = _nsplit_draw_mask(
-                valid_candidates,
-                nsplit,
-                n_bins,
-                rng,
-            )
-
-        bin_idx, stat, lo, hi, nz, rest_hi = _scan_feature(
-            event_hist[f_sel],
-            at_risk_hist[f_sel],
-            n_bin[f_sel],
-            min_samples_leaf,
-            masks[f_sel],
-            rule,
-            cause,
-        )
-        feat_hi[f_sel] = max(hi, rest_hi)
-        others_hi = max(others_hi, rest_hi)
-        if bin_idx >= 0 and stat > best_stat:
-            if best_feature_selected >= 0:
-                others_hi = max(others_hi, best_hi)
-            best_stat, best_bin, best_feature_selected = stat, int(bin_idx), f_sel
-            best_lo, best_hi, best_nz = lo, hi, nz
-        elif bin_idx >= 0:
-            others_hi = max(others_hi, hi)
-
-    if not (best_nz and others_hi < best_lo):
-        # The bounds cannot decide: compare the candidates still in question exactly.
-        floor = best_lo if best_nz else 0.0
-        open_features = [f for f in range(k) if feat_hi[f] > 0.0 and feat_hi[f] >= floor]
-        if not open_features:
-            return -1, 0, 0.0
-        best_feature_selected, best_bin, best_stat = resolve_histogram_split(
-            event_hist, at_risk_hist, n_bin, masks, min_samples_leaf, rule, cause, open_features
-        )
-    if best_feature_selected == -1:
-        return -1, 0, 0.0
-    return int(selected_features[best_feature_selected]), best_bin, best_stat

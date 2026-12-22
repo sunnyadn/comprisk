@@ -33,7 +33,12 @@ import numpy as np
 from scipy.stats import beta, norm
 
 from comprisk._estimators import _finish_cif
-from comprisk._validation import as_array, check_time_event, prediction_indices
+from comprisk._validation import (
+    as_array,
+    check_prediction_times,
+    check_time_event,
+    prediction_indices,
+)
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -371,10 +376,8 @@ class CumulativeIncidence:
         if not hasattr(self, "curves_"):
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
 
-        t_arr = as_array(t, "Prediction times", np.float64)
-        if np.isnan(t_arr).any():
-            # Also when there is no curve to evaluate, as after an all-censored fit.
-            raise ValueError("Prediction times must not contain NaN")
+        # Here too, since an all-censored fit has no curve to evaluate.
+        t_arr = check_prediction_times(t)
         keys = sorted(self.curves_.keys(), key=lambda gk: (str(gk[0]), gk[1]))
         self._timepoints_keys_ = keys
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from comprisk._flat_tree_builder import build_flat_tree
 from comprisk._tree_flat import FlatTree
+from tests._hist_search import make_binned_data
 
 
 def test_flat_tree_from_arrays_validates_shape_consistency():
@@ -23,8 +25,6 @@ def test_flat_tree_from_arrays_validates_shape_consistency():
 
 
 def test_build_flat_tree_root_only_when_n_below_min_split():
-    from comprisk._flat_tree_builder import build_flat_tree
-
     # n=10 < min_samples_split=30 → root-only leaf.
     rng = np.random.default_rng(0)
     n = 10
@@ -65,8 +65,6 @@ def test_build_flat_tree_overflow_guard_produces_valid_leaves():
 
     This is a regression test for the C1 issue from Task 2 code review.
     """
-    from comprisk._flat_tree_builder import build_flat_tree
-
     rng = np.random.default_rng(0)
     n = 200
     n_features = 3
@@ -134,8 +132,6 @@ def test_build_flat_tree_splits_with_clear_signal():
     """Planted-signal sanity: feature 0 perfectly separates time-to-event,
     so the root split's chosen feature should be feature 0 even though
     other features are present and randomly distributed."""
-    from comprisk._flat_tree_builder import build_flat_tree
-
     n = 200
     n_features = 4
     rng = np.random.default_rng(42)
@@ -173,3 +169,41 @@ def test_build_flat_tree_splits_with_clear_signal():
     assert int(flat.is_leaf_flags.sum()) >= 2, "expected ≥2 leaves"
     # Root's chosen feature should be 0 (the only informative one).
     assert flat.features[0] == 0, f"root feature {flat.features[0]} != 0"
+
+
+def _stump(d, nsplit, seed):
+    """``(feature, bin)`` of a one-split tree, or None."""
+    p = d["X_binned"].shape[1]
+    flat = build_flat_tree(
+        d["X_binned"],
+        d["t_idx"],
+        d["t_idx"],
+        d["event"].astype(np.int32),
+        bootstrap_indices=np.arange(len(d["event"])),
+        n_bins=d["n_bins"],
+        n_causes=d["n_causes"],
+        n_time_bins_split=d["n_time_bins"],
+        n_time_bins_full=d["n_time_bins"],
+        min_samples_split=2,
+        min_samples_leaf=1,
+        max_depth=1,
+        max_features=p,
+        nsplit=nsplit,
+        seed=seed,
+    )
+    return None if flat.is_leaf_flags[0] else (int(flat.features[0]), int(flat.split_values[0]))
+
+
+def test_nsplit_can_draw_every_cut_of_a_feature():
+    """Each observed bin except the largest is a cut that nsplit can draw,
+    the top one included."""
+    d = make_binned_data(n=200, p=1, n_bins=16, seed=123)
+    observed = np.unique(d["X_binned"][:, 0])
+    drawn = {_stump(d, nsplit=1, seed=seed) for seed in range(200)}
+    assert drawn == {(0, int(b)) for b in observed[:-1]}
+
+
+def test_nsplit_with_a_single_cut_takes_it():
+    d = make_binned_data(n=40, p=1, n_bins=8, seed=99)
+    d["X_binned"] = np.where(np.arange(40) < 20, 2, 5).astype(np.uint8)[:, None]
+    assert _stump(d, nsplit=3, seed=0) == (0, 2)

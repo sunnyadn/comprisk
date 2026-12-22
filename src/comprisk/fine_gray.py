@@ -37,6 +37,7 @@ from sklearn.base import BaseEstimator
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils.validation import check_is_fitted
 
+from comprisk._estimators import two_product, two_sum
 from comprisk._risk_sets import (
     _EXACT_OFFSET,
     RiskSetContext,
@@ -64,7 +65,7 @@ from comprisk._sklearn_compat import (
 )
 from comprisk._validation import (
     as_array,
-    check_finite_X,
+    check_design,
     prediction_indices,
     recode_censoring,
     record_feature_names,
@@ -945,14 +946,14 @@ def _log_cum_parts_fields(parts) -> dict:
 
 def _log_cum_parts(state):
     """``(offset, rel)`` of a fitted state for :func:`_predict_cif` (None if not kept)."""
-    offset = getattr(state, "baseline_log_cum_hazard_offset", None)
+    offset = state.baseline_log_cum_hazard_offset
     if offset is None:
         return None
     return (
         offset,
         state.baseline_log_cum_hazard_rel,
-        getattr(state, "baseline_offset_x", None),
-        getattr(state, "baseline_offset_at", None),
+        state.baseline_offset_x,
+        state.baseline_offset_at,
     )
 
 
@@ -1065,32 +1066,16 @@ _RECHECK_BELOW = float(np.finfo(np.float64).eps) ** 0.5
 _SINGULAR_TOL = float(np.finfo(np.float64).eps)
 
 
-def _two_product(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """``(p, e)`` with ``p = fl(a * b)`` and ``a * b = p + e`` exactly (Dekker's
-    product with Veltkamp splitting; the operands here are far from overflow)."""
-    p = a * b
-    split = 134217729.0  # 2**27 + 1
-    t = split * a
-    ah = t - (t - a)
-    al = a - ah
-    t = split * b
-    bh = t - (t - b)
-    bl = b - bh
-    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
-
-
 def _rotate(X: np.ndarray, basis: np.ndarray) -> np.ndarray:
     """``X @ basis`` as if computed in twice the working precision, then
     rounded (Ogita, Rump and Oishi's Dot2). Near a flat combination of the
     columns the rotated column is a difference of nearly equal columns, and a
     plain product loses most of its digits to cancellation (#398)."""
-    total, err = _two_product(X[:, :1], basis[:1, :])
+    total, err = two_product(X[:, :1], basis[:1, :])
     for j in range(1, X.shape[1]):
-        h, r = _two_product(X[:, j : j + 1], basis[j : j + 1, :])
-        new = total + h
-        back = new - total
-        q = (total - (new - back)) + (h - back)
-        total, err = new, err + (q + r)
+        h, r = two_product(X[:, j : j + 1], basis[j : j + 1, :])
+        total, q = two_sum(total, h)
+        err = err + (q + r)
     return total + err
 
 
@@ -1292,6 +1277,49 @@ def _warn_if_unresolved(estimator, X: np.ndarray, beta: np.ndarray, ctx, loglik:
         stacklevel=4,
     )
     return True
+
+
+def _risk_sets_of(X: np.ndarray, time, event, cengroup, cause: int, cencode: int):
+    """``(ctx, cengroups, G_at_event_times)`` of a data set: the censoring
+    weights per stratum of ``cengroup`` and the :class:`RiskSetContext`
+    (membership and centre), computed once per fit."""
+    n = X.shape[0]
+    time = np.asarray(time, dtype=np.float64)
+    codes = np.asarray(event, dtype=np.int64)
+    if time.shape[0] != n or codes.shape[0] != n:
+        raise ValueError(f"time/event length must match X.shape[0]={n}")
+    if cengroup is None:
+        cengroup = np.zeros(n, dtype=np.int64)
+    else:
+        cengroup = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
+        if cengroup.shape[0] != n:
+            raise ValueError("cengroup length must match X")
+
+    event, target = recode_censoring(codes, cause, cencode)
+    cengroups = np.unique(cengroup)
+    if not np.any(event == target):
+        raise ValueError(
+            f"no subjects have event == cause ({cause}); "
+            f"unique events seen: {sorted(np.unique(codes).tolist())}"
+        )
+    event_times = _build_event_time_grid(time, event, target)
+    if event_times.size == 0:
+        raise ValueError("no positive-time cause-of-interest events; cannot fit")
+
+    G_at_event_times = _km_censoring_left_limit(time, event, cengroup, event_times)
+    G_at_subject_times = np.empty(n, dtype=np.float64)
+    for ki, group in enumerate(cengroups):
+        mask = cengroup == group
+        if not np.any(mask):
+            continue
+        G_at_subject_times[mask] = _km_censoring_left_limit(time, event, cengroup, time[mask])[
+            :, ki
+        ]
+    ctx = RiskSetContext.build(
+        time, event, np.searchsorted(cengroups, cengroup), target, event_times,
+        G_at_event_times, G_at_subject_times, X=X,
+    )  # fmt: skip
+    return ctx, cengroups, G_at_event_times
 
 
 def _restore_prediction_mode(obj, state: dict) -> None:
@@ -1537,64 +1565,15 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         """
         _separation_check(self)
         names_from = X
-        X = as_array(X, "X", np.float64)
-        if X.ndim != 2:
-            raise ValueError(f"X must be 2-D; got shape {X.shape}")
-        check_finite_X(X)
+        X = check_design(X)
 
         time_arr, event_arr = resolve_time_event(time, event, y, self.cencode)
-        time_arr = np.asarray(time_arr, dtype=np.float64)
-        event_arr = np.asarray(event_arr, dtype=np.int64)
-        n = X.shape[0]
-        if time_arr.shape[0] != n or event_arr.shape[0] != n:
-            raise ValueError(f"time/event length must match X.shape[0]={n}")
-        if cengroup is None:
-            cengroup_arr = np.zeros(n, dtype=np.int64)
-        else:
-            cengroup_arr = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
-            if cengroup_arr.shape[0] != n:
-                raise ValueError("cengroup length must match X")
-
-        event_internal, cause = recode_censoring(event_arr, self.cause, self.cencode)
-
-        # Index cengroups 0..ncg-1
-        cgs = np.unique(cengroup_arr)
-        cg_index = np.searchsorted(cgs, cengroup_arr)
-
-        if not np.any(event_internal == cause):
-            raise ValueError(
-                f"no subjects have event == cause ({self.cause}); "
-                f"unique events seen: {sorted(np.unique(event_arr).tolist())}"
-            )
-
-        event_times = _build_event_time_grid(time_arr, event_internal, cause)
-        if event_times.size == 0:
-            raise ValueError("no positive-time cause-of-interest events; cannot fit")
-
-        G_at_event_times = _km_censoring_left_limit(
-            time_arr, event_internal, cengroup_arr, event_times
-        )
-        G_at_subject_times = np.empty(n, dtype=np.float64)
-        for ki, cg in enumerate(cgs):
-            mask = cengroup_arr == cg
-            if not np.any(mask):
-                continue
-            G_subj_col = _km_censoring_left_limit(
-                time_arr,
-                event_internal,
-                cengroup_arr,
-                time_arr[mask].astype(np.float64),
-            )[:, ki]
-            G_at_subject_times[mask] = G_subj_col
-
-        # The risk sets of the data (membership and centre), computed once.
         # Fit on columns centred where they are far from zero (ctx.centre);
         # coefficients, likelihood, score and information do not change. The
         # baseline stays at X = centre, and predictions use X - centre.
-        ctx = RiskSetContext.build(
-            time_arr, event_internal, cg_index, cause, event_times,
-            G_at_event_times, G_at_subject_times, X=X,
-        )  # fmt: skip
+        ctx, cgs, G_at_event_times = _risk_sets_of(
+            X, time_arr, event_arr, cengroup, self.cause, self.cencode
+        )
         centre = ctx.centre
         X_fit = _fit_design(X, centre, ctx.members)
         _check_rank(self, X_fit, ctx.members)
@@ -1673,7 +1652,7 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
 
         self._state = _FGState(
             cengroups=cgs,
-            cengroup_event_times=event_times,
+            cengroup_event_times=ctx.event_times,
             G_at_event_times=G_at_event_times,
             baseline_times=bt,
             baseline_hazard_increments=bdL,
@@ -1742,12 +1721,12 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         if not np.all(np.isfinite(C)):
             raise ValueError("contrast must be finite")
         state = self._state
-        info = getattr(state, "var_information", None)
+        info = state.var_information
         if info is None:
             out = C @ self.var_ @ C.T
         else:
             Cw = np.ldexp(C, state.var_shift)  # the contrast in the working unit
-            basis = getattr(state, "var_basis", None)
+            basis = state.var_basis
             if basis is not None:
                 Cw = _rotate(Cw, basis)  # on the rotated columns of the information
             Y = np.linalg.solve(info, Cw.T)

@@ -304,12 +304,12 @@ def _save_fine_gray(model, zf: zipfile.ZipFile) -> None:
     if version == 1:
         meta["params"] = {k: v for k, v in meta["params"].items() if k in _FG_PARAMS_V1}
     else:
-        meta["absent_state"] = [f for f in _FG_STATE_OPTIONAL if getattr(state, f, None) is None]
+        meta["absent_state"] = [f for f in _FG_STATE_OPTIONAL if getattr(state, f) is None]
     _write_meta(zf, meta)
     for attr in _FG_ARRAY_ATTRS:
         _write_array(zf, attr, np.asarray(getattr(model, attr)))
     for field in _FG_STATE_ARRAY_FIELDS:
-        value = getattr(model._state, field, None)
+        value = getattr(state, field)
         if value is not None:
             _write_array(zf, f"state_{field}", value)
 

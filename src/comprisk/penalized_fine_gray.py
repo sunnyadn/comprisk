@@ -98,16 +98,13 @@ from comprisk._sklearn_compat import (
 )
 from comprisk._validation import (
     as_array,
-    check_finite_X,
-    recode_censoring,
+    check_design,
     record_feature_names,
     validate_predict_X,
 )
 from comprisk.fine_gray import (
     _baseline_subdist_hazard,
-    _build_event_time_grid,
     _cumsum_ignoring_overflow,
-    _km_censoring_left_limit,
     _log_cum_parts,
     _log_cum_parts_fields,
     _negative_log_pl,
@@ -116,6 +113,7 @@ from comprisk.fine_gray import (
     _predict_cif_v0_11_0,
     _relative_linear,
     _restore_prediction_mode,
+    _risk_sets_of,
     _stored_centre,
     _undefined_baseline,
     _working_units,
@@ -3087,51 +3085,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Returns ``(x, ctx)``: the design as floats and its
         :class:`RiskSetContext` (internal event coding, censoring = 0).
         """
-        x = as_array(x, "X", np.float64)
-        if x.ndim != 2:
-            raise ValueError(f"X must be 2-D; got shape {x.shape}")
-        check_finite_X(x)
-        n = x.shape[0]
-        time_arr = np.asarray(time_arr, dtype=np.float64)
-        event_arr = np.asarray(event_arr, dtype=np.int64)
-        if time_arr.shape[0] != n or event_arr.shape[0] != n:
-            raise ValueError(f"time/event length must match X.shape[0]={n}")
-        if cengroup is None:
-            cengroup_arr = np.zeros(n, dtype=np.int64)
-        else:
-            cengroup_arr = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
-            if cengroup_arr.shape[0] != n:
-                raise ValueError("cengroup length must match X")
-
-        event_internal, cause = recode_censoring(event_arr, self.cause, self.cencode)
-
-        cengroups = np.unique(cengroup_arr)
-        cg_index = np.searchsorted(cengroups, cengroup_arr)
-
-        if not np.any(event_internal == cause):
-            raise ValueError(
-                f"no subjects have event == cause ({self.cause}); "
-                f"unique events seen: {sorted(np.unique(event_arr).tolist())}"
-            )
-        event_times = _build_event_time_grid(time_arr, event_internal, cause)
-        if event_times.size == 0:
-            raise ValueError("no positive-time cause-of-interest events; cannot fit")
-
-        g_at_event_times = _km_censoring_left_limit(
-            time_arr, event_internal, cengroup_arr, event_times
-        )
-        g_at_subject_times = np.empty(n, dtype=np.float64)
-        for ki, cg in enumerate(cengroups):
-            mask = cengroup_arr == cg
-            if not np.any(mask):
-                continue
-            g_at_subject_times[mask] = _km_censoring_left_limit(
-                time_arr, event_internal, cengroup_arr, time_arr[mask].astype(np.float64)
-            )[:, ki]
-        ctx = RiskSetContext.build(
-            time_arr, event_internal, cg_index, cause, event_times,
-            g_at_event_times, g_at_subject_times, X=x,
-        )  # fmt: skip
+        x = check_design(x)
+        ctx, _, _ = _risk_sets_of(x, time_arr, event_arr, cengroup, self.cause, self.cencode)
         return x, ctx
 
     # -- fit ----------------------------------------------------------------

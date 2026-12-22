@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from comprisk._binning import apply_bins, fit_bin_edges
-from comprisk._hist_tree import _flatten_tree_hist, build_tree_hist
+from comprisk._flat_tree_builder import build_flat_tree
 from comprisk._time_grid import fit_time_grid
 from comprisk._tree import _flatten_tree, build_tree
 from comprisk._tree_flat import FlatTree, predict_leaf_indices
@@ -79,23 +79,23 @@ def test_descend_nogil_matches_numpy_histogram_mode():
         0,
         n_time_bins - 1,
     ).astype(np.int32)
-    tree = build_tree_hist(
+    flat = build_flat_tree(
         X_binned,
         t_idx,
-        event,
-        n_causes=2,
+        t_idx,
+        event.astype(np.int32),
+        bootstrap_indices=np.arange(len(X)),
         n_bins=64,
-        n_time_bins=n_time_bins,
+        n_causes=2,
+        n_time_bins_split=n_time_bins,
+        n_time_bins_full=n_time_bins,
         max_depth=5,
         min_samples_split=4,
         min_samples_leaf=2,
-        max_features=None,
-        rng=None,
-        splitrule="logrankCR",
-        cause=1,
+        max_features=X.shape[1],
         nsplit=0,
     )
-    flat = _flatten_tree_hist(tree)
+    assert flat.is_leaf_flags.sum() > 2
     np.testing.assert_array_equal(
         predict_leaf_indices(flat, X_binned), _numpy_descend(flat, X_binned)
     )

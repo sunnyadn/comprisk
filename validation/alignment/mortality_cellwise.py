@@ -20,7 +20,7 @@ from rpy2.robjects.packages import importr
 from scipy.stats import pearsonr, spearmanr
 
 from comprisk import CompetingRiskForest
-from comprisk._importance import _ensemble_oob_predictions
+from comprisk._importance import _ensemble_oob_predictions, _oob_inputs
 from validation.alignment import _rpy2_converter
 from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
@@ -55,14 +55,8 @@ def measure(dataset: str, seed: int, ntree: int = 100) -> list[dict]:
         rfsrc_rng_version=installed_protocol(),
     ).fit(X[tr], time_all[tr], event_all[tr])
 
-    bin_edges = forest.bin_edges_
-    time_grid = np.asarray(forest.time_grid_, dtype=np.float64)
-    cr_pred, count = _ensemble_oob_predictions(
-        forest, forest._X_train_oob_, [1, 2], bin_edges, time_grid
-    )
+    cr_mort, count = _ensemble_oob_predictions(forest, _oob_inputs(forest), [1, 2])
     cr_mask = count > 0
-    cr_mort = np.full_like(cr_pred, np.nan)
-    cr_mort[:, cr_mask] = cr_pred[:, cr_mask] / count[cr_mask]
 
     train_df = pd.DataFrame(X[tr], columns=feat_names)
     train_df["time"] = time_all[tr]

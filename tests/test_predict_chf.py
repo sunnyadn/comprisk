@@ -55,7 +55,7 @@ def test_predict_chf_times_interpolation_after_grid_plateaus(mode):
 def test_predict_chf_times_interpolation_mid_grid_is_left_neighbor(mode):
     """Right-continuous step: a time strictly between grid[k] and grid[k+1]
     returns the value at grid[k], pinning the `side="right"` / `-1` offset
-    convention in _make_time_projection."""
+    convention in time_projection."""
     X, time, event = _toy_data()
     f = CompetingRiskForest(n_estimators=5, mode=mode, random_state=0).fit(X, time, event)
     grid = f.unique_times_

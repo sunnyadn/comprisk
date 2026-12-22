@@ -1,9 +1,6 @@
 """Every unweighted split search against an exact Fraction oracle over its own
 candidates: a zero numerator or variance never splits, ties go to scan order."""
 
-from fractions import Fraction
-from itertools import pairwise
-
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -11,73 +8,25 @@ from hypothesis import strategies as st
 
 from comprisk import CompetingRiskForest
 from comprisk._gpu_kernels import _choose_splits
-from comprisk._hist_splits import (
-    _node_histograms,
-    _scan_feature,
-    find_best_split_hist,
-    find_best_split_hist_batched,
-)
+from comprisk._hist_splits import _node_histograms
 from comprisk._splits import find_best_split
+from tests._hist_search import batched_search, exact_search, scan_feature
+from tests._split_oracles import exact, first_best, one_cause, reference_oracle
 
 
-def exact(time, event, left, rule, cause, n_causes):
-    """Exact statistic, or None when zero. ``time`` < 0 is never at risk.
-    Rule 0: composite, Lau-inclusive risk sets. Rule 1: one cause, standard."""
-    observed = time >= 0
-    num = var = Fraction(0)
-    for k in range(1, n_causes + 1) if rule == 0 else [cause]:
-        n_k = v_k = Fraction(0)
-        for m in sorted(set(time[observed].tolist())):
-            standard = observed & (time >= m)
-            risk = standard
-            if rule == 0:  # competing events before m stay at risk
-                risk = standard | (observed & (time < m) & (event > 0) & (event != k))
-            ar, arl = int(risk.sum()), int((risk & left).sum())
-            dk = int(((time == m) & (event == k)).sum())
-            dl = int(((time == m) & (event == k) & left).sum())
-            if dk == 0:
-                continue
-            n_k += dl - Fraction(dk * arl, ar)
-            if standard.sum() >= 2:
-                v_k += Fraction(dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1))
-        if rule == 1 and v_k == 0:
-            return None
-        num += n_k
-        var += v_k
-    if var == 0 or num == 0:
-        return None
-    return num * num / var
-
-
-def first_best(found):
-    """(ident, stat) of the first largest exact statistic, or None."""
-    found = [c for c in found if c[1] is not None]
-    if not found:
-        return None
-    top = max(c[1] for c in found)
-    return next(c for c in found if c[1] == top)
-
-
-def reference_oracle(X, time, event, rule, cause, n_causes, min_leaf=1):
-    found = []
-    for feat in range(X.shape[1]):
-        values = np.unique(X[:, feat])
-        for lo, hi in pairwise(values):
-            left = X[:, feat] <= lo + (hi - lo) / 2
-            if min(left.sum(), (~left).sum()) < min_leaf:
-                continue
-            found.append(((feat, left), exact(time, event, left, rule, cause, n_causes)))
-    return first_best(found)
+def weights_of(rule, cause, n_causes):
+    return [1] * n_causes if rule == 0 else one_cause(cause, n_causes)
 
 
 def histogram_oracle(Xb, t_idx, event, n_bins, rule, cause, n_causes, min_leaf=1):
+    weights = weights_of(rule, cause, n_causes)
     found = []
     for f in range(Xb.shape[1]):
         for b in range(n_bins - 1):
             left = Xb[:, f] <= b
             if min(left.sum(), (~left).sum()) < min_leaf:
                 continue
-            found.append(((f, b), exact(t_idx, event, left, rule, cause, n_causes)))
+            found.append(((f, b), exact(t_idx, event, left, rule, weights)))
     best = first_best(found)
     if best is None:
         return None
@@ -96,48 +45,22 @@ def reference_best(X, time, event, rule, cause, n_causes):
 
 
 def check_reference(X, time, event, rule, cause, n_causes=2):
-    expected = reference_oracle(X, time, event, rule, cause, n_causes)
+    expected = reference_oracle(X, time, event, rule, weights_of(rule, cause, n_causes))
     got = reference_best(X, time, event, rule, cause, n_causes)
     if expected is None:
         assert got is None
     else:
         assert got is not None
-        assert got[0] == expected[0][0]
-        np.testing.assert_array_equal(got[1], expected[0][1])
+        (feat, threshold), _ = expected
+        assert got[0] == feat
+        np.testing.assert_array_equal(got[1], X[:, feat] <= threshold)
 
 
 def histogram_results(Xb, t_idx, event, n_bins, n_time_bins, rule, cause, n_causes=2):
-    splitrule = "logrankCR" if rule == 0 else "logrank"
-    mtry = Xb.shape[1]
     out = []
-    for batched in (False, True):
-        f, b, _ = find_best_split_hist(
-            Xb,
-            t_idx,
-            event,
-            np.arange(mtry, dtype=np.int64),
-            n_bins,
-            n_causes,
-            n_time_bins,
-            1,
-            splitrule=splitrule,
-            cause=cause,
-            use_batched=batched,
-        )
+    for search in (batched_search, exact_search):
+        f, b, _ = search(Xb, t_idx, event, n_bins, n_causes, n_time_bins, 1, rule, cause)
         out.append(None if f < 0 else (f, b))
-    f, b, _ = find_best_split_hist_batched(
-        Xb,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        1,
-        rule,
-        cause,
-        np.ones((mtry, n_bins - 1), dtype=np.bool_),
-    )
-    out.append(None if f < 0 else (f, b))
     return out
 
 
@@ -168,7 +91,7 @@ CANCELLING_HISTOGRAM = [
 def test_reference_search_does_not_split_on_a_zero_statistic(rule, cause, left, time, event):
     X = 1.0 - np.array(left, dtype=float)[:, None]
     time, event = np.array(time, dtype=float), np.array(event)
-    assert reference_oracle(X, time, event, rule, cause, 2) is None
+    assert reference_oracle(X, time, event, rule, weights_of(rule, cause, 2)) is None
     assert reference_best(X, time, event, rule, cause, 2) is None
 
 
@@ -177,7 +100,7 @@ def test_histogram_searches_do_not_split_on_a_zero_statistic(rule, bins, t_idx, 
     Xb = np.array(bins, dtype=np.uint8)[:, None]
     t_idx, event = np.array(t_idx, dtype=np.int32), np.array(event, dtype=np.int64)
     assert histogram_oracle(Xb, t_idx, event, 2, rule, 1, 2) is None
-    assert histogram_results(Xb, t_idx, event, 2, 5, rule, 1) == [None, None, None]
+    assert histogram_results(Xb, t_idx, event, 2, 5, rule, 1) == [None, None]
 
 
 def node(n_max, n_features, n_values):
@@ -283,7 +206,7 @@ def test_zero_statistic_does_not_split_in_any_mode(mode):
 @settings(max_examples=100, deadline=None)
 @given(st.lists(node(12, 2, 3), min_size=1, max_size=6), st.sampled_from([(0, 1), (1, 2)]))
 def test_gpu_host_step_settles_undecided_nodes_exactly(nodes, rule_cause):
-    # The GPU scan kernel's per-feature outputs, emulated with the CPU scan,
+    # The GPU scan kernel's per-feature outputs, emulated on the CPU,
     # then the host step that combines features and settles undecided nodes.
     rule, cause = rule_cause
     data, outputs = [], []
@@ -299,7 +222,7 @@ def test_gpu_host_step_settles_undecided_nodes_exactly(nodes, rule_cause):
         data.append((event_hist, n_at, n_bin, mask))
         outputs.append(
             [
-                _scan_feature(event_hist[f], at_risk[f], n_bin[f], 1, mask[f], rule, cause)
+                scan_feature(event_hist[f], at_risk[f], n_bin[f], 1, mask[f], rule, cause)
                 for f in range(Xb.shape[1])
             ]
         )
@@ -362,9 +285,8 @@ def test_equal_counts_at_event_times_tie_without_exact_arithmetic(monkeypatch, r
     Xb = np.c_[(a, b)[order[0]], (a, b)[order[1]]]
     t_idx = np.array([0, 1, 1, 2, 2, 3, 3], dtype=np.int32)
     event = np.array([1, 2, 1, 2, 1, 0, 0], dtype=np.int64)
-    mask = np.ones((2, 3), dtype=np.bool_)
     rule, cause = rule_cause
-    f, b_, stat = find_best_split_hist_batched(Xb, t_idx, event, 4, 2, 4, 1, rule, cause, mask)
+    f, b_, stat = batched_search(Xb, t_idx, event, 4, 2, 4, 1, rule, cause)
     assert (f, b_) == (0, 0)
-    want = exact(t_idx, event, a == 0, rule, cause, 2)
+    want = exact(t_idx, event, a == 0, rule, weights_of(rule, cause, 2))
     assert stat == pytest.approx(float(want), rel=1e-12)

@@ -2,7 +2,6 @@
 
 import math
 from fractions import Fraction
-from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -15,45 +14,12 @@ from comprisk._splits import (
     cause_specific_log_rank_statistic,
     find_best_split,
 )
-
-
-def exact(time, event, left, weights):
-    """Exact statistic at the weights' binary values, or None when the
-    numerator is zero."""
-    num = var = Fraction(0)
-    for k, w in enumerate(weights, start=1):
-        n_k = v_k = Fraction(0)
-        for m in np.unique(time):
-            risk = time >= m
-            ar, arl = int(risk.sum()), int((risk & left).sum())
-            dk = int(((time == m) & (event == k)).sum())
-            dl = int(((time == m) & (event == k) & left).sum())
-            n_k += dl - Fraction(dk * arl, ar)
-            if ar >= 2:
-                v_k += Fraction(dk * arl * (ar - arl) * (ar - dk), ar * ar * (ar - 1))
-        if v_k > 0 and w != 0:
-            w = Fraction(float(w))
-            num += w * n_k
-            var += w * w * v_k
-    if var == 0 or num == 0:
-        return None
-    return num * num / var
+from tests._split_oracles import exact, reference_oracle
 
 
 def oracle(X, time, event, weights):
-    found = []
-    for feat in range(X.shape[1]):
-        values = np.unique(X[:, feat])
-        for lo, hi in pairwise(values):
-            t = lo + (hi - lo) / 2
-            result = exact(time, event, X[:, feat] <= t, weights)
-            if result is not None:
-                found.append((feat, float(t), result))
-    if not found:
-        return -1, -1.0
-    top = max(c[2] for c in found)
-    feat, t, _ = next(c for c in found if c[2] == top)
-    return feat, t
+    found = reference_oracle(X, time, event, 1, weights)
+    return (-1, -1.0) if found is None else found[0]
 
 
 def best(X, time, event, weights):
@@ -111,7 +77,7 @@ def test_float_bounds_enclose_the_exact_statistic(d, ints, unit):
         return
     weights = written(ints, unit)
     _, lo, hi, nonzero = _weighted_log_rank(bin_times(time, event), left, weights)
-    result = exact(time, event, left, weights)
+    result = exact(time, event, left, 1, weights)
     if result is None:
         assert nonzero is not True
     else:

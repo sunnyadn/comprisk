@@ -15,6 +15,8 @@ NOT bit-match numpy MT19937, so this is a perf-only test, not a
 correctness preservation. The split decisions and tree structure differ;
 fit wall is still a fair comparison because the per-node algorithmic
 work is the same shape.
+
+It patches ``find_best_split_hist``, which comprisk 0.12.0 was the last to have.
 """
 
 from __future__ import annotations

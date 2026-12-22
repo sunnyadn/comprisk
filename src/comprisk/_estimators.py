@@ -1,7 +1,8 @@
-"""Survival estimators used by reference-mode trees."""
+"""Survival estimators and shared floating-point helpers."""
 
 from __future__ import annotations
 
+import functools
 from fractions import Fraction
 
 import numpy as np
@@ -25,6 +26,28 @@ def scale_by_power_of_two(weights) -> np.ndarray:
     # 2^-400 to exact arithmetic, so the rounded value is never relied on.
     with np.errstate(under="ignore"):
         return np.ldexp(w, -np.frexp(largest)[1])
+
+
+def two_sum(a, b):
+    """``(s, e)`` with ``s = fl(a + b)`` and ``a + b = s + e`` exactly (Knuth)."""
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+
+
+def two_product(a, b):
+    """``(p, e)`` with ``p = fl(a * b)`` and ``a * b = p + e`` exactly (Dekker's
+    product with Veltkamp splitting), for operands far from overflow."""
+
+    def split(x):
+        t = 134217729.0 * x  # 2**27 + 1
+        hi = t - (t - x)
+        return hi, x - hi
+
+    p = a * b
+    ah, al = split(a)
+    bh, bl = split(b)
+    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
 
 
 def _finish_cif(cif, n_times: int, n_trees: int = 0):
@@ -157,14 +180,9 @@ def aalen_johansen_from_counts_batched(
 ) -> np.ndarray:
     """Vectorized Aalen-Johansen CIF over a leaf-axis batch.
 
-    Bulk port of ``aalen_johansen_from_counts`` over a leading leaf axis.
-    Bit-identical to a per-leaf loop modulo float64 op order: hazard = d/ar
+    ``aalen_johansen_from_counts`` for every leaf at once: hazard = d/ar
     (zero where ar==0); KM survival is left-continuous (surv[..., 0]=1);
     per-cause CIF is cumsum_t(surv * d_k / ar).
-
-    Replaces a Python-level loop over leaves; the per-call allocator and
-    small-array cumsum overhead grew super-linearly with ntree under loky
-    worker contention (profile_fit cliff diagnosis 2026-04-29).
 
     Parameters
     ----------
@@ -288,15 +306,17 @@ def aalen_johansen(
     return aalen_johansen_from_counts(event_counts, at_risk, n_causes)
 
 
-def _integer_spans(time_grid) -> tuple[list[int], int]:
+@functools.lru_cache(maxsize=8)
+def _integer_spans(time_grid: bytes) -> tuple[tuple[int, ...], int]:
     """``(spans, scale)`` with ``spans[j] / scale`` exactly the time from grid
-    time j to the last one. With one grid time the span is 1."""
-    grid = [Fraction(float(t)) for t in np.asarray(time_grid)]
+    time j to the last one. With one grid time the span is 1. Takes the float64
+    grid as bytes, to cache the result over a forest's trees."""
+    grid = [Fraction(t) for t in np.frombuffer(time_grid).tolist()]
     if len(grid) == 1:
-        return [1], 1
+        return (1,), 1
     widths = [grid[-1] - t for t in grid]
     scale = max(w.denominator for w in widths)
-    return [int(w * scale) for w in widths], scale
+    return tuple(int(w * scale) for w in widths), scale
 
 
 def _integrate_steps(events, at_risk, deaths, spans, n_causes) -> list[int]:
@@ -321,7 +341,7 @@ def _leaf_numerators(event_counts, at_risk, time_grid):
     ec = np.asarray(event_counts, dtype=np.int64)
     ar = np.asarray(at_risk, dtype=np.int64)
     n_causes = ec.shape[1]
-    spans, scale = _integer_spans(time_grid)
+    spans, scale = _integer_spans(np.asarray(time_grid, dtype=np.float64).tobytes())
     d_any = ec.sum(axis=1)
     # A jump at grid index j counts for the time from t_j to the last grid time.
     leaf_of, col = np.nonzero((ar > 0) & (d_any > 0))

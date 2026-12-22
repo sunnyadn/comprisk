@@ -76,6 +76,8 @@ def as_array(value, name: str, dtype=None) -> np.ndarray:
 
 def _reject_masked(value, name: str) -> None:
     """Refuse masked entries, also inside lists."""
+    if isinstance(value, (float, int, str, np.generic)):  # the entries of a list
+        return
     if isinstance(value, np.ndarray) and not np.ma.isMaskedArray(value):
         return
     if isinstance(value, (list, tuple)):
@@ -124,12 +126,42 @@ def validate_forest_X(estimator, X):
     return values
 
 
-def prediction_indices(grid, times):
-    """Last jump at or before each query, or -1 before the first jump."""
+def check_design(X) -> np.ndarray:
+    """A regression's covariates as a 2-D float64 array of finite values."""
+    X = as_array(X, "X", np.float64)
+    if X.ndim != 2:
+        raise ValueError(f"X must be 2-D; got shape {X.shape}")
+    check_finite_X(X)
+    return X
+
+
+def check_prediction_times(times) -> np.ndarray:
     query = as_array(times, "Prediction times", np.float64)
     if np.isnan(query).any():
         raise ValueError("Prediction times must not contain NaN")
-    return np.searchsorted(grid, query, side="right") - 1
+    return query
+
+
+def prediction_indices(grid, times):
+    """Last jump at or before each query, or -1 before the first jump."""
+    return np.searchsorted(grid, check_prediction_times(times), side="right") - 1
+
+
+def time_projection(grid, times):
+    """A function that takes ``(..., len(grid))`` step values to ``times``
+    (right-continuous, 0 before the first grid time)."""
+    idx = prediction_indices(grid, times)
+    take = np.clip(idx, 0, None)
+    before = idx < 0
+    before_any = bool(before.any())
+
+    def project(arr):
+        out = arr[..., take]
+        if before_any:
+            out[..., before] = 0.0
+        return out
+
+    return project
 
 
 def _scalar_code(value, name):

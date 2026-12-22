@@ -1,8 +1,9 @@
-"""Histogram-mode tree builder, predictor, and leaf CIF materialization.
+"""Histogram-mode tree nodes, prediction, and leaf CIF materialization.
 
-Mirrors the structure of ``_tree.py`` (recursive build, vectorized predict
-via a flattened-tree descent) but operates on pre-binned integer feature
-arrays and stores compact per-cause event/at-risk counts at leaves.
+``HistTreeNode`` is the recursive tree of ``equivalence="rfsrc"``; default
+mode builds a ``FlatTree`` directly (``_flat_tree_builder``). Both operate on
+binned integer features and keep compact per-cause event/at-risk counts at
+the leaves.
 """
 
 from __future__ import annotations
@@ -12,9 +13,6 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from comprisk._estimators import aalen_johansen_from_counts, nelson_aalen_from_counts
-from comprisk._hist_splits import (
-    find_best_split_hist,
-)
 from comprisk._sparse_leaves import (
     SparseAtRisk,
     SparseEventCounts,
@@ -111,140 +109,6 @@ def _leaf_counts(
     return event_counts, at_risk
 
 
-@dataclass
-class _HistBuildConfig:
-    n_causes: int
-    n_bins: int
-    n_time_bins: int  # split-search time bins (coarse if split_ntime < full)
-    n_time_bins_full: int  # full time grid, for leaves
-    max_depth: int | None
-    min_samples_split: int
-    min_samples_leaf: int
-    max_features: int | None
-    rng: np.random.RandomState | None
-    splitrule: str = "logrankCR"
-    cause: int = 1
-    nsplit: int = 0
-    use_batched: bool = False
-
-
-def build_tree_hist(
-    X_binned: np.ndarray,
-    time_indices: np.ndarray,
-    event: np.ndarray,
-    n_causes: int,
-    n_bins: int,
-    n_time_bins: int,
-    max_depth: int | None,
-    min_samples_split: int,
-    min_samples_leaf: int,
-    max_features: int | None,
-    rng: np.random.RandomState | None,
-    *,
-    splitrule: str = "logrankCR",
-    cause: int = 1,
-    nsplit: int = 0,
-    time_indices_full: np.ndarray | None = None,
-    n_time_bins_full: int | None = None,
-    use_batched: bool = False,
-) -> HistTreeNode:
-    """Build a histogram-mode tree. Returns the root node.
-
-    Parameters mirror ``_tree.build_tree`` but the data arrays are
-    pre-binned (uint8) and time-indexed (int32).
-
-    ``time_indices`` / ``n_time_bins`` drive split search (coarse grid when
-    ``split_ntime`` is active).  ``time_indices_full`` / ``n_time_bins_full``
-    drive leaf population (full grid).  When the full-grid kwargs are omitted
-    they default to the split-grid values, reproducing the uncoarsened
-    behaviour.
-    """
-    if max_features is not None and rng is None:
-        raise ValueError("max_features requires an rng; pass both or neither")
-    if nsplit > 0 and rng is None:
-        raise ValueError("nsplit > 0 requires an rng")
-    if time_indices_full is None:
-        time_indices_full = time_indices
-        n_time_bins_full = n_time_bins
-    elif n_time_bins_full is None:
-        raise ValueError("n_time_bins_full must be given alongside time_indices_full")
-    cfg = _HistBuildConfig(
-        n_causes=n_causes,
-        n_bins=n_bins,
-        n_time_bins=n_time_bins,
-        n_time_bins_full=n_time_bins_full,
-        max_depth=max_depth,
-        min_samples_split=min_samples_split,
-        min_samples_leaf=min_samples_leaf,
-        max_features=max_features,
-        rng=rng,
-        splitrule=splitrule,
-        cause=cause,
-        nsplit=nsplit,
-        use_batched=use_batched,
-    )
-    return _build_node_hist(X_binned, time_indices, time_indices_full, event, cfg, depth=0)
-
-
-def _build_node_hist(
-    X_binned: np.ndarray,
-    time_indices_split: np.ndarray,
-    time_indices_full: np.ndarray,
-    event: np.ndarray,
-    cfg: _HistBuildConfig,
-    depth: int,
-) -> HistTreeNode:
-    n_samples, n_features = X_binned.shape
-    too_small = n_samples < cfg.min_samples_split
-    too_deep = cfg.max_depth is not None and depth >= cfg.max_depth
-    if too_small or too_deep:
-        return _make_leaf(time_indices_full, event, cfg.n_causes, cfg.n_time_bins_full)
-
-    if cfg.max_features is not None:
-        k = min(cfg.max_features, n_features)
-        selected = cfg.rng.choice(n_features, size=k, replace=False).astype(np.int64)
-    else:
-        selected = np.arange(n_features, dtype=np.int64)
-
-    feature, bin_idx, _ = find_best_split_hist(
-        X_binned,
-        time_indices_split,
-        event,
-        selected,
-        cfg.n_bins,
-        cfg.n_causes,
-        cfg.n_time_bins,
-        cfg.min_samples_leaf,
-        splitrule=cfg.splitrule,
-        cause=cfg.cause,
-        nsplit=cfg.nsplit,
-        rng=cfg.rng,
-        use_batched=cfg.use_batched,
-    )
-    if feature < 0:
-        return _make_leaf(time_indices_full, event, cfg.n_causes, cfg.n_time_bins_full)
-
-    left_mask = X_binned[:, feature] <= bin_idx
-    node = HistTreeNode(feature=feature, bin_idx=bin_idx)
-    node.left = _build_node_hist(
-        X_binned[left_mask],
-        time_indices_split[left_mask],
-        time_indices_full[left_mask],
-        event[left_mask],
-        cfg,
-        depth + 1,
-    )
-    node.right = _build_node_hist(
-        X_binned[~left_mask],
-        time_indices_split[~left_mask],
-        time_indices_full[~left_mask],
-        event[~left_mask],
-        cfg,
-        depth + 1,
-    )
-    return node
-
-
 def _make_leaf(
     time_indices: np.ndarray,
     event: np.ndarray,
@@ -283,8 +147,8 @@ def _flatten_tree_hist(tree: HistTreeNode) -> FlatTree:
 def predict_tree_hist(tree: HistTreeNode | FlatTree, X_binned: np.ndarray) -> np.ndarray:
     """Predict leaf CIFs for each row of binned X.
 
-    Accepts either a ``HistTreeNode`` (legacy path) or a ``FlatTree``
-    (new default-mode path; Task 5 dispatch).
+    Accepts either a ``HistTreeNode`` (``equivalence="rfsrc"``) or a
+    ``FlatTree`` (default mode).
 
     Returns
     -------
@@ -347,8 +211,8 @@ def _flat_tree_chf_leaf_table(flat: FlatTree) -> np.ndarray:
 def predict_tree_hist_chf(tree: HistTreeNode | FlatTree, X_binned: np.ndarray) -> np.ndarray:
     """Predict leaf CHFs for each row of binned X.
 
-    Accepts either a ``HistTreeNode`` (legacy/rfsrc-aligned path; uses the
-    ``_flat_chf`` sister-tree cache) or a ``FlatTree`` (default-mode path;
+    Accepts either a ``HistTreeNode`` (``equivalence="rfsrc"``; uses the
+    ``_flat_chf`` sister-tree cache) or a ``FlatTree`` (default mode;
     materialises a Nelson-Aalen leaf table lazily from the persisted raw
     counts and caches it on the tree as ``_chf_leaf_table``).
 

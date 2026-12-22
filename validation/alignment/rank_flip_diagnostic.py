@@ -61,7 +61,7 @@ def _comprisk_per_bin_stats(
     n_time_bins: int,
     min_samples_leaf: int,
 ) -> np.ndarray:
-    """Pure-numpy shadow of _scan_feature (logrankCR), returning
+    """Pure-numpy shadow of the histogram split scan (logrankCR), returning
     the full per-bin stat vector in z-scale (|num|/sqrt(var)) so values
     are directly comparable to rfSRC's bin_stat_CR delta."""
     n_node = X_binned_col.shape[0]

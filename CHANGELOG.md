@@ -41,9 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before this change.
   `cause=k` splits exactly as the one-hot weight vector with 1 at cause
   k. Candidates with the same counts at every event time, or mirrored
-  counts, tie without exact arithmetic. Fitting takes about 5% to 15%
-  longer in default mode (100 trees, one thread: pbc 0.20 s to 0.23 s, hd
-  0.30 s to 0.32 s); reference mode takes about the same time.
+  counts, tie without exact arithmetic. Fitting is still faster than in
+  0.12.0, because the split search now skips empty bins and reference mode
+  counts each node once (100 trees in default mode, one thread: pbc 0.20 s
+  to 0.15 s, hd 0.30 s to 0.21 s).
 - With `equivalence="rfsrc"` (or `rng_mode="rfsrc_aligned"`), the forest
   chooses splits by randomForestSRC's own rules. Each cut scores
   |num| / √var in floating point, as randomForestSRC computes it. A later

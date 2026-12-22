@@ -36,8 +36,8 @@ from comprisk._validation import (
     check_cause_weights,
     check_inputs,
     check_time_event,
-    prediction_indices,
     record_feature_names,
+    time_projection,
     validate_forest_X,
 )
 from comprisk.metrics import concordance_index_cr
@@ -421,7 +421,7 @@ class CompetingRiskForest(BaseEstimator):
         n = X.shape[0]
         self.unique_times_ = np.sort(np.unique(time))
 
-        def build_one(idx, tree_rng):
+        def build_one(idx, seed):
             return build_tree(
                 X[idx],
                 time[idx],
@@ -432,14 +432,14 @@ class CompetingRiskForest(BaseEstimator):
                 min_samples_leaf=self.min_samples_leaf,
                 unique_times=self.unique_times_,
                 max_features=max_features,
-                rng=tree_rng,
+                rng=np.random.RandomState(seed),
                 splitrule=self.splitrule,
                 cause=int(self._default_cause()),
                 cause_weights=self._cause_weights_arr,
                 nsplit=self._resolved_nsplit_,
             )
 
-        self.trees_, self.oob_indices_ = self._build_ensemble(n, build_one)
+        self.trees_, self.oob_indices_ = self._build_ensemble(n, build_one, self.n_jobs)
         return self
 
     def _fit_default(self, X, time, event, max_features):
@@ -489,10 +489,8 @@ class CompetingRiskForest(BaseEstimator):
             t_idx_split = np.where(t_idx_full >= 0, full_to_split[t_idx_full], -1).astype(np.int32)
             n_time_bins_split = int(self._split_ntime_eff_)
 
-        rng_mode = self._rng_mode_eff_
-
         # rng_mode="numpy" builds flat trees; "rfsrc_aligned" grows its own.
-        use_flat_path = rng_mode == "numpy"
+        use_flat_path = self._rng_mode_eff_ == "numpy"
 
         # Validate device against the resolved path BEFORE backend resolution
         # so the error message names the actual conflict (rng_mode/equivalence)
@@ -531,9 +529,9 @@ class CompetingRiskForest(BaseEstimator):
             # (numba can't type None). Hoist event-cast outside the closure so
             # the per-tree fancy index doesn't re-allocate the event array.
             _flat_max_features = X_binned.shape[1] if max_features is None else max_features
-            _event_i32 = event if event.dtype == np.int32 else event.astype(np.int32, copy=False)
+            _event_i32 = event.astype(np.int32, copy=False)
 
-            def build_one_flat(idx, seed):
+            def build_one(idx, seed):
                 # Split kernel uses the coarse grid (n_time_bins_split) for speed;
                 # leaf accumulation uses the full grid (n_time_bins_full) so that
                 # leaf CIFs align with time_grid_ for prediction.
@@ -554,10 +552,8 @@ class CompetingRiskForest(BaseEstimator):
                     nsplit=self._resolved_nsplit_,
                     splitrule_code=splitrule_code,
                     cause=int(self._default_cause()),
-                    seed=int(seed),
+                    seed=seed,
                 )
-
-            builder = build_one_flat
         else:
             self._effective_device_ = "cpu"
             n_jobs_local = self.n_jobs
@@ -589,16 +585,12 @@ class CompetingRiskForest(BaseEstimator):
                     cause_weights=split_weights,
                 )
 
-            builder = build_one
-
-        self.trees_, self.oob_indices_ = self._build_ensemble(
-            n, builder, use_flat_path=use_flat_path, n_jobs=n_jobs_local
-        )
+        self.trees_, self.oob_indices_ = self._build_ensemble(n, build_one, n_jobs_local)
         return self
 
-    def _build_ensemble(
-        self, n, build_one, *, use_flat_path: bool = False, n_jobs: int | None = None
-    ):
+    def _build_ensemble(self, n, build_one, n_jobs):
+        """Draw each tree's rows and seed, then grow the trees with
+        ``build_one(rows, seed)``. Returns ``(trees, oob_indices)``."""
         if self._rng_mode_eff_ not in ("numpy", "rfsrc_aligned"):
             raise ValueError(
                 f"rng_mode must be 'numpy' or 'rfsrc_aligned'; got {self._rng_mode_eff_!r}"
@@ -626,15 +618,10 @@ class CompetingRiskForest(BaseEstimator):
         for i in range(self.n_estimators):
             idx, oob = self._sample_indices(rng, n)
             tree_seed = int(rng.randint(0, 2**31))
-            if rfsrc_seeds is not None:
-                tree_arg = rfsrc_seeds[i]
-            else:
-                tree_arg = tree_seed if use_flat_path else np.random.RandomState(tree_seed)
-            prepared.append((idx, oob, tree_arg))
+            prepared.append((idx, oob, tree_seed if rfsrc_seeds is None else rfsrc_seeds[i]))
 
-        effective_n_jobs = self.n_jobs if n_jobs is None else n_jobs
-        trees = Parallel(n_jobs=effective_n_jobs, prefer="threads")(
-            delayed(build_one)(idx, tree_rng) for idx, _, tree_rng in prepared
+        trees = Parallel(n_jobs=n_jobs, prefer="threads")(
+            delayed(build_one)(idx, seed) for idx, _, seed in prepared
         )
         oob_indices = [oob for _, oob, _ in prepared]
         # Per-tree inbag counts (n, ntree) int32 — feeds rfSRC's
@@ -807,29 +794,8 @@ class CompetingRiskForest(BaseEstimator):
         interpolate (linear indexing commutes with summation).
         """
         X_input, predict_fn = self._prepare_predict_inputs(X, ref_predict_fn, hist_predict_fn)
-        project = (
-            (lambda arr: arr)
-            if times is None
-            else self._make_time_projection(as_array(times, "Prediction times", np.float64))
-        )
+        project = (lambda arr: arr) if times is None else time_projection(self.unique_times_, times)
         return self._ensemble_mean(X_input, predict_fn, project)
-
-    def _make_time_projection(self, times: np.ndarray):
-        """Build a closure that projects ``(n, n_causes, n_time_full)`` arrays
-        onto ``times`` via right-continuous step interpolation. Indices are
-        precomputed once so per-tree projection is a single fancy-index op."""
-        idx = prediction_indices(self.unique_times_, times)
-        take = np.clip(idx, 0, None)
-        before = idx < 0
-        before_any = bool(before.any())
-
-        def _project(arr):
-            out = arr[:, :, take]
-            if before_any:
-                out[:, :, before] = 0.0
-            return out
-
-        return _project
 
     def _resolve_cause(self, cause: int | None) -> int:
         """``cause``, defaulting to the forest's, checked against the fitted causes."""
@@ -889,24 +855,21 @@ class CompetingRiskForest(BaseEstimator):
         # Per-tree projection to (n,) keeps the accumulator small instead of
         # materialising the (n, n_causes, n_time) ensemble tensor.
         if kind == "integrated_cif":  # the predict_oob_risk / rfSRC score
-            X_input, predict_fn = self._prepare_predict_inputs(X, predict_tree, predict_tree_hist)
+            X_input, _ = self._prepare_predict_inputs(X, predict_tree, predict_tree_hist)
             rows = slice(None)
             mean, _ = _mean_integrated_risk(
                 lambda: ((tree, rows, X_input) for tree in self.trees_),
                 len(X_input),
                 [cause],
                 self.unique_times_,
-                predict_fn,
             )
             return mean[0]
-        else:
-            fns = (predict_tree_chf, predict_tree_hist_chf)
-
-            def project(arr):
-                return arr[:, cause - 1, :].sum(axis=-1)
-
-        X_input, predict_fn = self._prepare_predict_inputs(X, *fns)
-        return self._ensemble_mean(X_input, predict_fn, project)
+        X_input, predict_fn = self._prepare_predict_inputs(
+            X, predict_tree_chf, predict_tree_hist_chf
+        )
+        return self._ensemble_mean(
+            X_input, predict_fn, lambda arr: arr[:, cause - 1, :].sum(axis=-1)
+        )
 
     def predict_oob_risk(self, cause: int | None = None) -> np.ndarray:
         """Per-row OOB ensemble risk on the training set: the integrated CIF.
@@ -926,17 +889,9 @@ class CompetingRiskForest(BaseEstimator):
         if not getattr(self, "_oob_available_", False):
             raise ValueError(f"predict_oob_risk needs {_OOB_REQUIREMENT}")
         cause = self._resolve_cause(cause)
-        from comprisk._importance import _ensemble_oob_predictions, _oob_training_data
+        from comprisk._importance import _ensemble_oob_predictions, _oob_inputs
 
-        X_train = _oob_training_data(self)
-        bin_edges = getattr(self, "bin_edges_", None)
-        pred, _ = _ensemble_oob_predictions(
-            self,
-            X_train,
-            causes=[cause],
-            bin_edges=bin_edges,
-            time_grid=self.unique_times_,
-        )
+        pred, _ = _ensemble_oob_predictions(self, _oob_inputs(self), causes=[cause])
         return pred[0]
 
     def oob_score(self, cause: int | None = None) -> float:

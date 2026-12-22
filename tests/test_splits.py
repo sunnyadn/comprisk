@@ -3,7 +3,7 @@
 import numpy as np
 
 from comprisk._splits import (
-    _logrank_parts_lau,
+    _logrank_parts,
     bin_times,
     composite_log_rank_statistic,
     find_best_split,
@@ -28,7 +28,7 @@ def test_log_rank_ignores_non_cause_events():
     tb = bin_times(time, event)
     left = np.array([True, True, False, False])
     # No cause-1 events → the cause-1 numerator is zero
-    num, _, _ = _logrank_parts_lau(tb, left, cause=1)
+    num, _, _ = _logrank_parts(tb, left, 1, lau=True)
     assert num == 0.0
 
 
@@ -38,7 +38,7 @@ def test_composite_equals_single_cause_when_one_cause():
     event = np.array([1, 0, 1, 0, 1])
     tb = bin_times(time, event)
     left = np.array([True, True, False, False, False])
-    num, var, _ = _logrank_parts_lau(tb, left, cause=1)
+    num, var, _ = _logrank_parts(tb, left, 1, lau=True)
     single = num**2 / var
     composite = composite_log_rank_statistic(tb, left, n_causes=1)
     assert np.isclose(single, composite)
@@ -50,8 +50,8 @@ def test_composite_pools_numerators_and_variances_across_causes():
     event = np.array([1, 2, 1, 2, 1, 2])
     tb = bin_times(time, event)
     left = np.array([True, True, True, False, False, False])
-    num1, var1, _ = _logrank_parts_lau(tb, left, cause=1)
-    num2, var2, _ = _logrank_parts_lau(tb, left, cause=2)
+    num1, var1, _ = _logrank_parts(tb, left, 1, lau=True)
+    num2, var2, _ = _logrank_parts(tb, left, 2, lau=True)
     pooled = (num1 + num2) ** 2 / (var1 + var2)
     composite = composite_log_rank_statistic(tb, left, n_causes=2)
     assert np.isclose(composite, pooled)
@@ -63,8 +63,8 @@ def test_composite_differs_from_sum_of_per_cause_stats():
     event = np.array([1, 2, 1, 2, 1, 2])
     tb = bin_times(time, event)
     left = np.array([True, True, True, False, False, False])
-    num1, var1, _ = _logrank_parts_lau(tb, left, cause=1)
-    num2, var2, _ = _logrank_parts_lau(tb, left, cause=2)
+    num1, var1, _ = _logrank_parts(tb, left, 1, lau=True)
+    num2, var2, _ = _logrank_parts(tb, left, 2, lau=True)
     c1, c2 = num1**2 / var1, num2**2 / var2
     composite = composite_log_rank_statistic(tb, left, n_causes=2)
     # Under the new pooled formula these are not equal; signed numerators
@@ -112,15 +112,15 @@ def test_logrank_parts_std_uses_standard_at_risk():
     # Setup: at t=1, cause-2 event; at t=2, cause-1 event in the left child.
     # With standard at-risk, the cause-2 subject is gone at t=2 — so n_P(2) = 3,
     # not 4 (Lau-inclusive would have 4). This gives a different numerator.
-    from comprisk._splits import _logrank_parts_lau, _logrank_parts_std, bin_times
+    from comprisk._splits import _logrank_parts, bin_times
 
     time = np.array([1.0, 2.0, 3.0, 4.0])
     event = np.array([2, 1, 1, 1])
     tb = bin_times(time, event)
     left = np.array([True, True, False, False])
 
-    num_lau, var_lau, _ = _logrank_parts_lau(tb, left, cause=1)
-    num_std, var_std, _ = _logrank_parts_std(tb, left, cause=1)
+    num_lau, var_lau, _ = _logrank_parts(tb, left, 1, lau=True)
+    num_std, var_std, _ = _logrank_parts(tb, left, 1, lau=False)
 
     # The numerators must differ because the at-risk sets differ at t=2
     # (Lau adds back the cause-2 subject at t=1; standard does not).
@@ -130,15 +130,15 @@ def test_logrank_parts_std_uses_standard_at_risk():
 
 def test_logrank_parts_std_equals_lau_when_no_competing_events():
     """When all events are cause 1, Lau add-back is zero; std must equal Lau exactly."""
-    from comprisk._splits import _logrank_parts_lau, _logrank_parts_std, bin_times
+    from comprisk._splits import _logrank_parts, bin_times
 
     time = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     event = np.array([1, 0, 1, 0, 1, 1])  # only cause 1 events + some censoring
     tb = bin_times(time, event)
     left = np.array([True, True, True, False, False, False])
 
-    num_lau, var_lau, _ = _logrank_parts_lau(tb, left, cause=1)
-    num_std, var_std, _ = _logrank_parts_std(tb, left, cause=1)
+    num_lau, var_lau, _ = _logrank_parts(tb, left, 1, lau=True)
+    num_std, var_std, _ = _logrank_parts(tb, left, 1, lau=False)
 
     assert np.isclose(num_lau, num_std)
     assert np.isclose(var_lau, var_std)
@@ -146,21 +146,21 @@ def test_logrank_parts_std_equals_lau_when_no_competing_events():
 
 def test_logrank_parts_std_numerator_hand_computed():
     """Pin exact numerator for a small hand-traced example."""
-    from comprisk._splits import _logrank_parts_std, bin_times
+    from comprisk._splits import _logrank_parts, bin_times
 
     time = np.array([1.0, 2.0, 3.0, 4.0])
     event = np.array([2, 1, 1, 1])
     tb = bin_times(time, event)
     left = np.array([True, True, False, False])
 
-    num, _var, _ = _logrank_parts_std(tb, left, cause=1)
+    num, _var, _ = _logrank_parts(tb, left, 1, lau=False)
     # See P3a Task 2 review notes: expected numerator = 2/3 (only t=2 contributes).
     assert np.isclose(num, 2.0 / 3.0)
 
 
 def test_cause_specific_log_rank_single_cause_matches_std_components():
     from comprisk._splits import (
-        _logrank_parts_std,
+        _logrank_parts,
         bin_times,
         cause_specific_log_rank_statistic,
     )
@@ -170,7 +170,7 @@ def test_cause_specific_log_rank_single_cause_matches_std_components():
     tb = bin_times(time, event)
     left = np.array([True, True, True, False, False])
 
-    num, var, _ = _logrank_parts_std(tb, left, cause=1)
+    num, var, _ = _logrank_parts(tb, left, 1, lau=False)
     expected = num**2 / var if var >= 1e-12 else 0.0
     stat = cause_specific_log_rank_statistic(tb, left, cause=1)
     assert np.isclose(stat, expected)
@@ -189,7 +189,7 @@ def test_cause_specific_log_rank_degenerate_splits_return_zero():
 def test_cause_specific_log_rank_weighted_pools_weighted_components():
     """Weighted form: (Σ_k w_k num_k)² / (Σ_k w_k² var_k)."""
     from comprisk._splits import (
-        _logrank_parts_std,
+        _logrank_parts,
         bin_times,
         cause_specific_log_rank_statistic,
     )
@@ -199,8 +199,8 @@ def test_cause_specific_log_rank_weighted_pools_weighted_components():
     tb = bin_times(time, event)
     left = np.array([True, True, True, False, False, False])
 
-    num1, var1, _ = _logrank_parts_std(tb, left, cause=1)
-    num2, var2, _ = _logrank_parts_std(tb, left, cause=2)
+    num1, var1, _ = _logrank_parts(tb, left, 1, lau=False)
+    num2, var2, _ = _logrank_parts(tb, left, 2, lau=False)
     w = np.array([0.75, 0.25])
     expected = (w[0] * num1 + w[1] * num2) ** 2 / (w[0] ** 2 * var1 + w[1] ** 2 * var2)
 

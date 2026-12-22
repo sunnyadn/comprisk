@@ -1,44 +1,14 @@
 """Tests for histogram-mode trees: node dataclass, leaf counts, predict."""
 
 import numpy as np
-import pytest
 
-from comprisk._binning import apply_bins, fit_bin_edges
 from comprisk._hist_tree import (
+    HistTreeNode,
     _leaf_counts,
-    build_tree_hist,
+    _make_leaf,
     predict_tree_hist,
+    predict_tree_hist_chf,
 )
-
-
-def _make_binned_data(n=60, p=3, n_bins=8, seed=42):
-    """Generate random binned X, time, event arrays for histogram-split tests.
-
-    Returns a dict with keys: X, X_binned, bin_edges, time, event, t_idx,
-    n_bins, n_time_bins, p, selected (np.arange(p, dtype=int64)).
-    """
-    rng = np.random.default_rng(seed)
-    X = rng.uniform(0, 10, size=(n, p))
-    time = rng.uniform(1.0, 10.0, n).astype(np.float64)
-    event = rng.integers(0, 3, n).astype(np.int64)
-    event[0] = 1
-    event[1] = 2
-    bin_edges = fit_bin_edges(X, n_bins=n_bins)
-    X_binned = apply_bins(X, bin_edges)
-    unique_t = np.sort(np.unique(time))
-    t_idx = (np.searchsorted(unique_t, time, side="right") - 1).astype(np.int32)
-    return {
-        "X": X,
-        "X_binned": X_binned,
-        "bin_edges": bin_edges,
-        "time": time,
-        "event": event,
-        "t_idx": t_idx,
-        "n_bins": n_bins,
-        "n_time_bins": len(unique_t),
-        "p": p,
-        "selected": np.arange(p, dtype=np.int64),
-    }
 
 
 def test_leaf_counts_shapes_and_dtypes():
@@ -75,96 +45,18 @@ def test_leaf_cif_from_counts_matches_aalen_johansen():
     np.testing.assert_allclose(cif_hist, cif_ref, atol=1e-10)
 
 
-def test_build_tree_hist_splits_separable_data():
-    # 10 samples: bin 0 cause-1 at t=0, bin 1 censored at t=1
-    X_binned = np.zeros((10, 1), dtype=np.uint8)
-    X_binned[5:, 0] = 1
-    t_idx = np.concatenate([np.zeros(5, dtype=np.int32), np.ones(5, dtype=np.int32)])
-    ev = np.concatenate([np.ones(5, dtype=np.int64), np.zeros(5, dtype=np.int64)])
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=1,
-        n_bins=2,
-        n_time_bins=2,
-        max_depth=3,
-        min_samples_split=2,
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
-    assert tree.is_leaf is False
-    assert tree.feature == 0
-    assert tree.bin_idx == 0
-    assert tree.left.is_leaf is True
-    assert tree.right.is_leaf is True
-
-
-def test_build_tree_hist_respects_max_depth():
-    X_binned = np.array([[0], [1]] * 10, dtype=np.uint8)
-    t_idx = np.array([0, 1] * 10, dtype=np.int32)
-    ev = np.array([1, 0] * 10, dtype=np.int64)
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=1,
-        n_bins=2,
-        n_time_bins=2,
-        max_depth=0,
-        min_samples_split=2,
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
-    assert tree.is_leaf is True  # depth 0 ⇒ immediate leaf
-
-
 def test_predict_tree_hist_returns_leaf_cif():
-    # Build a tree that splits samples into left (all events) vs right (all censored)
-    X_binned = np.zeros((10, 1), dtype=np.uint8)
-    X_binned[5:, 0] = 1
-    t_idx = np.concatenate([np.zeros(5, dtype=np.int32), np.ones(5, dtype=np.int32)])
-    ev = np.concatenate([np.ones(5, dtype=np.int64), np.zeros(5, dtype=np.int64)])
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=1,
-        n_bins=2,
-        n_time_bins=2,
-        max_depth=3,
-        min_samples_split=2,
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
-    preds = predict_tree_hist(tree, X_binned)
-    # Left leaf: 5 events at t=0 ⇒ CIF jumps to 1.0 at t=0
-    assert preds[0, 0, 0] == 1.0
-    # Right leaf: 5 censored at t=1 ⇒ CIF stays 0
-    assert preds[5, 0, 0] == 0.0
-    assert preds[5, 0, 1] == 0.0
+    # Bin 0: five events at t=0. Bin 1: five subjects censored at t=1.
+    tree = HistTreeNode(feature=0, bin_idx=0)
+    tree.left = _make_leaf(np.zeros(5, dtype=np.int32), np.ones(5, dtype=np.int64), 1, 2)
+    tree.right = _make_leaf(np.ones(5, dtype=np.int32), np.zeros(5, dtype=np.int64), 1, 2)
+    preds = predict_tree_hist(tree, np.array([[0], [1]], dtype=np.uint8))
+    np.testing.assert_array_equal(preds, [[[1.0, 1.0]], [[0.0, 0.0]]])
 
 
 def test_predict_tree_hist_caches_flat_tree():
     X_binned = np.array([[0], [1]], dtype=np.uint8)
-    t_idx = np.array([0, 1], dtype=np.int32)
-    ev = np.array([1, 0], dtype=np.int64)
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=1,
-        n_bins=2,
-        n_time_bins=2,
-        max_depth=5,
-        min_samples_split=5,
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
+    tree = _make_leaf(np.array([0, 1], dtype=np.int32), np.array([1, 0], dtype=np.int64), 1, 2)
     predict_tree_hist(tree, X_binned)
     flat_first = tree._flat
     assert flat_first is not None
@@ -173,29 +65,12 @@ def test_predict_tree_hist_caches_flat_tree():
 
 
 def test_predict_tree_hist_chf_single_leaf():
-    """Forced-leaf histogram tree CHF equals the root nelson_aalen_from_counts."""
+    """A single-leaf tree's CHF is nelson_aalen_from_counts of the leaf."""
     from comprisk._estimators import nelson_aalen_from_counts
-    from comprisk._hist_tree import build_tree_hist, predict_tree_hist_chf
 
-    X_binned = np.array([[0], [1], [0], [1]], dtype=np.uint8)
     t_idx = np.array([0, 1, 2, 1], dtype=np.int32)
-    ev = np.array([1, 2, 1, 0], dtype=np.int64)
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=2,
-        n_bins=2,
-        n_time_bins=3,
-        max_depth=5,
-        min_samples_split=100,
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
-    assert tree.is_leaf
-
-    chf_pred = predict_tree_hist_chf(tree, X_binned)
+    tree = _make_leaf(t_idx, np.array([1, 2, 1, 0], dtype=np.int64), 2, 3)
+    chf_pred = predict_tree_hist_chf(tree, np.array([[0], [1], [0], [1]], dtype=np.uint8))
     chf_expected = nelson_aalen_from_counts(tree.event_counts_dense, tree.at_risk_dense, n_causes=2)
 
     assert chf_pred.shape == (4, 2, 3)
@@ -205,53 +80,15 @@ def test_predict_tree_hist_chf_single_leaf():
 
 def test_predict_tree_hist_chf_caches_flat_tree():
     X_binned = np.array([[0], [1]], dtype=np.uint8)
-    t_idx = np.array([0, 1], dtype=np.int32)
-    ev = np.array([1, 0], dtype=np.int64)
-    tree = build_tree_hist(
-        X_binned,
-        t_idx,
-        ev,
-        n_causes=1,
-        n_bins=2,
-        n_time_bins=2,
-        max_depth=5,
-        min_samples_split=5,  # forces the root to be a leaf
-        min_samples_leaf=1,
-        max_features=None,
-        rng=np.random.RandomState(0),
-    )
+    tree = _make_leaf(np.array([0, 1], dtype=np.int32), np.array([1, 0], dtype=np.int64), 1, 2)
     # Lazy initial state
     assert tree._chf is None
     assert tree._flat_chf is None
 
-    from comprisk._hist_tree import predict_tree_hist_chf
-
     predict_tree_hist_chf(tree, X_binned)
-
     flat_first = tree._flat_chf
     assert flat_first is not None
     assert tree._chf is not None  # materialized on first predict
 
     predict_tree_hist_chf(tree, X_binned)
     assert tree._flat_chf is flat_first  # cache reused, not rebuilt
-
-
-def test_build_tree_hist_nsplit_positive_requires_rng():
-    """nsplit > 0 without rng must raise."""
-    d = _make_binned_data(n=40, p=2, n_bins=8, seed=21)
-
-    with pytest.raises(ValueError, match="nsplit > 0 requires an rng"):
-        build_tree_hist(
-            d["X_binned"],
-            d["t_idx"],
-            d["event"],
-            n_causes=2,
-            n_bins=d["n_bins"],
-            n_time_bins=d["n_time_bins"],
-            max_depth=2,
-            min_samples_split=4,
-            min_samples_leaf=1,
-            max_features=None,
-            rng=None,
-            nsplit=2,
-        )
