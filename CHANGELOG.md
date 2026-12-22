@@ -17,10 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 What to do with results from 0.12.0:
 
-- Refit forests that use `cause_weights` in reference mode. When all the
-  weights were small, for example [6e-7, 3e-7], 0.12.0 left out valid
-  splits, and the cumulative incidence could be wrong while the C-index
-  stayed almost the same.
+- Refit forests that use `cause_weights` in reference mode with
+  `splitrule="logrank"`. When all the weights were small, for example
+  [6e-7, 3e-7], 0.12.0 left out valid splits, and the cumulative incidence
+  could be wrong while the C-index stayed almost the same.
 - Refit forests that use `equivalence="rfsrc"` or
   `rng_mode="rfsrc_aligned"`.
 - Other forests can also grow different trees, for example where two
@@ -143,13 +143,15 @@ The changes:
 - `cause_weights` must be non-negative, with at least one positive
   weight. Before, the forest accepted negative weights, and all-zero
   weights gave a tree with one leaf.
-- A forest `cause` must be an integer, and gives a TypeError otherwise.
+- A forest `cause` must be an integer.
   Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
   Numba or indexing error.
 - Numeric arrays, `cause`, `cencode` and `tau` must not hold dates or
   durations. Before, NumPy converted them to counts of their storage unit,
   and a missing one (`NaT`) to about -9.2e18, so a missing feature or query
   time could still give a finite prediction. Pass numbers, for example days.
+- Numeric arrays must not hold complex numbers. Before, NumPy dropped the
+  imaginary part.
 - Missing labels in `group` and `cengroup` raise an error. Before, some
   missing labels became a group of their own, for example a NaN in a list
   of strings, and others failed with an unrelated error.

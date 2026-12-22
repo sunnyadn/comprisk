@@ -282,6 +282,8 @@ def dated_copies(value):
     mixed.flat[0] = np.timedelta64("NaT")
     yield mixed
     yield mixed.tolist()
+    first, *rest = value  # a list whose first entry, or row, is an array of durations
+    yield [np.asarray(first).astype("timedelta64[ns]"), *rest]
 
 
 def test_every_numeric_input_rejects_dates_and_durations(data, fitted):
@@ -302,6 +304,25 @@ def test_every_numeric_input_rejects_dates_and_durations(data, fitted):
     assert not failures, "\n".join(failures)
 
 
+def test_every_numeric_input_rejects_complex_numbers(data, fitted):
+    def complex_copies(value):
+        if isinstance(value, dict):
+            return [{**value, k: c} for k, v in value.items() for c in complex_copies(v)]
+        if not isinstance(value, np.ndarray) or value.dtype.names:
+            return []
+        z = value + 1j
+        return [z, z.astype(object), [*z]]
+
+    checked = 0
+    for fn, kwargs in valid_calls(data, fitted).values():
+        for key in kwargs.keys() - {"group", "cengroup"}:
+            for bad in complex_copies(kwargs[key]):
+                with pytest.raises(ValueError, match="must hold real numbers"):
+                    fn(**{**kwargs, key: bad})
+                checked += 1
+    assert checked
+
+
 @pytest.mark.parametrize("unit", ["ns", "D"])
 def test_every_scalar_code_and_tau_rejects_durations(data, fitted, unit):
     x, t, e = data
@@ -318,6 +339,8 @@ def test_every_scalar_code_and_tau_rejects_durations(data, fitted, unit):
         (lambda cause: cr.CompetingRiskForest(cause=cause, **kw).fit(x, t, e), {}, "cause")
     )
     calls.append((lambda cause: cr.CumulativeIncidence([cause]).fit(t, e), {}, "cause"))
+    calls.append((fitted["forest"].predict_oob_risk, {}, "cause"))
+    calls.append((fitted["forest"].oob_score, {}, "cause"))
     for model in (cr.CauseSpecificCox, cr.FineGrayRegression, cr.PenalizedFineGrayRegression):
         for arg in ("cause", "cencode"):
             calls.append((lambda model=model, **kw: model(**kw).fit(x, t, e), {}, arg))
@@ -350,7 +373,7 @@ def test_pandas_dates_and_durations_are_rejected(data):
         cr.CompetingRiskForest(**kw).fit(x, pd.period_range("2020-01", periods=len(t), freq="M"), e)
 
 
-@pytest.mark.parametrize("kind", ["float", "object", "list", "None", "pd.NA", "NaT"])
+@pytest.mark.parametrize("kind", ["float", "object", "list", "0-d", "None", "pd.NA", "NaT"])
 def test_every_group_argument_rejects_missing_labels(data, fitted, kind):
     import pandas as pd
 
@@ -369,8 +392,10 @@ def test_every_group_argument_rejects_missing_labels(data, fitted, kind):
             else:
                 bad = words
                 bad[0] = {"None": None, "pd.NA": pd.NA}.get(kind, np.nan)
-                if kind == "list":
+                if kind in ("list", "0-d"):
                     bad = bad.tolist()
+                if kind == "0-d":
+                    bad[0] = np.array(np.nan)
             with pytest.raises(ValueError, match=f"{key} contains missing labels"):
                 fn(**{**kwargs, key: bad})
             checked.append(name)

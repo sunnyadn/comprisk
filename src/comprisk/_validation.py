@@ -76,27 +76,36 @@ def as_array(value, name: str, dtype=None) -> np.ndarray:
     first and checks later.
     """
     _reject_masked(value, name)
-    _reject_dates(value, name)
+    _reject_dates_and_complex(value, name)
     return np.asarray(value, dtype=dtype)
 
 
 _DATES = (np.datetime64, np.timedelta64, date, timedelta, pd.Period)
 
 
-def _reject_dates(value, name: str) -> None:
-    """Refuse dates and durations: scalars, and in lists and object arrays.
-    ``np.timedelta64`` counts as a ``numbers.Integral``."""
+def _reject_dates_and_complex(value, name: str) -> None:
+    """Refuse dates, durations and complex numbers: scalars, and in lists and
+    object arrays. ``np.timedelta64`` counts as a ``numbers.Integral``, and
+    NumPy drops the imaginary part of a complex number with only a warning."""
+    if isinstance(value, (list, tuple)):
+        # Converting the whole list can hide the type of an array inside it.
+        for item in value:
+            if isinstance(item, (list, tuple, np.ndarray)):
+                _reject_dates_and_complex(item, name)
     raw = np.asarray(value)
-    if raw.dtype.kind in "mM" or (
-        raw.dtype.kind == "O" and any(isinstance(v, _DATES) for v in raw.flat)
-    ):
+    held = raw.ravel() if raw.dtype.kind == "O" else ()
+    if raw.dtype.kind in "mM" or any(isinstance(v, _DATES) for v in held):
         raise ValueError(f"{name} must hold numbers, not dates or durations")
+    if raw.dtype.kind == "c" or any(isinstance(v, (complex, np.complexfloating)) for v in held):
+        raise ValueError(f"{name} must hold real numbers, not complex ones")
 
 
 def check_groups(value, name: str) -> np.ndarray:
     """Group labels of any type, none of them missing. ``np.unique`` would make
     a missing label a group of its own."""
     _reject_masked(value, name)
+    if isinstance(value, (list, tuple)):
+        value = [v[()] if isinstance(v, np.ndarray) and v.ndim == 0 else v for v in value]
     # Look at the labels as given: NumPy turns the NaN of a list of strings into "nan".
     if pd.isna(np.asarray(value, dtype=object)).any():
         raise ValueError(f"{name} contains missing labels")
@@ -195,7 +204,7 @@ def time_projection(grid, times):
 
 def _scalar_code(value, name):
     """Convert a scalar code without introducing a common floating dtype."""
-    _reject_dates(value, name)
+    _reject_dates_and_complex(value, name)
     if isinstance(value, (float, np.floating)):
         if not np.isfinite(value) or value != np.floor(value):
             raise ValueError(f"{name} must be a finite integer")
@@ -386,7 +395,7 @@ def check_cause(cause) -> int:
 def cause_code(value, n_causes: int, name: str = "cause") -> int:
     """``value`` as a Python int in ``[1, n_causes]``. Codes of different NumPy
     integer types would otherwise promote to float when combined in one array."""
-    _reject_dates(value, name)
+    _reject_dates_and_complex(value, name)
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{name} must be an integer event code; got {value!r}")
     code = int(value)
@@ -416,7 +425,7 @@ def check_tau(tau) -> float | None:
     """A truncation time: None, or a number that is not NaN and not negative."""
     if tau is None:
         return None
-    _reject_dates(tau, "tau")
+    _reject_dates_and_complex(tau, "tau")
     if isinstance(tau, (bool, np.bool_)) or not isinstance(tau, numbers.Real):
         raise ValueError(f"tau must be a number or None; got {tau!r}")
     tau = float(tau)
