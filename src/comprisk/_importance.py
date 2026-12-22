@@ -145,7 +145,8 @@ def _weighted_mean(
         if total <= 0:
             raise ValueError(f"cause_weights must sum to a positive value; got sum={total}")
         w = w / total
-    return (w[:, None] * stacked).sum(axis=0)
+    used = w > 0  # the importance of a cause without weight can be undefined
+    return (w[used, None] * stacked[used]).sum(axis=0)
 
 
 def _make_cause_scorer(cause: int):

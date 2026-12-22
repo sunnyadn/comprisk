@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import warnings
 from collections.abc import Callable
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -13,7 +14,7 @@ from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._binning import apply_bins, fit_bin_edges, value_edges
-from comprisk._estimators import _finish_cif, scale_by_power_of_two
+from comprisk._estimators import _finish_cif
 from comprisk._gpu_detect import detect_cuda
 from comprisk._hist_tree import predict_tree_hist, predict_tree_hist_chf
 from comprisk._importance import (
@@ -151,10 +152,11 @@ class CompetingRiskForest(BaseEstimator):
         rules instead (docs/equivalence-vs-rfsrc.md).
     cause : int or None, default=None
         1-based cause of interest, of any integer type. ``predict_risk``,
-        ``score``, ``oob_score`` and the importances use it when they are
-        not given one. ``splitrule="logrank"`` splits on it, exactly as with
-        the one-hot ``cause_weights``. ``splitrule="logrankCR"`` splits do
-        not use it, and ``cause_weights`` replaces it for splitting.
+        ``score`` and ``oob_score`` use it when they are not given one;
+        ``compute_importance`` covers every cause. ``splitrule="logrank"``
+        splits on this cause, exactly as with the one-hot
+        ``cause_weights``. ``splitrule="logrankCR"`` splits do not use it,
+        and ``cause_weights`` replaces it for splitting.
         ``None`` means cause 1. Under ``equivalence="rfsrc"`` it acts like
         randomForestSRC's ``cause``: ``None`` weights every cause by 1 when
         splitting, and a cause given here splits on that cause alone under
@@ -590,10 +592,11 @@ class CompetingRiskForest(BaseEstimator):
         reads ``cause`` and ``cause_weights`` as randomForestSRC reads its ``cause``."""
         if self._cause_weights_arr is not None:
             # They add up to 1, so their unit does not matter to the 1e-9 rules
-            # of the split search.
-            w = scale_by_power_of_two(self._cause_weights_arr)
-            with np.errstate(under="ignore"):
-                return w / w.sum()
+            # of the split search. Fractions round each share once, so only the
+            # exact ratios decide it.
+            w = [Fraction(float(v)) for v in self._cause_weights_arr]
+            total = sum(w)
+            return np.array([float(v / total) for v in w])
         if self.cause is None:
             return np.ones(self.n_causes_)
         weights = np.zeros(self.n_causes_)

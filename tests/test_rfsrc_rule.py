@@ -10,6 +10,7 @@ import copy
 import functools
 import inspect
 import pickle
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -205,6 +206,37 @@ def test_only_the_ratios_of_the_weights_matter(splitrule, unit):
     # weights are divided by their sum first, as randomForestSRC does.
     fit = functools.partial(_one_split, splitrule, equivalence="rfsrc")
     assert fit(cause_weights=[3 * unit, unit]) == fit(cause_weights=[3.0, 1.0]) == 1
+
+
+def test_proportional_weights_agree_at_the_edge_of_the_1e_9_rule():
+    # The second cut has a numerator and a deviation of half the second share
+    # of the weights, which is 2e-9: rounded up it scores 1, rounded down 0.
+    z = 2e-9 / (1 - 2e-9)
+    units = [u for u in map(float, range(1, 100)) if Fraction(u * z) == Fraction(u) * Fraction(z)]
+    assert {1.0, 3.0} < set(units)
+    cuts = set()
+    for unit in units:
+        f = CompetingRiskForest(
+            n_estimators=1, n_jobs=1, max_depth=1, min_samples_split=2, min_samples_leaf=1,
+            max_features=None, random_state=27, sampsize=1.0, nsplit=0, splitrule="logrank",
+            equivalence="rfsrc", cause_weights=[unit, unit * z],
+        )  # fmt: skip
+        f.fit([[0.0], [1.0], [2.0]], [1.0, 2.0, 3.0], [0, 2, 1])
+        cuts.add(f.trees_[0].bin_idx)
+    assert len(cuts) == 1
+
+
+def test_shares_of_the_weights_are_rounded_once():
+    rng = np.random.default_rng(5)
+    f = CompetingRiskForest(equivalence="rfsrc")
+    for _ in range(300):
+        w = rng.integers(1, 2**40, 3).astype(float) * 2.0 ** rng.integers(-60, 60)
+        f._cause_weights_arr = w
+        shares = f._rfsrc_split_weights()
+        total = sum(map(Fraction, w))
+        assert shares.tolist() == [float(Fraction(v) / total) for v in w]
+        f._cause_weights_arr = w * int(rng.integers(3, 2**12))
+        np.testing.assert_array_equal(f._rfsrc_split_weights(), shares)
 
 
 def test_weights_with_another_unit_give_the_same_trees():

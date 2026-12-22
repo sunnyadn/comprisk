@@ -246,8 +246,14 @@ def test_save_rejects_unsupported_configs(tmp_path) -> None:
     with pytest.raises(ValueError, match="not fitted"):
         CompetingRiskForest(n_estimators=2).save(tmp_path / "x.crm")
     m_ref, _ = _fit_default(mode="reference", n_estimators=2)
+    m, X = _fit_default(n_estimators=2)
+    m.save(tmp_path / "x.crm")
     with pytest.raises(NotImplementedError, match="flat-tree"):
         m_ref.save(tmp_path / "x.crm")
+    _assert_identical_predictions(comprisk.load(tmp_path / "x.crm"), m, X)  # still there
+    with open(tmp_path / "open.crm", "wb") as f:
+        m.save(f)
+    assert (tmp_path / "open.crm").read_bytes() == (tmp_path / "x.crm").read_bytes()
     m_rf, _ = _fit_default(equivalence="rfsrc", n_estimators=2)
     with pytest.raises(NotImplementedError, match="flat-tree"):
         m_rf.save(tmp_path / "x.crm")

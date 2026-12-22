@@ -55,6 +55,21 @@ def test_weighted_mean_respects_cause_weights():
     np.testing.assert_allclose(out, np.array([0.2, 0.25]))
 
 
+def test_composite_leaves_out_a_cause_without_weight():
+    # Cause 2 has no out-of-bag event, so its importance is undefined.
+    X = np.array([[-1.0], [1.0], [-1.0], [1.0], [2.0], [3.0]])
+    forest = CompetingRiskForest(
+        n_estimators=1, n_jobs=1, max_depth=1, min_samples_split=2, min_samples_leaf=1,
+        max_features=None, random_state=27, sampsize=4, nsplit=0, mode="reference",
+        splitrule="logrank", cause_weights=[1, 0],
+    )  # fmt: skip
+    forest.fit(X, [1, 5, 1, 5, 6, 7], [1, 1, 1, 1, 2, 1])
+    vimp = forest.compute_importance(n_jobs=1, random_state=27)
+    assert np.isnan(vimp["cause_2_vimp"]).all()
+    np.testing.assert_array_equal(vimp["composite_vimp"], vimp["cause_1_vimp"])
+    assert np.isfinite(vimp["composite_vimp"]).all()
+
+
 def test_weighted_mean_stacks_in_sorted_cause_order():
     # Insertion order differs from numeric order; result must use numeric order.
     per_cause = {2: np.array([1.0, 1.0]), 1: np.array([0.0, 0.0])}

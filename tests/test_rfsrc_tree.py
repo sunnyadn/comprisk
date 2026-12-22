@@ -232,9 +232,10 @@ def test_unknown_splitrule_raises():
         fast_tree(codes, time, event, seed=-1, kw=kw)
 
 
-def test_cuts_under_the_zero_rule_do_not_hide_better_ones():
-    # Most cuts have a numerator and a deviation of about 1e-11 with a large
-    # ratio. They score 0, so the screen must not measure others against them.
+def test_cuts_under_the_zero_rule_all_score_zero():
+    # Every numerator and deviation is below 1e-9, though their ratios are
+    # large. All cuts score 0, the first one stays the best, and it leaves 66
+    # rows on the right with 10 events of cause 1 by time 10.
     x = np.arange(67, dtype=float)[:, None]
     time, event = np.arange(67, 0, -1), [2] + [1] * 66
     weights = np.array([2.0**-35, 1.0])
@@ -253,7 +254,23 @@ def test_cuts_under_the_zero_rule_do_not_hide_better_ones():
     # With the last rows tied there are few cuts, and all are scored directly.
     cif = [forest.fit(z, time, event).predict_cif([[66.0]], [10]) for z in (x, np.minimum(x, 64))]
     np.testing.assert_array_equal(cif[0], cif[1])
-    assert cif[0][0, 0, 0] == pytest.approx(0.1515, abs=1e-4)
+    assert cif[0][0, 0, 0] == pytest.approx(10 / 66, rel=1e-15)
+
+
+def test_a_cut_above_the_zero_rule_wins_over_cuts_under_it():
+    # Only the last cut separates the two rows at risk at the event of cause 2.
+    # Every other cut has cause 1 alone, with parts below 1e-9, and scores 0.
+    n = 200
+    event = np.ones(n, dtype=int)
+    event[-2] = 2
+    weights = np.array([2.0**-38, 1.0])
+    rows = np.arange(n)
+    screened, direct = best_cuts(rows, rows, event, weights / weights.sum(), subdist=False)
+    assert screened == direct
+    assert direct[1] == n - 1
+    assert direct[0] == pytest.approx(1.0, abs=1e-6)
+    zero = best_cuts(np.minimum(rows, n - 2), rows, event, weights / weights.sum(), subdist=False)
+    assert zero[0] == zero[1] == (0.0, 1)
 
 
 def best_cuts(x, time, event, weights, subdist):

@@ -199,6 +199,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reference forests do not save leaf tables in a pickle. They discard the
   tables in pickles from earlier versions and compute them again from the
   stored counts.
+- `save()` writes the file only after the whole model is converted. Before,
+  a `save()` that raised, for example for a reference forest, left an
+  earlier file at that path empty.
+- Composite importance leaves out causes with weight 0. Before, it was NaN
+  when the importance of such a cause was undefined.
 - Composite importance scales the cause weights before it adds them, so
   very large weights do not overflow. Scaling a weight far below the
   largest no longer stops a fit run under `np.errstate(all="raise")`; such

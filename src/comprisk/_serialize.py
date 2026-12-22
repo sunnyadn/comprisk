@@ -4,8 +4,10 @@ so no pickled code executes on load. Full docs: docs/persistence.md."""
 
 from __future__ import annotations
 
+import io
 import json
 import zipfile
+from pathlib import Path
 
 import numpy as np
 
@@ -392,8 +394,14 @@ def save_estimator(estimator, path, *, compress: bool = True) -> None:
     if cls not in _SAVERS:
         raise NotImplementedError(f"save() is not implemented for {cls}")
     compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
-    with zipfile.ZipFile(path, "w", compression=compression, compresslevel=3) as zf:
+    # In memory first: a model that cannot be saved must not empty the old file.
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=compression, compresslevel=3) as zf:
         _SAVERS[cls](estimator, zf)
+    if hasattr(path, "write"):
+        path.write(archive.getbuffer())
+    else:
+        Path(path).write_bytes(archive.getbuffer())
 
 
 def load(path):
