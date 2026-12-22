@@ -410,8 +410,7 @@ single-tree wall (kernels themselves are 4 % of total). The full GPU
 rewrite is scheduled for v1.1; until then `device="cuda"` is a preview
 flag for benchmarking and for users with low-p problems.
 
-`device="cuda"` is incompatible with `equivalence="rfsrc"` /
-`rng_mode="rfsrc_aligned"`.
+`device="cuda"` is incompatible with `equivalence="rfsrc"`.
 
 ## 10. Migrating from rfSRC
 
@@ -422,7 +421,7 @@ to the Z-cell numerical floor:
 ```python
 forest = CompetingRiskForest(
     n_estimators=100,
-    equivalence="rfsrc",       # bundles rng_mode='rfsrc_aligned' + split_ntime=None
+    equivalence="rfsrc",       # rfSRC's random numbers and split rules, all event times
     random_state=42,           # explicit random_state required
 ).fit(X, time, event)
 

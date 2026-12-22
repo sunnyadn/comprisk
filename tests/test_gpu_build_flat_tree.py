@@ -1,6 +1,8 @@
 """Integration tests for build_flat_tree_gpu — shape, depth, leaf count
 sanity. Determinism gates are in test_gpu_cpu_equivalence.py."""
 
+import pickle
+
 import numpy as np
 import pytest
 
@@ -105,6 +107,12 @@ def test_build_flat_tree_gpu_leaf_n_counts_in_bag_rows_per_leaf():
     np.testing.assert_array_equal(
         flat.leaf_n, np.bincount(leaves, minlength=flat.leaf_table.shape[0])
     )
+    # TreeSHAP adds the covers up from the last node to the first.
+    inner = np.flatnonzero(~flat.is_leaf_flags)
+    assert (np.minimum(flat.left_children, flat.right_children)[inner] > inner).all()
+    # Loading rebuilds the tables from the counts on the CPU.
+    again = pickle.loads(pickle.dumps(flat))
+    np.testing.assert_allclose(again.leaf_table, flat.leaf_table, rtol=1e-14, atol=0)
 
 
 @pytest.mark.parametrize("n_causes", [2, 3])

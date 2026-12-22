@@ -1,4 +1,4 @@
-"""Random numbers of ``rng_mode="rfsrc_aligned"``.
+"""Random numbers of ``equivalence="rfsrc"``.
 
 Two things live here. :func:`derive_per_tree_seeds` turns the user's seed into
 one seed per tree. The numba functions below it are the stream of uniform

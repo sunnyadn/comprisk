@@ -322,7 +322,7 @@ def compare_cell(
     )
 
 
-def run(datasets, seeds, configs, *, rlib=None, rng=None, logrank_cause=None):
+def run(datasets, seeds, configs, *, rlib=None, rng=None, weights=None):
     from validation.datasets import load as load_dataset
     from validation.splits import _SPLITS_DIR
 
@@ -336,7 +336,6 @@ def run(datasets, seeds, configs, *, rlib=None, rng=None, logrank_cause=None):
                 r = sp[sp["seed"] == seed % 10]
                 tr = np.sort(r.loc[r["fold"] == "train", "sample_id"].to_numpy(np.int64))
                 te = np.sort(r.loc[r["fold"] == "test", "sample_id"].to_numpy(np.int64))
-                cause = logrank_cause if cfg.splitrule == "logrank" else None
                 res = compare_cell(
                     X,
                     time,
@@ -347,7 +346,8 @@ def run(datasets, seeds, configs, *, rlib=None, rng=None, logrank_cause=None):
                     seed,
                     rlib=rlib,
                     rng=rng,
-                    cause=cause,
+                    cause=weights,
+                    extra=None if weights is None else {"cause_weights": weights},
                     protocol=protocol,
                 )
                 res.update(dataset=ds, config=cfg.name, seed=seed)
@@ -377,13 +377,16 @@ def main(argv=None):
     ap.add_argument("--configs", nargs="*", default=None)
     ap.add_argument("--rlib", default=None)
     ap.add_argument("--rng", default=None)
+    ap.add_argument(
+        "--weights", nargs="*", type=float, default=None, help="one weight per cause, for both"
+    )
     ap.add_argument("--out", default=None, help="write per-cell results as JSON lines")
     a = ap.parse_args(argv)
     configs = CONFIGS if not a.configs else tuple(c for c in CONFIGS if c.name in a.configs)
     import comprisk
 
     print(f"comprisk {comprisk.__version__} from {os.path.dirname(comprisk.__file__)}", flush=True)
-    df = run(a.datasets, a.seeds, configs, rlib=a.rlib, rng=a.rng)
+    df = run(a.datasets, a.seeds, configs, rlib=a.rlib, rng=a.rng, weights=a.weights)
     if a.out:
         df.to_json(a.out, orient="records", lines=True)
     print(summarize(df).to_string(index=False))

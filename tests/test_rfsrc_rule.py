@@ -69,16 +69,6 @@ def test_exact_ties_go_to_the_first_drawn_feature(X, time, event, protocol):
     assert _roots(X, time, event, protocol) == FIRST_DRAWN[protocol]
 
 
-@PROTOCOLS
-@pytest.mark.parametrize("splitrule", ["logrankCR", "logrank"])
-def test_aligned_rng_mode_without_the_preset_keeps_the_first_drawn_feature(protocol, splitrule):
-    # The rule belongs to rng_mode="rfsrc_aligned", which the preset selects.
-    time, event = [2, 4, 4, 4, 2], [1, 0, 0, 0, 2]
-    kw = dict(equivalence=None, rng_mode="rfsrc_aligned", split_ntime=None)
-    got = _roots(_X5, time, event, protocol, splitrule=splitrule, **kw)
-    assert got == FIRST_DRAWN[protocol]
-
-
 def _preorder(forest, X):
     Xb = apply_bins(X, forest.bin_edges_)
     out = []
@@ -231,16 +221,22 @@ def test_weights_with_another_unit_give_the_same_trees():
         np.testing.assert_array_equal(cif(unit), cif(1.0))
 
 
-def test_without_the_preset_cause_and_weights_mean_what_they_mean_elsewhere():
-    # Only equivalence="rfsrc" reads them as randomForestSRC's `cause`.
-    fit = functools.partial(_one_split, rng_mode="rfsrc_aligned")
-    assert fit("logrank") == fit("logrank", cause=1) == 1
-    composite = fit("logrankCR")
-    assert fit("logrankCR", cause=1) == composite
-    assert fit("logrankCR", cause_weights=[1.0, 0.0]) == composite
-    assert fit("logrankCR", cause_weights=[0.0, 1.0]) == composite
-    with pytest.raises(NotImplementedError, match="cause_weights"):
-        fit("logrank", cause_weights=[1.0, 0.0])
+@pytest.mark.parametrize("splitrule", ["logrankCR", "logrank"])
+@pytest.mark.parametrize("kw", [{}, {"cause": 2}, {"cause_weights": [2.0, 1.0]}])
+def test_the_old_name_of_the_preset_grows_the_same_forest(splitrule, kw):
+    X, time, event = _continuous()
+
+    def fit(**preset):
+        f = CompetingRiskForest(
+            n_estimators=3, random_state=1, n_jobs=1, splitrule=splitrule, **kw, **preset
+        )
+        return f.fit(X, time, event)
+
+    new = fit(equivalence="rfsrc")
+    with pytest.warns(FutureWarning, match="equivalence='rfsrc'"):
+        old = fit(rng_mode="rfsrc_aligned")
+    np.testing.assert_array_equal(old.predict_cif(X), new.predict_cif(X))
+    np.testing.assert_array_equal(old.inbag_, new.inbag_)
 
 
 def test_a_value_of_zero_is_kept_where_underflow_raises():
@@ -275,14 +271,17 @@ def test_refitting_a_default_forest_of_an_earlier_release_keeps_every_cause():
     # Their default cause was 1, which the composite splits did not use.
     X, time, event = _continuous()
 
-    def reload(**kw):
-        f = CompetingRiskForest(n_estimators=3, random_state=1, n_jobs=1, equivalence="rfsrc", **kw)
+    def reload(equivalence="rfsrc", **kw):
+        f = CompetingRiskForest(
+            n_estimators=3, random_state=1, n_jobs=1, equivalence=equivalence, **kw
+        )
         state = f.__getstate__()
         del state["_pickle_version"], state["rfsrc_rng_version"]
         old = CompetingRiskForest.__new__(CompetingRiskForest)
         old.__setstate__(state)
         return old
 
+    assert reload(cause=1, equivalence=None, rng_mode="rfsrc_aligned").cause is None
     old = reload(cause=1)
     assert old.rfsrc_rng_version == "3.2.3"
     new = CompetingRiskForest(

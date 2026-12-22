@@ -147,9 +147,8 @@ class CompetingRiskForest(BaseEstimator):
         candidates on the exact statistic of the counts: when two
         candidates tie exactly, the one tried first wins, and a node whose
         best statistic is exactly zero is a leaf. Under
-        ``equivalence="rfsrc"`` or ``rng_mode="rfsrc_aligned"`` the forest
-        follows randomForestSRC's own rules instead
-        (docs/equivalence-vs-rfsrc.md).
+        ``equivalence="rfsrc"`` the forest follows randomForestSRC's own
+        rules instead (docs/equivalence-vs-rfsrc.md).
     cause : int or None, default=None
         1-based cause of interest, of any integer type. ``predict_risk``,
         ``score``, ``oob_score`` and the importances use it when they are
@@ -194,11 +193,12 @@ class CompetingRiskForest(BaseEstimator):
         (n≲500) prefer ``50`` or ``None``: undersampling dominates
         coarsening loss when there are few unique event times.
     equivalence : {None, "rfsrc"}, default=None
-        Preset for cross-library predictive alignment. ``"rfsrc"`` sets
-        ``rng_mode="rfsrc_aligned"``, disables split-scoring time-grid
-        coarsening (``split_ntime=None``), and removes the ``time_grid``
-        cap so all unique event times are used — matching rfSRC's default
-        behaviour.
+        Preset for cross-library predictive alignment. ``"rfsrc"`` draws
+        random numbers and chooses splits as randomForestSRC does, disables
+        split-scoring time-grid coarsening (``split_ntime=None``), and
+        removes the ``time_grid`` cap so all unique event times are used —
+        matching rfSRC's default behaviour. ``rng_mode="rfsrc_aligned"``
+        means the same, with a warning.
         Requires an explicit ``random_state``. Conflicts with explicit
         ``rng_mode`` / ``split_ntime`` raise at fit time.
 
@@ -233,11 +233,10 @@ class CompetingRiskForest(BaseEstimator):
         ``device="cuda"`` explicitly to opt into the GPU path; the full
         GPU rewrite is scheduled for v1.1. ``"cuda"`` requires the optional
         ``comprisk[gpu]`` install and is incompatible with
-        ``equivalence="rfsrc"`` / ``rng_mode="rfsrc_aligned"``.
+        ``equivalence="rfsrc"``.
     rfsrc_rng_version : {"3.10.0", "3.2.3"}, default="3.10.0"
-        Which randomForestSRC seed protocol ``equivalence="rfsrc"`` (and
-        ``rng_mode="rfsrc_aligned"``) follows when it turns
-        ``random_state`` into one seed per tree. ``"3.10.0"`` is
+        Which randomForestSRC seed protocol ``equivalence="rfsrc"`` follows
+        when it turns ``random_state`` into one seed per tree. ``"3.10.0"`` is
         randomForestSRC's default since 3.10.0; ``"3.2.3"`` matches its
         earlier releases and ``rfsrc.RNGversion("3.2.3")``. Ignored
         otherwise. Forests pickled before this option existed refit with
@@ -321,7 +320,7 @@ class CompetingRiskForest(BaseEstimator):
             state.pop("_feature_importances_cache", None)  # it predicted differently
             # The default cause was 1, and these splits did not use it.
             if (
-                state.get("equivalence") == "rfsrc"
+                (state.get("equivalence") == "rfsrc" or state.get("rng_mode") == "rfsrc_aligned")
                 and state.get("splitrule") == "logrankCR"
                 and state.get("cause") == 1
             ):
@@ -384,8 +383,7 @@ class CompetingRiskForest(BaseEstimator):
         ) = self._resolve_equivalence()
         if self.mode == "reference" and self._rng_mode_eff_ == "rfsrc_aligned":
             raise ValueError(
-                "mode='reference' cannot be combined with equivalence='rfsrc' or "
-                "rng_mode='rfsrc_aligned'; use mode='default'"
+                "mode='reference' cannot be combined with equivalence='rfsrc'; use mode='default'"
             )
         if self.nsplit is None:
             self._resolved_nsplit_ = 10 if self.mode == "default" else 0
@@ -454,7 +452,7 @@ class CompetingRiskForest(BaseEstimator):
         if (
             self.splitrule == "logrank"
             and self._cause_weights_arr is not None
-            and self.equivalence != "rfsrc"
+            and self._rng_mode_eff_ != "rfsrc_aligned"
         ):
             raise NotImplementedError(
                 "splitrule='logrank' with cause_weights is only available in "
@@ -472,7 +470,7 @@ class CompetingRiskForest(BaseEstimator):
                 "(65,535). Reduce the `time_grid` parameter."
             )
         n = X.shape[0]
-        if self.equivalence == "rfsrc":
+        if self._rng_mode_eff_ == "rfsrc_aligned":
             self.bin_edges_ = value_edges(X)
         else:
             self.bin_edges_ = fit_bin_edges(X, n_bins=self.n_bins)
@@ -507,11 +505,7 @@ class CompetingRiskForest(BaseEstimator):
         # Symmetric with how _select_backend raises when device='cuda' but cuda
         # is unavailable.
         if self.device == "cuda" and not use_flat_path:
-            raise ValueError(
-                "device='cuda' requires the flat-tree path "
-                "(rng_mode='numpy' / no equivalence='rfsrc'); "
-                f"got rng_mode={self._rng_mode_eff_!r}, equivalence={self.equivalence!r}"
-            )
+            raise ValueError("device='cuda' cannot be combined with equivalence='rfsrc'")
 
         if use_flat_path:
             backend = self._select_backend()
@@ -568,7 +562,7 @@ class CompetingRiskForest(BaseEstimator):
             n_jobs_local = self.n_jobs
             from comprisk._rfsrc_tree import build_tree_rfsrc
 
-            split_weights = self._aligned_split_weights()
+            split_weights = self._rfsrc_split_weights()
 
             def build_one(idx, seed):
                 return build_tree_rfsrc(
@@ -591,27 +585,19 @@ class CompetingRiskForest(BaseEstimator):
         self.trees_, self.oob_indices_ = self._build_ensemble(n, build_one, n_jobs_local)
         return self
 
-    def _aligned_split_weights(self) -> np.ndarray:
-        """Per-cause weights of the splits under ``rng_mode="rfsrc_aligned"``.
-
-        ``equivalence="rfsrc"`` reads ``cause`` and ``cause_weights`` as
-        randomForestSRC reads its ``cause``; without the preset they mean what
-        they mean in every other forest.
-        """
-        if self.equivalence == "rfsrc":
-            if self._cause_weights_arr is not None:
-                # As in randomForestSRC the weights add up to 1, so their unit
-                # does not matter to the 1e-9 rules of the split search.
-                w = scale_by_power_of_two(self._cause_weights_arr)
-                with np.errstate(under="ignore"):
-                    return w / w.sum()
-            every_cause = self.cause is None
-        else:
-            every_cause = self.splitrule == "logrankCR"
-        if every_cause:
+    def _rfsrc_split_weights(self) -> np.ndarray:
+        """Per-cause weights of the splits under ``equivalence="rfsrc"``, which
+        reads ``cause`` and ``cause_weights`` as randomForestSRC reads its ``cause``."""
+        if self._cause_weights_arr is not None:
+            # They add up to 1, so their unit does not matter to the 1e-9 rules
+            # of the split search.
+            w = scale_by_power_of_two(self._cause_weights_arr)
+            with np.errstate(under="ignore"):
+                return w / w.sum()
+        if self.cause is None:
             return np.ones(self.n_causes_)
         weights = np.zeros(self.n_causes_)
-        weights[int(self._default_cause()) - 1] = 1.0
+        weights[int(self.cause) - 1] = 1.0
         return weights
 
     def _build_ensemble(self, n, build_one, n_jobs):
@@ -629,7 +615,7 @@ class CompetingRiskForest(BaseEstimator):
         if self._rng_mode_eff_ == "rfsrc_aligned":
             if self.random_state is None:
                 raise ValueError(
-                    "rng_mode='rfsrc_aligned' requires an explicit random_state "
+                    "equivalence='rfsrc' requires an explicit random_state "
                     "(rfSRC derives per-tree seeds deterministically from the user seed)."
                 )
             from comprisk._aligned_rng import derive_per_tree_seeds
@@ -654,7 +640,7 @@ class CompetingRiskForest(BaseEstimator):
         # bootstrap="by.user", samp=<this matrix> for cross-lib paired fits.
         # Only populated under equivalence="rfsrc" to keep pickle size bounded
         # for users who don't need cross-lib parity.
-        if self.equivalence == "rfsrc" and self._oob_available_:
+        if rfsrc_seeds is not None and self._oob_available_:
             self.inbag_ = np.column_stack(
                 [np.bincount(idx, minlength=n).astype(np.int32) for idx, _, _ in prepared]
             )
@@ -682,14 +668,20 @@ class CompetingRiskForest(BaseEstimator):
             Maximum grid points passed to ``fit_time_grid``. ``None`` means no cap
             (use all unique event times), which rfSRC does by default.
         """
-        if self.equivalence is None:
+        if self.equivalence is None and self.rng_mode == "rfsrc_aligned":
+            warnings.warn(
+                "rng_mode='rfsrc_aligned' now means equivalence='rfsrc'; set equivalence instead.",
+                FutureWarning,
+                stacklevel=3,
+            )
+        elif self.equivalence is None:
             return self.rng_mode, self.split_ntime, self.time_grid
-        if self.equivalence != "rfsrc":
+        elif self.equivalence != "rfsrc":
             raise ValueError(f"equivalence must be None or 'rfsrc'; got {self.equivalence!r}")
         if self.rng_mode not in ("numpy", "rfsrc_aligned"):
             raise ValueError(
                 f"equivalence='rfsrc' is incompatible with rng_mode={self.rng_mode!r}; "
-                "either drop equivalence or set rng_mode='rfsrc_aligned'"
+                "leave rng_mode at its default"
             )
         if self.split_ntime not in (None, DEFAULT_SPLIT_NTIME):
             raise ValueError(

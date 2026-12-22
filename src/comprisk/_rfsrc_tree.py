@@ -1,4 +1,4 @@
-"""Tree growth of ``rng_mode="rfsrc_aligned"`` and ``equivalence="rfsrc"``.
+"""Tree growth of ``equivalence="rfsrc"``.
 
 :func:`build_tree_rfsrc` grows one tree that has the same nodes as the tree
 randomForestSRC grows from the same rows, seed and settings. The rules are in

@@ -28,7 +28,7 @@ the academic-defensibility narrative of the library.
   order, tiebreak in split-winner selection). None of it is
   algorithmic divergence.
 - **Reproducible production-config alignment (Tier 1+)**: setting
-  `CompetingRiskForest(rng_mode="rfsrc_aligned")` and supplying
+  `CompetingRiskForest(equivalence="rfsrc")` and supplying
   `bootstrap="by.user"` with a matched in-bag matrix to rfSRC collapses
   the cross-library `p95 |ΔCIF|` from ~0.057 to ~0.005 on hd (the
   Z-cell numerical floor). This empirically validates the
@@ -292,11 +292,6 @@ exact rule of the other modes:
   3.10.0) or `"3.2.3"` (randomForestSRC before 3.10.0, or 3.10.0 after
   `rfsrc.RNGversion("3.2.3")`).
 
-`rng_mode="rfsrc_aligned"` without the preset uses the same seeds and draws
-and the same rules for equal and zero statistics. It keeps the bins and time
-grids of the default mode, and `cause` and `cause_weights` mean what they
-mean there.
-
 `validation/alignment/rfsrc_nodes.py` fits the same data in both libraries
 and walks every tree from the root. Two nodes agree when both are leaves,
 or both split on the same feature and send the same rows left. It also
@@ -323,7 +318,8 @@ pbc, 118, 191 and 274 on follic, and 410, 2,976 and 1,306 on hd, and the
 only while randomForestSRC weights every cause by 1. Under the preset,
 `cause_weights` is randomForestSRC's `cause` vector; the weights [2, 1],
 [1, 0], [0, 1] and [0.5, 3] also agree at every node on all four datasets
-(seeds 1 and 2, both split rules, randomForestSRC 3.6.2). The features of `synthetic` have 1,000 distinct
+(seeds 1 and 2, both split rules, randomForestSRC 3.6.2). On pbc and hd so
+do [2e-150, 1e-150] and [2e200, 1e200] (`--weights`, 3.6.2 and 3.10.0). The features of `synthetic` have 1,000 distinct
 values. 0.12.0 binned them to 256 bins, and every tree differed from the root.
 
 randomForestSRC 3.10.0 with `rfsrc.RNGversion("3.2.3")` grows the same
@@ -340,6 +336,15 @@ also agrees:
 
 0.12.0 has only the earlier protocol. On pbc, follic and hd it differs from
 this run at 17,388 of the 17,402 nodes.
+
+Two limits:
+
+- For a node with a single event type and no censored row, randomForestSRC
+  also makes a leaf when the variance of its times is at most about 1e-9.
+  comprisk makes a leaf only when the times are equal, so its trees do not
+  depend on the unit of time.
+- When the weights leave only causes with a tiny weight in a node, every
+  cut is scored directly. That is correct, but slow in a large node.
 
 ### Tier 3 — production statistical equivalence
 
@@ -533,8 +538,8 @@ dominate.
 - **If you need near-bit-identity to rfSRC at production config**:
   pass `equivalence="rfsrc"` to `CompetingRiskForest` and pair with
   rfSRC `bootstrap="by.user"` using `forest.inbag_` as the inbag
-  matrix. The preset flips the underlying flags (`rng_mode="rfsrc_aligned"`,
-  `split_ntime=None`) and exposes `forest.inbag_` (n × ntree int32),
+  matrix. The preset uses rfSRC's random numbers and split rules, sets
+  `split_ntime=None`, and exposes `forest.inbag_` (n × ntree int32),
   so the recipe is just:
 
   ```python

@@ -45,8 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.12.0, because the split search now skips empty bins and reference mode
   counts each node once (100 trees in default mode, one thread: pbc 0.20 s
   to 0.15 s, hd 0.30 s to 0.21 s).
-- With `equivalence="rfsrc"` (or `rng_mode="rfsrc_aligned"`), the forest
-  chooses splits by randomForestSRC's own rules. Each cut scores
+- With `equivalence="rfsrc"`, the forest chooses splits by
+  randomForestSRC's own rules. Each cut scores
   |num| / √var in floating point, as randomForestSRC computes it. A later
   cut, or a later feature in draw order, replaces the best only when its
   statistic is larger by more than 1e-9. A node with only censored rows,
@@ -65,9 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with more than 256 distinct values was binned, so on synthetic every
   tree differed from randomForestSRC at the root. Now every tree on it is
   identical too.
-- `mode="reference"` with `equivalence="rfsrc"` or
-  `rng_mode="rfsrc_aligned"` now raises a `ValueError`. Use the default
-  mode, where the preset now tries every distinct value itself.
+- `mode="reference"` with `equivalence="rfsrc"` now raises a
+  `ValueError`. Use the default mode, where the preset now tries every
+  distinct value itself.
 - `equivalence="rfsrc"` cuts at a training value, as randomForestSRC does,
   and not halfway to the next one. A new row whose value lies between two
   training values now goes the same way as in randomForestSRC. Held-out
@@ -88,8 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cause` under `splitrule="logrankCR"`. Now every node agrees, also with
   the weights [2, 1], [1, 0] and [0.5, 3]. A forest pickled by an earlier
   version with `splitrule="logrankCR"` and `cause=1`, its default then,
-  gets `cause=None` on load, so a new fit still splits on every cause.
-- `equivalence="rfsrc"` (and `rng_mode="rfsrc_aligned"`) turns
+  gets `cause=None` on load, so a new fit still splits on every cause. One
+  with another `cause` keeps it, and a new fit splits on that cause alone.
+- `equivalence="rfsrc"` turns
   `random_state` into one seed per tree as randomForestSRC 3.10.0 does by
   default, so the same seed grows different trees than before. The new
   parameter `rfsrc_rng_version="3.2.3"` keeps the earlier protocol, which
@@ -101,10 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The random numbers inside these trees are rounded to single precision, as
   in randomForestSRC. Before, about one draw in 5,000 differed when a feature
   had 20,000 candidate cuts.
-- `rng_mode="rfsrc_aligned"` without `equivalence="rfsrc"` follows
-  randomForestSRC only in its seeds, its draws and its rules for equal and
-  zero statistics. `cause` and `cause_weights` mean what they mean in the
-  default mode.
+- `rng_mode="rfsrc_aligned"` now means `equivalence="rfsrc"` and gives a
+  warning that says so. Before, it used randomForestSRC's random numbers
+  but the bins and the time grids of the default mode, so its trees agreed
+  with neither.
 - A cumulative incidence is exactly 1 when the counts show that one cause
   removed every subject at risk. Before, it could be 1 or 2 units in the
   last place below 1, which can reverse a ranking between leaves.
