@@ -35,6 +35,7 @@ from scipy.stats import beta, norm
 from comprisk._estimators import _finish_cif
 from comprisk._validation import (
     as_array,
+    check_groups,
     check_prediction_times,
     check_time_event,
     prediction_indices,
@@ -314,7 +315,7 @@ class CumulativeIncidence:
             fractional codes raise ``ValueError``.
         group : array-like of shape (n,), optional
             Grouping variable. When supplied, a separate CIF is fit per
-            ``(group, cause)`` pair.
+            ``(group, cause)`` pair. A missing label raises ``ValueError``.
 
         Returns
         -------
@@ -337,7 +338,7 @@ class CumulativeIncidence:
             group_arr: np.ndarray | None = None
             group_keys: list = [None]
         else:
-            group_arr = as_array(group, "group")
+            group_arr = check_groups(group, "group")
             group_keys = sorted({g.item() if hasattr(g, "item") else g for g in group_arr})
 
         curves: dict[tuple, CIFCurve] = {}

@@ -250,6 +250,117 @@ def test_every_array_input_rejects_masked_entries(data, fitted):
     assert not failures, "\n".join(failures)
 
 
+def dated_copies(value):
+    """Versions of a numeric array argument that hold durations, one missing."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            for dated in dated_copies(inner):
+                yield {**value, key: dated}
+        return
+    if not isinstance(value, np.ndarray):
+        return
+    if value.dtype.names:
+        dtype = [
+            (f, "timedelta64[D]" if f == "time" else value[f].dtype) for f in value.dtype.names
+        ]
+        dated = np.empty(value.shape, dtype=dtype)
+        for field in value.dtype.names:
+            dated[field] = value[field].astype(dated[field].dtype)
+        dated["time"][0] = "NaT"
+        yield dated
+        return
+    dated = value.astype("timedelta64[D]")
+    yield dated  # none missing: the numbers would depend on the storage unit
+    dated = dated.copy()
+    dated.flat[0] = "NaT"
+    yield dated
+    mixed = value.astype(object)  # one missing duration among numbers
+    mixed.flat[0] = np.timedelta64("NaT")
+    yield mixed
+    yield mixed.tolist()
+
+
+def test_every_numeric_input_rejects_dates_and_durations(data, fitted):
+    failures = []
+    for name, (fn, kwargs) in valid_calls(data, fitted).items():
+        for key, value in kwargs.items():
+            if key in ("group", "cengroup"):  # labels of any type; see the next test
+                continue
+            for dated in dated_copies(value):
+                try:
+                    fn(**{**kwargs, key: dated})
+                except ValueError:
+                    continue
+                except Exception as exc:
+                    failures.append(f"{name}({key}): {exc!r}")
+                else:
+                    failures.append(f"{name}({key}): accepted")
+    assert not failures, "\n".join(failures)
+
+
+def test_pandas_durations_are_rejected(data):
+    import pandas as pd
+
+    x, t, e = data
+    days = pd.to_timedelta(t, unit="D")
+    frame = pd.DataFrame({"a": x[:, 0], "b": days})
+    kw = dict(mode="reference", n_estimators=1, n_jobs=1)
+    with pytest.raises(ValueError, match="X must hold numbers"):
+        cr.CompetingRiskForest(**kw).fit(frame, t, e)
+    with pytest.raises(ValueError, match="time must hold numbers"):
+        cr.CompetingRiskForest(**kw).fit(x, pd.Series(days), e)
+
+
+@pytest.mark.parametrize("kind", ["float", "object", "list", "None", "pd.NA", "NaT"])
+def test_every_group_argument_rejects_missing_labels(data, fitted, kind):
+    import pandas as pd
+
+    checked = []
+    for name, (fn, kwargs) in valid_calls(data, fitted).items():
+        for key in {"group", "cengroup"} & kwargs.keys():
+            labels = kwargs[key]
+            words = np.where(labels == 1, "b", "a").astype(object)
+            fn(**{**kwargs, key: words})  # the same labels, none missing
+            if kind == "float":
+                bad = labels.astype(float)
+                bad[0] = np.nan
+            elif kind == "NaT":
+                bad = labels.astype("datetime64[D]")
+                bad[0] = "NaT"
+            else:
+                bad = words
+                bad[0] = {"None": None, "pd.NA": pd.NA}.get(kind, np.nan)
+                if kind == "list":
+                    bad = bad.tolist()
+            with pytest.raises(ValueError, match=f"{key} contains missing labels"):
+                fn(**{**kwargs, key: bad})
+            checked.append(name)
+    assert len(checked) == 4
+
+
+def test_evaluation_cause_is_a_whole_number(data, fitted):
+    checked = 0
+    for fn, kwargs in valid_calls(data, fitted).values():
+        if not inspect.isfunction(fn) or "cause" not in inspect.signature(fn).parameters:
+            continue
+        for bad in (float("nan"), 1.5, float("inf"), 0, -1):
+            with pytest.raises(ValueError, match="cause"):
+                fn(**{**kwargs, "cause": bad})
+        checked += 1
+    assert checked == 7
+
+
+def test_float_cause_does_not_match_the_next_code():
+    k = 2**53
+    pred = {"m": np.array([[1.0], [0.0], [0.0], [0.0]])}
+    args = (pred, [1, 2, 3, 4], [k, k + 1, 1, 1], [2.0])
+    for cause in (k, float(k)):
+        res = cr.score_cr(*args, cause=cause, n_jobs=1)
+        assert res.brier["Brier"].tolist() == [0.0]
+    a = cr.concordance_index_cr([k, k + 1, 1, 1], [1, 2, 3, 4], [4, 1, 2, 3], cause=float(k))
+    assert a == cr.concordance_index_cr([k, k + 1, 1, 1], [1, 2, 3, 4], [4, 1, 2, 3], cause=k)
+
+
 def test_every_tau_rejects_nan_and_negative_times(data, fitted):
     with_tau = [
         name

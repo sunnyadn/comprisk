@@ -15,6 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (results can change)
 
+What to do with results from 0.12.0:
+
+- Fit again the forests that use `cause_weights` in reference mode. When
+  all the weights were small, for example [6e-7, 3e-7], 0.12.0 left out
+  valid splits, and the cumulative incidence could be wrong while the
+  C-index stayed almost the same.
+- Fit again the forests that use `equivalence="rfsrc"`.
+- Other forests can change where two splits tie exactly. Fit them again
+  if you need the trees that this version grows.
+- Compute integrated risks, C-indices and permutation importance again. A
+  saved forest is enough for this. It keeps its splits.
+
+The changes:
+
 - With cause weights (`splitrule="logrank"`, reference mode), the forest
   uses each weight at its exact binary value and compares candidate splits
   on exact values from the counts. It does not split when the weighted
@@ -23,8 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly proportional weights select the same split at any scale, for
   example [4, 3], [2, 1.5] and [4 * 2^-1074, 3 * 2^-1074]. A decimal weight
   is its nearest float: [0.3, 0.1] is not exactly 3:1, and [0.1, 0.2, 0.3]
-  does not cancel. For an exact ratio pass whole numbers, for example
-  [3, 1].
+  does not cancel. For an exact ratio pass whole numbers up to 2^53, for
+  example [3, 1].
 - Without cause weights, every forest outside `equivalence="rfsrc"`
   chooses its splits by one exact rule, in reference and default mode and
   on the GPU. Each candidate's
@@ -129,6 +143,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A forest `cause` must be an integer, and gives a TypeError otherwise.
   Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
   Numba or indexing error.
+- Every numeric input rejects dates and durations. Before, NumPy
+  converted them to counts of their storage unit, and a missing one
+  (`NaT`) to about -9.2e18, so a missing feature or query time could still
+  give a finite prediction. Pass numbers, for example days.
+- Missing labels in `group` and `cengroup` raise an error. Before,
+  `gray_test` and `CumulativeIncidence` read them as groups, and the Fine–Gray
+  models failed with an IndexError or fitted them as a stratum.
+- `cause` in the C-index functions, `score_cr` and `calibration_cr` must
+  be a whole number. Before, a NaN `cause` gave a result, and a float
+  `cause` above 2^53 could match the next code too.
 - `tau` in `concordance_index_ci`, `concordance_index_delta_ci` and
   `concordance_index_uno_cr` must be a non-negative number or None.
   Before, a NaN `tau` gave a NaN result.

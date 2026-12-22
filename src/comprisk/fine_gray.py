@@ -66,6 +66,7 @@ from comprisk._sklearn_compat import (
 from comprisk._validation import (
     as_array,
     check_design,
+    check_groups,
     prediction_indices,
     recode_censoring,
     record_feature_names,
@@ -1291,7 +1292,7 @@ def _risk_sets_of(X: np.ndarray, time, event, cengroup, cause: int, cencode: int
     if cengroup is None:
         cengroup = np.zeros(n, dtype=np.int64)
     else:
-        cengroup = as_array(cengroup, "cengroup")  # any labels; strata by np.unique
+        cengroup = check_groups(cengroup, "cengroup")  # strata by np.unique
         if cengroup.shape[0] != n:
             raise ValueError("cengroup length must match X")
 
@@ -1554,7 +1555,8 @@ class FineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             The same structured array passed by keyword, ``fit(X, y=...)``.
         cengroup : array-like of int, shape (n_samples,), optional
             Censoring stratum for each subject (``cmprsk`` ``cengroup``).
-            ``None`` (default) places all subjects in a single stratum.
+            ``None`` (default) places all subjects in a single stratum. A
+            missing label raises ``ValueError``.
             As in ``crr``, a stratum's censoring survival is 0 at times
             strictly later than the stratum's last observed time. Its
             subjects with a competing event then leave the later risk sets.

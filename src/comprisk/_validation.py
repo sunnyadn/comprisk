@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
+from datetime import date, timedelta
 
 import numpy as np
+import pandas as pd
 
 
 def extract_feature_names(X):
@@ -67,11 +69,35 @@ def as_array(value, name: str, dtype=None) -> np.ndarray:
     """Convert a user input to an ndarray, refusing NumPy masked entries.
 
     NumPy treats masked entries as missing, but converting to a plain array
-    exposes the hidden values. Every public input goes through this function,
-    so that no entry point converts first and checks later.
+    exposes the hidden values. It would also convert a date or a duration to a
+    count of its storage unit, and a missing one (``NaT``) to about -9.2e18.
+    Every public input goes through this function, or through
+    :func:`check_groups` for group labels, so that no entry point converts
+    first and checks later.
     """
     _reject_masked(value, name)
+    _reject_dates(value, name)
     return np.asarray(value, dtype=dtype)
+
+
+def _reject_dates(value, name: str) -> None:
+    """Refuse dates and durations, also inside lists and object arrays."""
+    raw = np.asarray(value)
+    if raw.dtype.kind in "mM" or (
+        raw.dtype.kind == "O"
+        and any(isinstance(v, (np.datetime64, np.timedelta64, date, timedelta)) for v in raw.flat)
+    ):
+        raise ValueError(f"{name} must hold numbers, not dates or durations")
+
+
+def check_groups(value, name: str) -> np.ndarray:
+    """Group labels of any type, none of them missing. ``np.unique`` would make
+    a missing label a group of its own."""
+    _reject_masked(value, name)
+    # Look at the labels as given: NumPy turns the NaN of a list of strings into "nan".
+    if pd.isna(np.asarray(value, dtype=object)).any():
+        raise ValueError(f"{name} contains missing labels")
+    return np.asarray(value)
 
 
 def _reject_masked(value, name: str) -> None:
@@ -272,7 +298,7 @@ def integer_list_codes(event):
         return None
     if not all(isinstance(v, (numbers.Integral, np.bool_)) for v in event):
         return None
-    _reject_masked(event, "event")
+    as_array(event, "event", object)  # refuses masked entries and durations
     held = np.empty(len(event), dtype=object)
     held[:] = list(event)
     return _object_codes(held)
@@ -346,11 +372,14 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     return swapped, zero_to if cause == 0 else cause
 
 
-def check_cause(cause) -> None:
-    """Raise unless ``cause`` is a positive event code: 0 is censoring. For the
-    functions that read event codes with 0 as censoring (no ``cencode``)."""
-    if cause < 1:
+def check_cause(cause) -> int:
+    """``cause`` as a Python int; it must be a positive event code, since 0 is
+    censoring. For the functions without ``cencode``. A float cause would
+    compare with the codes as floats and match 2**53 + 1 for 2**53."""
+    code = _scalar_code(cause, "cause")
+    if code < 1:
         raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
+    return code
 
 
 def cause_code(value, n_causes: int, name: str = "cause") -> int:

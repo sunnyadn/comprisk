@@ -109,7 +109,7 @@ def concordance_index_ci(
     >>> bool(res.ci_low <= res.estimate <= res.ci_high)
     True
     """
-    check_cause(cause)
+    cause = check_cause(cause)
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
     C, phi = _wolbers_influence(time, event, estimate, cause, tau=tau)
@@ -173,7 +173,7 @@ def concordance_index_delta_ci(
     >>> bool(0.0 <= res.pvalue <= 1.0)
     True
     """
-    check_cause(cause)
+    cause = check_cause(cause)
     a = as_array(estimate_a, "estimate_a", float)
     b = as_array(estimate_b, "estimate_b", float)
     t, ev = check_time_event(time, event)  # before any row is dropped

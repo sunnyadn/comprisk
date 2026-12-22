@@ -359,7 +359,7 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
         raise ValueError("eval_times must be strictly increasing")
     if not predictions:
         raise ValueError("predictions must contain at least one model")
-    check_cause(cause)
+    cause = check_cause(cause)
     if not np.any(test_event == cause):
         warnings.warn(
             f"no events of cause {cause} in test_event; the scores for this cause are not "
@@ -377,7 +377,7 @@ def _check_eval_inputs(predictions, test_time, test_event, eval_times, cause):
         if np.any((probs < 0.0) | (probs > 1.0)):
             raise ValueError(f"predictions[{name!r}] must be probabilities in [0, 1]")
         arrays[name] = probs
-    return arrays, test_time, test_event, eval_times
+    return arrays, test_time, test_event, eval_times, cause
 
 
 def calibration_cr(
@@ -465,7 +465,7 @@ def calibration_cr(
     >>> list(calib.columns)
     ['model', 'times', 'predicted_decile', 'observed_freq', 'lower_ci', 'upper_ci', 'bin_n', 'n_at_risk']
     """
-    arrays, test_time, test_event, eval_times = _check_eval_inputs(
+    arrays, test_time, test_event, eval_times, cause = _check_eval_inputs(
         predictions, test_time, test_event, eval_times, cause
     )
     if n_bins < 2:
@@ -601,7 +601,7 @@ def score_cr(
     >>> list(res.auc.columns[:3])
     ['model', 'times', 'AUC']
     """
-    arrays, test_time, test_event, eval_times = _check_eval_inputs(
+    arrays, test_time, test_event, eval_times, cause = _check_eval_inputs(
         predictions, test_time, test_event, eval_times, cause
     )
     T = eval_times.size

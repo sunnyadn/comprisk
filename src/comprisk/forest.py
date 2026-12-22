@@ -170,7 +170,8 @@ class CompetingRiskForest(BaseEstimator):
         and ``cause`` is ignored; each weight is used at its exact binary
         value, so exactly proportional weights select the same splits. A
         decimal weight is its nearest float: ``[0.3, 0.1]`` is not exactly
-        3:1; for an exact ratio pass whole numbers such as ``[3, 1]``. Under
+        3:1; for an exact ratio pass whole numbers up to 2**53, such as
+        ``[3, 1]``. Under
         ``equivalence="rfsrc"`` it is randomForestSRC's ``cause`` vector for
         both split rules: only the ratios between the weights matter, and
         they enter its floating-point statistic. Outside
