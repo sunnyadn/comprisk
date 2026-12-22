@@ -208,9 +208,9 @@ set**. Evidence flow (measure → localize → intervene):
   candidate splits per node vs O(256 · p) for the histogram mode,
   so it is substantially slower at production n. The histogram
   mode was adopted for the 24× → 9× fit-time reduction in the ε
-  sprint. Users who need exact algorithmic parity with rfSRC on
-  continuous-feature datasets can select ``mode="reference"``
-  with the cost-performance trade-off documented in the PRD.
+  sprint. To match rfSRC on continuous features, use
+  ``equivalence="rfsrc"``, which tries every distinct value (see
+  "node-by-node agreement" below).
 
 This localization refines two earlier conjectures in this document
 that turned out to be incorrect or over-stated:

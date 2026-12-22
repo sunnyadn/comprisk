@@ -113,7 +113,7 @@ class CompetingRiskForest(BaseEstimator):
         ``"default"`` uses the numba-jitted histogram split kernel with
         uint8-binned features (recommended for production fits).
         ``"reference"`` uses a pure-NumPy exact split search over raw
-        feature values (slower; mainly used for equivalence checks).
+        feature values (slower).
     n_bins : int, default=256
         Number of histogram bins per feature; ignored in reference mode and
         under ``equivalence="rfsrc"``, which keeps every distinct value.
@@ -373,6 +373,12 @@ class CompetingRiskForest(BaseEstimator):
             self._split_ntime_eff_,
             self._time_grid_max_eff_,
         ) = self._resolve_equivalence()
+        if self.mode == "reference" and self._rng_mode_eff_ == "rfsrc_aligned":
+            raise ValueError(
+                "mode='reference' cannot be combined with equivalence='rfsrc' or "
+                "rng_mode='rfsrc_aligned'; use mode='default', where they already "
+                "try every distinct value"
+            )
         if self.nsplit is None:
             self._resolved_nsplit_ = 10 if self.mode == "default" else 0
         else:

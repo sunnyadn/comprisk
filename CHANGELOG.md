@@ -64,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with more than 256 distinct values was binned, so on synthetic every
   tree differed from randomForestSRC at the root. Now every tree on it is
   identical too.
+- `mode="reference"` with `equivalence="rfsrc"` or
+  `rng_mode="rfsrc_aligned"` now raises a `ValueError`. Use the default
+  mode, where the preset now tries every distinct value itself.
 - `equivalence="rfsrc"` cuts at a training value, as randomForestSRC does,
   and not halfway to the next one. A new row whose value lies between two
   training values now goes the same way as in randomForestSRC. Held-out

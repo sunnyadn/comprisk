@@ -136,6 +136,13 @@ def test_rfsrc_preset_explicit_rfsrc_aligned_rng_is_compatible():
     assert f._rng_mode_eff_ == "rfsrc_aligned"
 
 
+@pytest.mark.parametrize("kw", [{"equivalence": "rfsrc"}, {"rng_mode": "rfsrc_aligned"}])
+def test_rfsrc_trees_are_refused_in_reference_mode(kw):
+    X, t, e = _toy_data()
+    with pytest.raises(ValueError, match="mode='reference' cannot be combined"):
+        CompetingRiskForest(n_estimators=3, random_state=42, mode="reference", **kw).fit(X, t, e)
+
+
 def test_rfsrc_preset_requires_random_state():
     """rfsrc_aligned RNG path requires explicit random_state; preset inherits this."""
     X, t, e = _toy_data()

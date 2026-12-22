@@ -383,7 +383,7 @@ parallelism saturates near ``n_jobs ≈ 4`` (memory-bandwidth bound).
 | `split_ntime` | `10` | Coarse time bins for split-search log-rank; full grid is kept for CIF/CHF output. λ.exp6 measured 5.5× wall reduction at zero accuracy delta on real CHF. For very small cohorts (n ≲ 500) prefer `50` or `None`. |
 | `nsplit` | `10` (default mode), `0` (reference mode) | rfSRC-style random split-point sampling. `0` evaluates every threshold (slower, exact). |
 | `time_grid` | `200` | Cap on internal time-grid size. Larger means more memory; smaller means coarser CIF. |
-| `mode` | `"default"` | Histogram tree (uint8-binned features). Use `"reference"` only when you need exhaustive split search for equivalence work. |
+| `mode` | `"default"` | Histogram tree (uint8-binned features). Use `"reference"` only when you need every distinct value tried as a cut. To match randomForestSRC, use `equivalence="rfsrc"` instead. |
 
 For repeated fits at the same n / p / ntree, the histogram split kernel
 benefits from numba caching after the first call — second-run wall is a
