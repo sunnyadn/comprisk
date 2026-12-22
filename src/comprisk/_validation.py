@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
-from datetime import date, timedelta
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -76,28 +76,36 @@ def as_array(value, name: str, dtype=None) -> np.ndarray:
     first and checks later.
     """
     _reject_masked(value, name)
-    _reject_dates_and_complex(value, name)
+    _require_real(value, name)
     return np.asarray(value, dtype=dtype)
 
 
-_DATES = (np.datetime64, np.timedelta64, date, timedelta, pd.Period)
+def _is_real(v) -> bool:
+    """One entry: a real number, text that NumPy parses as one, or missing."""
+    if isinstance(v, np.timedelta64):  # NumPy registers it as an integer
+        return False
+    return v is None or v is pd.NA or isinstance(v, (numbers.Real, np.bool_, Decimal, str, bytes))
 
 
-def _reject_dates_and_complex(value, name: str) -> None:
-    """Refuse dates, durations and complex numbers: scalars, and in lists and
-    object arrays. ``np.timedelta64`` counts as a ``numbers.Integral``, and
-    NumPy drops the imaginary part of a complex number with only a warning."""
+def _require_real(value, name: str) -> None:
+    """Refuse everything that is not a real number. NumPy would convert dates,
+    durations and complex numbers to floats, some without a warning."""
     if isinstance(value, (list, tuple)):
         # Converting the whole list can hide the type of an array inside it.
         for item in value:
             if isinstance(item, (list, tuple, np.ndarray)):
-                _reject_dates_and_complex(item, name)
+                _require_real(item, name)
     raw = np.asarray(value)
-    held = raw.ravel() if raw.dtype.kind == "O" else ()
-    if raw.dtype.kind in "mM" or any(isinstance(v, _DATES) for v in held):
-        raise ValueError(f"{name} must hold numbers, not dates or durations")
-    if raw.dtype.kind == "c" or any(isinstance(v, (complex, np.complexfloating)) for v in held):
-        raise ValueError(f"{name} must hold real numbers, not complex ones")
+    if raw.dtype.names:  # a structured outcome: event and time fields
+        for field in raw.dtype.names:
+            _require_real(raw[field], name)
+        return
+    if raw.dtype.kind == "O":
+        real = all(_is_real(v) for v in raw.ravel())
+    else:
+        real = raw.dtype.kind in "biufUS"
+    if not real:
+        raise ValueError(f"{name} must hold real numbers")
 
 
 def check_groups(value, name: str) -> np.ndarray:
@@ -204,7 +212,7 @@ def time_projection(grid, times):
 
 def _scalar_code(value, name):
     """Convert a scalar code without introducing a common floating dtype."""
-    _reject_dates_and_complex(value, name)
+    _require_real(value, name)
     if isinstance(value, (float, np.floating)):
         if not np.isfinite(value) or value != np.floor(value):
             raise ValueError(f"{name} must be a finite integer")
@@ -395,7 +403,7 @@ def check_cause(cause) -> int:
 def cause_code(value, n_causes: int, name: str = "cause") -> int:
     """``value`` as a Python int in ``[1, n_causes]``. Codes of different NumPy
     integer types would otherwise promote to float when combined in one array."""
-    _reject_dates_and_complex(value, name)
+    _require_real(value, name)
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{name} must be an integer event code; got {value!r}")
     code = int(value)
@@ -425,7 +433,7 @@ def check_tau(tau) -> float | None:
     """A truncation time: None, or a number that is not NaN and not negative."""
     if tau is None:
         return None
-    _reject_dates_and_complex(tau, "tau")
+    _require_real(tau, "tau")
     if isinstance(tau, (bool, np.bool_)) or not isinstance(tau, numbers.Real):
         raise ValueError(f"tau must be a number or None; got {tau!r}")
     tau = float(tau)

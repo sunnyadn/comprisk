@@ -146,12 +146,12 @@ The changes:
 - A forest `cause` must be an integer.
   Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
   Numba or indexing error.
-- Numeric arrays, `cause`, `cencode` and `tau` must not hold dates or
-  durations. Before, NumPy converted them to counts of their storage unit,
-  and a missing one (`NaT`) to about -9.2e18, so a missing feature or query
-  time could still give a finite prediction. Pass numbers, for example days.
-- Numeric arrays must not hold complex numbers. Before, NumPy dropped the
-  imaginary part.
+- Numeric arrays, `cause`, `cencode` and `tau` must hold real numbers, not
+  dates, durations or complex numbers. Before, NumPy converted dates and
+  durations to counts of their storage unit, and a missing one (`NaT`) to
+  about -9.2e18, so a missing feature or query time could still give a
+  finite prediction. It also dropped the imaginary part of a complex
+  number. Pass a duration as a number, for example of days.
 - Missing labels in `group` and `cengroup` raise an error. Before, some
   missing labels became a group of their own, for example a NaN in a list
   of strings, and others failed with an unrelated error.

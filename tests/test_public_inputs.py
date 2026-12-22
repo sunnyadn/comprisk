@@ -284,6 +284,7 @@ def dated_copies(value):
     yield mixed.tolist()
     first, *rest = value  # a list whose first entry, or row, is an array of durations
     yield [np.asarray(first).astype("timedelta64[ns]"), *rest]
+    yield value.astype("timedelta64[D]").astype([("days", "timedelta64[D]")])  # one field
 
 
 def test_every_numeric_input_rejects_dates_and_durations(data, fitted):
@@ -345,7 +346,7 @@ def test_every_scalar_code_and_tau_rejects_durations(data, fitted, unit):
         for arg in ("cause", "cencode"):
             calls.append((lambda model=model, **kw: model(**kw).fit(x, t, e), {}, arg))
     for fn, kwargs, arg in calls:
-        with pytest.raises(ValueError, match=f"{arg} must hold numbers"):
+        with pytest.raises(ValueError, match=f"{arg} must hold real numbers"):
             fn(**{**kwargs, arg: one})
 
 
@@ -365,11 +366,11 @@ def test_pandas_dates_and_durations_are_rejected(data):
     days = pd.to_timedelta(t, unit="D")
     frame = pd.DataFrame({"a": x[:, 0], "b": days})
     kw = dict(mode="reference", n_estimators=1, n_jobs=1)
-    with pytest.raises(ValueError, match="X must hold numbers"):
+    with pytest.raises(ValueError, match="X must hold real numbers"):
         cr.CompetingRiskForest(**kw).fit(frame, t, e)
-    with pytest.raises(ValueError, match="time must hold numbers"):
+    with pytest.raises(ValueError, match="time must hold real numbers"):
         cr.CompetingRiskForest(**kw).fit(x, pd.Series(days), e)
-    with pytest.raises(ValueError, match="time must hold numbers"):
+    with pytest.raises(ValueError, match="time must hold real numbers"):
         cr.CompetingRiskForest(**kw).fit(x, pd.period_range("2020-01", periods=len(t), freq="M"), e)
 
 
