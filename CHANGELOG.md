@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-23
+
 ### Fixed
 
 - Fitting on many cores is faster than in 0.13.0. When two splits were
