@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [Unreleased]
+
+## [0.13.1] — 2026-12-23
+
+### Fixed
+
+- Fitting on many cores is faster than in 0.13.0. When two splits were
+  too close for floating point, 0.13.0 compared them in Python, one
+  thread at a time. Small nodes now do this in compiled code.
+  On a cohort of 75,278 patients and 58 features (100 trees, 32 threads),
+  fitting took 4.5 s in 0.12.0, 6.5 s in 0.13.0 and now takes 4.4 s. The
+  predictions are identical to 0.13.0.
+
 ## [0.13.0] — 2026-12-23
 
 ### Changed (results can change)

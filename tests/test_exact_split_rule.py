@@ -290,3 +290,51 @@ def test_equal_counts_at_event_times_tie_without_exact_arithmetic(monkeypatch, r
     assert (f, b_) == (0, 0)
     want = exact(t_idx, event, a == 0, rule, weights_of(rule, cause, 2))
     assert stat == pytest.approx(float(want), rel=1e-12)
+
+
+def record_python_calls(monkeypatch):
+    """Row counts of the nodes that the search hands to Python."""
+    import comprisk._hist_splits as hs
+
+    resolve, sizes = hs._resolve_node, []
+
+    def record(X_binned, *args):
+        sizes.append(len(X_binned))
+        return resolve(X_binned, *args)
+
+    monkeypatch.setattr(hs, "_resolve_node", record)
+    return sizes
+
+
+@pytest.mark.parametrize("rule_cause", [(0, 1), (0, 2), (1, 1), (1, 2)])
+def test_close_splits_in_small_nodes_stay_in_compiled_code(monkeypatch, rule_cause):
+    """Python's integers hold the GIL, so threads would wait for each other."""
+    sizes = record_python_calls(monkeypatch)
+    rng = np.random.default_rng(0)
+    for n in [6, 8, 10] * 40 + [60, 200] * 10:
+        # Binary features, one also inverted, then all with the rows shuffled.
+        Xb = rng.integers(0, 2, (n, 3)).astype(np.uint8)
+        Xb = np.hstack([Xb, 1 - Xb[:, :1], Xb[rng.permutation(n)]])
+        t_idx = np.sort(rng.integers(0, 30, n)).astype(np.int32)
+        event = rng.integers(0, 3, n).astype(np.int64)
+        args = (Xb, t_idx, event, 2, 2, 30, 1, *rule_cause)
+        assert batched_search(*args)[:2] == exact_search(*args)[:2]
+    assert not [n for n in sizes if n <= 10]
+
+
+@pytest.mark.parametrize("rule", [0, 1])
+@pytest.mark.parametrize(("n_times", "in_python"), [(4, False), (13, True)])
+def test_integers_that_might_not_fit_are_compared_in_python(monkeypatch, rule, n_times, in_python):
+    """Two events among four rows leave at each time, so the risk sets are 4, 8,
+    12, ... and their common denominators outgrow 64 bits. The last two features
+    tie and beat the first."""
+    sizes = record_python_calls(monkeypatch)
+    # The last four rows to leave, the four before them, and all earlier ones.
+    last, before = [[0, 1], [1, 1], [1, 0], [1, 1]], [[0, 0], [1, 1], [0, 0], [0, 0]]
+    rows = np.array(last + before + [[0, 0], [1, 1], [0, 0], [1, 1]] * (n_times - 2))
+    Xb = np.column_stack([np.arange(len(rows)) % 2, rows]).astype(np.uint8)
+    t_idx = np.repeat(np.arange(n_times)[::-1], 4).astype(np.int32)
+    event = np.tile([1, 1, 0, 0], n_times)
+    args = (Xb, t_idx, event, 2, 1, n_times, 1, rule, 1)
+    assert batched_search(*args)[:2] == exact_search(*args)[:2] == (1, 0)
+    assert bool(sizes) == in_python

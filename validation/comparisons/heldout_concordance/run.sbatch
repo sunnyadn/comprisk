@@ -10,7 +10,7 @@ umask 077
 cohort="${1:?cohort}"
 case "$cohort" in chf|seer) ;; *) exit 2 ;; esac
 root="$HOME/comprisk-bench-370"
-export SRC370="$HOME/comprisk-gpu-366/comprisk-89682a2"
+export SRC370="${SRC370:-$HOME/comprisk-gpu-366/comprisk-89682a2}"
 export R_LIBS_USER="$HOME/crforest-bench/r-libs"
 module load python/3.12.5 R/4.4.1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" NUMBA_NUM_THREADS="$SLURM_CPUS_PER_TASK"

@@ -10,7 +10,7 @@ umask 077
 cohort="${1:?cohort}"
 case "$cohort" in chf|seer) ;; *) exit 2 ;; esac
 root="$HOME/comprisk-bench-370"
-export SRC370="$HOME/comprisk-gpu-366/comprisk-89682a2"
+export SRC370="${SRC370:-$HOME/comprisk-gpu-366/comprisk-89682a2}"
 module load python/3.12.5
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=2
 export NUMBA_CACHE_DIR="$root/cache-$cohort-tau"

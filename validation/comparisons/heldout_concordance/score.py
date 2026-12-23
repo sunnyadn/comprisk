@@ -57,7 +57,7 @@ out = {
     "tau": None,
     "node": platform.node(),
     "nthread": nthread,
-    "scorer_commit": "89682a2",
+    "scorer_source": Path(os.environ["SRC370"]).name,
     "native_rf_reproduced": float(Path(f"native-{seed}.txt").read_text()),
 }
 with warnings.catch_warnings(record=True) as logs:

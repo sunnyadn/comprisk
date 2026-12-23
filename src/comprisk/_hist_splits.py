@@ -20,7 +20,13 @@ from __future__ import annotations
 import numpy as np
 from numba import njit, objmode
 
-from comprisk._split_decision import exact_statistic, select, side_key, stat_bounds
+from comprisk._split_decision import (
+    exact_statistic,
+    select,
+    select_in_int64,
+    side_key,
+    stat_bounds,
+)
 
 
 @njit(cache=True, nogil=True)
@@ -459,8 +465,15 @@ def find_best_split_hist_batched(
     i = _one_statistic(
         at_risk, event_hist, cand_f, cand_b, cand_hi, cand_nz, n_cand, floor, splitrule_code, cause
     )
+    if i < 0:
+        i = select_in_int64(
+            at_risk, event_hist, cand_f, cand_b, cand_hi, n_cand, floor, splitrule_code, cause
+        )
+        if i == -1:
+            return -1, 0, 0.0
     if i >= 0:
         return cand_f[i], cand_b[i], cand_s[i]
+    # The integers could overflow: use Python's, which hold the GIL.
     n_open = 0
     open_features = np.empty(mtry, dtype=np.int64)
     for f in range(mtry):
