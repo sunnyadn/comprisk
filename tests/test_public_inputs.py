@@ -350,6 +350,18 @@ def test_every_scalar_code_and_tau_rejects_durations(data, fitted, unit):
             fn(**{**kwargs, arg: one})
 
 
+def test_numbers_stored_as_text_are_accepted(data):
+    _, t, e = data
+    expected = cr.CumulativeIncidence().fit(t, e).curves_[(None, 1)].cif
+    text = t.astype(str)
+    copies = [text, text.astype("S"), text.astype(object), text.tolist()]
+    if hasattr(getattr(np, "dtypes", None), "StringDType"):  # NumPy 2
+        copies.append(text.astype(np.dtypes.StringDType()))
+    for copy in copies:
+        got = cr.CumulativeIncidence().fit(copy, e).curves_[(None, 1)].cif
+        np.testing.assert_array_equal(got, expected)
+
+
 def test_dates_are_valid_group_labels(data, fitted):
     checked = 0
     for fn, kwargs in valid_calls(data, fitted).values():

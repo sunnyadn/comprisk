@@ -66,14 +66,13 @@ def warn_if_feature_names_differ(estimator, X):
 
 
 def as_array(value, name: str, dtype=None) -> np.ndarray:
-    """Convert a user input to an ndarray, refusing NumPy masked entries.
+    """Convert a user input to an ndarray, refusing NumPy masked entries and
+    values that are not real numbers.
 
     NumPy treats masked entries as missing, but converting to a plain array
-    exposes the hidden values. It would also convert a date or a duration to a
-    count of its storage unit, and a missing one (``NaT``) to about -9.2e18.
-    Every public input goes through this function, or through
-    :func:`check_groups` for group labels, so that no entry point converts
-    first and checks later.
+    exposes the hidden values. Every public input goes through this function,
+    or through :func:`check_groups` for group labels, so that no entry point
+    converts first and checks later.
     """
     _reject_masked(value, name)
     _require_real(value, name)
@@ -88,8 +87,9 @@ def _is_real(v) -> bool:
 
 
 def _require_real(value, name: str) -> None:
-    """Refuse everything that is not a real number. NumPy would convert dates,
-    durations and complex numbers to floats, some without a warning."""
+    """Refuse everything that is not a real number. NumPy would drop the
+    imaginary part of a complex number, and convert a date or a duration to a
+    count of its storage unit, and a missing one (``NaT``) to about -9.2e18."""
     if isinstance(value, (list, tuple)):
         # Converting the whole list can hide the type of an array inside it.
         for item in value:
@@ -103,7 +103,7 @@ def _require_real(value, name: str) -> None:
     if raw.dtype.kind == "O":
         real = all(_is_real(v) for v in raw.ravel())
     else:
-        real = raw.dtype.kind in "biufUS"
+        real = raw.dtype.kind in "biufUST"  # U, S and T are text
     if not real:
         raise ValueError(f"{name} must hold real numbers")
 
