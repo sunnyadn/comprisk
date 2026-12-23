@@ -1,6 +1,6 @@
 # Reproduce the CHF and SEER held-out concordance benchmarks
 
-These scripts reproduce the ARC comparison of the default risk rankings from two 100-tree forests. Both forests use the same training and test patients within each cohort. The scoring code uses comprisk commit `89682a2` and the R fits use randomForestSRC 3.6.2. The three fit seeds are 42, 43 and 44. Run the jobs on a system with authorized access to the benchmark inputs.
+These scripts reproduce the ARC comparison of the default risk rankings from two 100-tree forests. Both forests use the same training and test patients within each cohort. The scripts use comprisk commit `89682a2` unless `SRC370` names another source tree, and the R fits use randomForestSRC 3.6.2. The three fit seeds are 42, 43 and 44. Run the jobs on a system with authorized access to the benchmark inputs.
 
 ## Inputs and environment
 
@@ -20,7 +20,7 @@ for cohort in chf seer; do
 done
 ```
 
-The primary job runs `stage.py`, then `predict.R` and `score.py` for each seed. The R prediction is `pred$predicted[, 1]`, the integrated cumulative incidence for the target event. The Python prediction is the default `predict_risk(cause=1)`. At commit `89682a2` that default summed the cause-specific cumulative hazard on the model's time grid (comprisk C 0.838 on CHF, 0.836 on SEER). From comprisk 0.11 the default is the integrated cumulative incidence, the same summary as rfSRC's (comprisk C 0.841 and 0.838); pass `kind="integrated_chf"` to reproduce the earlier numbers.
+The primary job runs `stage.py`, then `predict.R` and `score.py` for each seed. The R prediction is `pred$predicted[, 1]`, the integrated cumulative incidence for the target event. The Python prediction is the default `predict_risk(cause=1)`. At commit `89682a2` that default summed the cause-specific cumulative hazard on the model's time grid (comprisk C 0.838 on CHF, 0.836 on SEER). From comprisk 0.11 the default is the integrated cumulative incidence, the same summary as rfSRC's (comprisk C 0.841 and 0.838 with 0.11, 0.842 and 0.837 with 0.13). Those numbers come from fitting each release on the same staged split and scoring it against the same rfSRC predictions; to repeat them, set `SRC370` to that release's source tree. With 0.11 or later, pass `kind="integrated_chf"` to reproduce the earlier numbers.
 
 For each seed, `aggregate-<seed>.json` contains the full-follow-up weighted and unweighted Wolbers C values and the paired 95% interval for the weighted difference (comprisk minus rfSRC). The sensitivity job reuses the same predictions and writes `tau90-aggregate-<seed>.json`. Its cutoff is the 90th percentile of all observed event times on the holdout, using both event types and linear interpolation. Each cohort uses one cutoff for every seed and both libraries. Report the mean point estimate across seeds and the interval for each seed separately, since all three seeds use the same patients.
 

@@ -131,7 +131,7 @@ Matched-pair, real EHR data (full tables + methodology in [docs/benchmarks.md](d
 | SEER breast | 190k × 17 | 7.0 s | 81.6 s | **11.6×** |
 
 n is the training set. On the held-out patients, scored with the same C-index,
-comprisk and rfSRC reach 0.841 and 0.842 (CHF) and 0.838 and 0.827 (SEER). The
+comprisk and rfSRC reach 0.842 and 0.842 (CHF) and 0.837 and 0.827 (SEER). The
 speed-up band tracks feature count. Also 16.6–544×
 vs scikit-survival (n = 5k → 50k) and n = 10⁶ in 63 s on a consumer i7.
 

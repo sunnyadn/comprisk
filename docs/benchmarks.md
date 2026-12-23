@@ -20,11 +20,11 @@ held-out patients, 58 features, ntree = 100, leaf = 3, nsplit = 10, seeds 42–4
 | HPC Xeon Gold 6148 (32-core, 187 GB) | 5.61 s | 111.05 s | **19.8×** | 3.6× less |
 
 Discrimination is comparable. Scored with the same estimator (the weighted
-Wolbers C-index, `concordance_index_uno_cr`, comprisk 0.11) on the same
+Wolbers C-index, `concordance_index_uno_cr`, comprisk 0.13) on the same
 18 820 held-out patients, for HF, with each library's default risk output (the
 cumulative incidence integrated over time, for both since comprisk 0.11), the
-C-index is 0.841 for comprisk and 0.842 for rfSRC 3.6.2, the version timed
-here (mean of seeds 42–44, full follow-up). The paired 95% interval crosses
+C-index is 0.842 for comprisk and 0.842 for rfSRC 3.6.2, the version timed
+here (mean of seeds 42–44, full follow-up; 0.8415 and 0.8422). The paired 95% interval crosses
 zero for two seeds and lies below zero for the third. See
 [Tree depth](#tree-depth) for the comparison with rfSRC 3.10.0. The 14–22× speedup band reflects how rfSRC's OpenMP
 scales with per-core speed: the i7's high-clock P-cores benefit rfSRC
@@ -45,7 +45,7 @@ matched-pair:
 
 | Lib | Wall (mean ± std) | Peak RSS | Held-out C (cause 1) |
 |---|---|---|---|
-| comprisk (`n_jobs=-1`) | **7.02 ± 0.31 s** | **8.83 GB** | 0.838 |
+| comprisk (`n_jobs=-1`) | **7.02 ± 0.31 s** | **8.83 GB** | 0.837 |
 | rfSRC OMP-on (`rf.cores=32`) | 81.56 ± 3.40 s | 55.17 GB | 0.827 |
 | Speedup / ratio | **11.6×** | **6.25× less** | — |
 
@@ -64,7 +64,8 @@ fewer features; the 10–22× cross-dataset band tracks p directly. Reproducible
 
 comprisk caps trees at 15 levels by default (`max_depth=15`); rfSRC grows them
 without a depth limit. On the held-out patients above, with 500 trees on both
-sides, the same risk output and the weighted Wolbers C (mean of seeds 42–44):
+sides, comprisk 0.11, the same risk output and the weighted Wolbers C (mean of
+seeds 42–44):
 
 | | CHF (18 820 held out) | SEER (47 612 held out) |
 |---|---:|---:|

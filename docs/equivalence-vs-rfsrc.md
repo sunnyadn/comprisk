@@ -925,7 +925,11 @@ candidate is left and its numerator is certainly not zero, it wins without
 exact arithmetic. Otherwise each remaining candidate's statistic is
 recomputed as an exact fraction from the integer counts; the largest
 wins, an exact tie keeps the candidate tried first, and a zero numerator
-never splits.
+never splits. On the CPU, the default mode first does the same comparison
+in 64-bit integers (`select_in_int64`): the terms of every candidate at a
+node share their denominators, so in a small node one common multiple fits.
+It uses fractions when a bound on the products says that they might not
+fit.
 
 ## Glossary
 
