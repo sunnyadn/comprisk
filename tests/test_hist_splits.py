@@ -1,46 +1,26 @@
-"""Tests for numba-jitted histogram split kernels and the Python wrapper."""
+"""Tests for the numba histogram and per-feature split kernels."""
 
 import numpy as np
-import pytest
 
 from comprisk._binning import apply_bins, fit_bin_edges
-from comprisk._hist_splits import (
-    _best_split_in_feature,
-    _best_split_in_feature_lr,
-    _node_histograms,
-    _observed_bins_sorted_ascending,
-    find_best_split_hist,
-)
+from comprisk._hist_splits import _node_histograms
+from tests._hist_search import scan_feature
 
 
-def _make_binned_data(n=60, p=3, n_bins=8, seed=42):
-    """Generate random binned X, time, event arrays for histogram-split tests.
+def _best_split_in_feature(
+    event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask
+):
+    return scan_feature(
+        event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask, 0, 1
+    )[:2]
 
-    Returns a dict with keys: X, X_binned, bin_edges, time, event, t_idx,
-    n_bins, n_time_bins, p, selected (np.arange(p, dtype=int64)).
-    """
-    rng = np.random.default_rng(seed)
-    X = rng.uniform(0, 10, size=(n, p))
-    time = rng.uniform(1.0, 10.0, n).astype(np.float64)
-    event = rng.integers(0, 3, n).astype(np.int64)
-    event[0] = 1
-    event[1] = 2
-    bin_edges = fit_bin_edges(X, n_bins=n_bins)
-    X_binned = apply_bins(X, bin_edges)
-    unique_t = np.sort(np.unique(time))
-    t_idx = (np.searchsorted(unique_t, time, side="right") - 1).astype(np.int32)
-    return {
-        "X": X,
-        "X_binned": X_binned,
-        "bin_edges": bin_edges,
-        "time": time,
-        "event": event,
-        "t_idx": t_idx,
-        "n_bins": n_bins,
-        "n_time_bins": len(unique_t),
-        "p": p,
-        "selected": np.arange(p, dtype=np.int64),
-    }
+
+def _best_split_in_feature_lr(
+    event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, cause, candidate_mask
+):
+    return scan_feature(
+        event_hist, at_risk_hist, samples_per_bin, min_samples_leaf, candidate_mask, 1, cause
+    )[:2]
 
 
 def test_node_histograms_counts_events_per_cause_per_time_bin():
@@ -130,83 +110,6 @@ def test_best_split_in_feature_enforces_min_samples_leaf():
     assert best_bin == -1
 
 
-def _make_simple_split_data():
-    # 8 samples: first 4 in bin 0, last 4 in bin 1 for feature 0.
-    # Feature 1 is a noise column all in bin 0.
-    # Times/events: bin 0 samples have cause-1 events at t=0; bin 1 has no events
-    X_binned = np.array(
-        [[0, 0], [0, 0], [0, 0], [0, 0], [1, 0], [1, 0], [1, 0], [1, 0]],
-        dtype=np.uint8,
-    )
-    t_idx = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
-    ev = np.array([1, 1, 1, 1, 0, 0, 0, 0], dtype=np.int64)
-    return X_binned, t_idx, ev
-
-
-def test_find_best_split_hist_picks_correct_feature():
-    X_binned, t_idx, ev = _make_simple_split_data()
-    selected = np.array([0, 1], dtype=np.int64)
-    feature, bin_idx, stat = find_best_split_hist(
-        X_binned,
-        t_idx,
-        ev,
-        selected,
-        n_bins=2,
-        n_causes=1,
-        n_time_bins=2,
-        min_samples_leaf=1,
-    )
-    assert feature == 0
-    assert bin_idx == 0
-    assert stat > 0.0
-
-
-def test_find_best_split_hist_returns_minus_one_when_no_valid_split():
-    # All samples in bin 0 for both features
-    X_binned = np.zeros((4, 2), dtype=np.uint8)
-    t_idx = np.array([0, 0, 0, 0], dtype=np.int32)
-    ev = np.array([1, 1, 0, 0], dtype=np.int64)
-    selected = np.array([0, 1], dtype=np.int64)
-    feature, bin_idx, stat = find_best_split_hist(
-        X_binned,
-        t_idx,
-        ev,
-        selected,
-        n_bins=2,
-        n_causes=1,
-        n_time_bins=1,
-        min_samples_leaf=1,
-    )
-    assert feature == -1
-    assert bin_idx == 0
-    assert stat == 0.0
-
-
-def test_find_best_split_hist_respects_selected_features():
-    # Feature 1 has a strong signal; feature 0 is noise.
-    # Column 1 = [0, 1, 0, 1]; events (cause 1) are at rows 0 and 2 (bin 0 of feat 1).
-    # Splitting on feature 1 at bin 0 cleanly separates the events.
-    X_binned = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.uint8)
-    t_idx = np.array([0, 1, 0, 1], dtype=np.int32)
-    ev = np.array([1, 0, 1, 0], dtype=np.int64)
-
-    # Select only feature 1 — the function must return feature 1 (not 0 or -1).
-    selected = np.array([1], dtype=np.int64)
-    feature, bin_idx, stat = find_best_split_hist(
-        X_binned,
-        t_idx,
-        ev,
-        selected,
-        n_bins=2,
-        n_causes=1,
-        n_time_bins=2,
-        min_samples_leaf=1,
-    )
-    assert feature == 1
-    assert bin_idx == 0
-    assert stat > 0.0
-
-
 def test_best_split_in_feature_lr_single_cause_matches_reference():
     """Histogram logrank kernel agrees with reference cause_specific_log_rank_statistic."""
     from comprisk._splits import bin_times, cause_specific_log_rank_statistic
@@ -245,49 +148,6 @@ def test_best_split_in_feature_lr_single_cause_matches_reference():
         if s > ref_best:
             ref_best = s
     assert np.isclose(best_stat, ref_best, rtol=1e-5, atol=1e-8)
-
-
-def test_find_best_split_hist_logrank_dispatches_to_lr_kernel():
-    from comprisk._time_grid import fit_time_grid
-
-    rng = np.random.default_rng(1)
-    n, p = 60, 3
-    X = rng.standard_normal((n, p))
-    time = rng.uniform(0.1, 5.0, size=n)
-    event = rng.integers(0, 3, size=n).astype(np.int64)
-
-    edges = fit_bin_edges(X, n_bins=32)
-    X_binned = apply_bins(X, edges).astype(np.uint8)
-    grid = fit_time_grid(time, event, max_points=40)
-    t_idx = np.clip(np.searchsorted(grid, time, side="right") - 1, 0, len(grid) - 1).astype(
-        np.int32
-    )
-    selected = np.arange(p, dtype=np.int64)
-
-    feat_cr, bin_cr, stat_cr = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        selected,
-        n_bins=32,
-        n_causes=2,
-        n_time_bins=len(grid),
-        min_samples_leaf=3,
-    )
-    feat_lr, bin_lr, stat_lr = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        selected,
-        n_bins=32,
-        n_causes=2,
-        n_time_bins=len(grid),
-        min_samples_leaf=3,
-        splitrule="logrank",
-        cause=1,
-    )
-    # Split criteria differ, so typically feat/bin/stat differ
-    assert (feat_cr, bin_cr) != (feat_lr, bin_lr) or not np.isclose(stat_cr, stat_lr)
 
 
 def test_best_split_in_feature_respects_candidate_mask():
@@ -357,184 +217,3 @@ def test_best_split_in_feature_lr_respects_candidate_mask():
     )
     assert best_bin_masked != best_bin_all
     assert best_stat_masked <= best_stat_all + 1e-12
-
-
-def test_find_best_split_hist_nsplit_deterministic_given_rng():
-    """Same rng state -> same split choice."""
-    d = _make_binned_data(n=60, p=3, n_bins=8, seed=7)
-
-    rng_a = np.random.RandomState(123)
-    out_a = find_best_split_hist(
-        d["X_binned"],
-        d["t_idx"],
-        d["event"],
-        d["selected"],
-        n_bins=d["n_bins"],
-        n_causes=2,
-        n_time_bins=d["n_time_bins"],
-        min_samples_leaf=1,
-        splitrule="logrankCR",
-        nsplit=4,
-        rng=rng_a,
-    )
-    rng_b = np.random.RandomState(123)
-    out_b = find_best_split_hist(
-        d["X_binned"],
-        d["t_idx"],
-        d["event"],
-        d["selected"],
-        n_bins=d["n_bins"],
-        n_causes=2,
-        n_time_bins=d["n_time_bins"],
-        min_samples_leaf=1,
-        splitrule="logrankCR",
-        nsplit=4,
-        rng=rng_b,
-    )
-    assert out_a == out_b
-
-
-def test_find_best_split_hist_nsplit_can_reach_top_boundary():
-    """Regression: boundary b_hi - 1 must be reachable under uniform sampling.
-
-    Previous implementation of nsplit used `x_hi = edges_j[b_hi - 1]` as the
-    exclusive upper bound of `rng.uniform`, which made boundary `b_hi - 1`
-    unreachable. This test ensures the fix: drawing many samples, the chosen
-    bin index must include values at or near the top of the valid range.
-    """
-    d = _make_binned_data(n=200, p=1, n_bins=16, seed=123)
-
-    # Observed bin range on the single feature
-    b_lo = int(d["X_binned"][:, 0].min())
-    b_hi = int(d["X_binned"][:, 0].max())
-    assert b_hi > b_lo + 1  # sanity — need at least two valid boundaries for this test
-
-    # Run many seeds and collect the chosen bin indices
-    chosen_bins = set()
-    for seed in range(50):
-        rng = np.random.RandomState(seed)
-        _, bin_idx, _ = find_best_split_hist(
-            d["X_binned"],
-            d["t_idx"],
-            d["event"],
-            d["selected"],
-            n_bins=d["n_bins"],
-            n_causes=2,
-            n_time_bins=d["n_time_bins"],
-            min_samples_leaf=1,
-            splitrule="logrankCR",
-            nsplit=1,
-            rng=rng,
-        )
-        if bin_idx >= 0:
-            chosen_bins.add(int(bin_idx))
-
-    # Top valid boundary must be reachable: it should be in the set of
-    # chosen bins across 50 seeds (with nsplit=1 each, and the full feature
-    # range spanning many bins, the top boundary must occasionally be picked).
-    assert b_hi - 1 in chosen_bins, (
-        f"Boundary b_hi-1 = {b_hi - 1} never reached; chosen_bins = {chosen_bins}"
-    )
-
-
-def test_find_best_split_hist_nsplit_single_boundary_case():
-    """When b_hi == b_lo + 1, the single valid boundary b_lo must be found."""
-    from comprisk._binning import apply_bins, fit_bin_edges
-
-    # Construct data where all samples fall in just 2 bins
-    rng_data = np.random.default_rng(99)
-    n = 40
-    X = rng_data.uniform(0, 10, size=(n, 2))
-    # Force feature 0 to have only two distinct bins by clustering values
-    X[: n // 2, 0] = 1.0
-    X[n // 2 :, 0] = 9.0
-    time = rng_data.uniform(1.0, 10.0, n).astype(np.float64)
-    event = rng_data.integers(0, 3, n).astype(np.int64)
-    event[0] = 1
-    event[1] = 2
-
-    n_bins = 8
-    bin_edges = fit_bin_edges(X, n_bins=n_bins)
-    X_binned = apply_bins(X, bin_edges)
-    unique_t = np.sort(np.unique(time))
-    t_idx = (np.searchsorted(unique_t, time, side="right") - 1).astype(np.int32)
-    n_time_bins = len(unique_t)
-    selected = np.array([0], dtype=np.int64)
-
-    # Pick nsplit=3 to exercise the sampling path, not fall through to no-split.
-    rng = np.random.RandomState(0)
-    feat, bin_idx, _stat = find_best_split_hist(
-        X_binned,
-        t_idx,
-        event,
-        selected,
-        n_bins=n_bins,
-        n_causes=2,
-        n_time_bins=n_time_bins,
-        min_samples_leaf=1,
-        splitrule="logrankCR",
-        nsplit=3,
-        rng=rng,
-    )
-    # Only one valid boundary exists; it must be selected (not -1, not skipped).
-    b_lo = int(X_binned[:, 0].min())
-    assert feat == 0
-    assert bin_idx == b_lo  # the single valid boundary between the two bins
-
-
-def test_find_best_split_hist_nsplit_works_with_logrank_splitrule():
-    """Logrank splitrule should also honour nsplit threshold sampling.
-
-    The nsplit mask construction is shared across both splitrules, but the
-    mask is passed to `_best_split_in_feature_lr` instead of
-    `_best_split_in_feature`. A typo in the else-branch wiring could
-    silently break the logrank path; this test closes that gap.
-    """
-    d = _make_binned_data(n=80, p=3, n_bins=8, seed=55)
-
-    # Determinism: same rng state -> same output, under logrank splitrule + nsplit.
-    rng_a = np.random.RandomState(42)
-    out_a = find_best_split_hist(
-        d["X_binned"],
-        d["t_idx"],
-        d["event"],
-        d["selected"],
-        n_bins=d["n_bins"],
-        n_causes=2,
-        n_time_bins=d["n_time_bins"],
-        min_samples_leaf=1,
-        splitrule="logrank",
-        cause=1,
-        nsplit=4,
-        rng=rng_a,
-    )
-    rng_b = np.random.RandomState(42)
-    out_b = find_best_split_hist(
-        d["X_binned"],
-        d["t_idx"],
-        d["event"],
-        d["selected"],
-        n_bins=d["n_bins"],
-        n_causes=2,
-        n_time_bins=d["n_time_bins"],
-        min_samples_leaf=1,
-        splitrule="logrank",
-        cause=1,
-        nsplit=4,
-        rng=rng_b,
-    )
-    assert out_a == out_b
-
-
-@pytest.mark.parametrize("seed", list(range(3)))
-def test_observed_bins_sorted_ascending_matches_np_unique(seed: int) -> None:
-    """Output values and order must equal np.unique bit-exactly."""
-    rng = np.random.default_rng(seed)
-    n_bins = 256
-    for n_rows in (1, 2, 10, 100, 10_000):
-        col = rng.integers(0, n_bins, size=n_rows, dtype=np.uint8)
-        expected = np.unique(col)
-        got = _observed_bins_sorted_ascending(col, n_bins)
-        assert np.array_equal(got, expected), (
-            f"seed={seed} n={n_rows}: got={got} expected={expected}"
-        )

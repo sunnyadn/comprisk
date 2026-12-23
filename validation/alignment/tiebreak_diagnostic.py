@@ -21,6 +21,11 @@ through D but collapses at E, the ensemble smooths pure noise. If it
 stays near baseline at E, the mechanism is algorithmic divergence on
 the shared deterministic tree.
 
+randomForestSRC runs through ``Rscript`` (no rpy2). ``--rlib`` selects its
+library directory and ``--rng`` passes a protocol to ``rfsrc.RNGversion``
+(randomForestSRC 3.10.0 and later). The report records the comprisk,
+randomForestSRC and R versions and the protocol.
+
 Run:
     uv run --extra maintainer python -m validation.alignment.tiebreak_diagnostic \\
         --dataset hd --seeds 10
@@ -30,7 +35,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import time as _time
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,21 +131,49 @@ def _fit_comprisk(
     p: int,
 ) -> dict:
     max_features: int | str = p if cfg.mtry == "full" else "sqrt"
+    # bootstrap=T is randomForestSRC's by.root swr bootstrap of n rows; without
+    # it every row is used once, in order.
+    sampling = dict(samptype="swr", sampsize=None) if cfg.bootstrap else dict(sampsize=1.0)
     forest = CompetingRiskForest(
         n_estimators=cfg.ntree,
         min_samples_leaf=1,
         min_samples_split=30,
         max_features=max_features,
-        bootstrap=cfg.bootstrap,
         random_state=seed,
         mode="default",
         time_grid=200,
         nsplit=cfg.nsplit,
         split_ntime=cfg.split_ntime,
+        **sampling,
     ).fit(X_tr, t_tr, e_tr)
     cif = forest.predict_cif(X_te)  # (n_test, n_cause, n_time)
     cif = np.transpose(cif, (0, 2, 1))  # -> (n_test, n_time, n_cause)
     return {"time_grid": np.asarray(forest.time_grid_, dtype=np.float64), "cif": cif}
+
+
+R_SCRIPT = r"""
+a <- commandArgs(TRUE)
+lib <- a[1]; dir <- a[2]
+if (nzchar(lib)) {
+  suppressMessages(library(randomForestSRC, lib.loc = lib))
+} else {
+  suppressMessages(library(randomForestSRC))
+}
+cfg <- read.csv(file.path(dir, "cfg.csv"), stringsAsFactors = FALSE)
+if (!is.na(cfg$rng) && nzchar(cfg$rng)) rfsrc.RNGversion(cfg$rng)
+tr <- read.csv(file.path(dir, "train.csv")); te <- read.csv(file.path(dir, "test.csv"))
+p <- ncol(te)
+fit <- rfsrc(Surv(time, event) ~ ., data = tr, ntree = cfg$ntree, nodesize = 15,
+  mtry = if (cfg$mtry == "full") p else ceiling(sqrt(p)), splitrule = "logrankCR",
+  bootstrap = if (cfg$bootstrap) "by.root" else "none", samptype = "swr",
+  nsplit = cfg$nsplit, ntime = cfg$ntime, seed = -cfg$seed)
+pr <- predict(fit, newdata = te)
+write.csv(data.frame(t = fit$time.interest), file.path(dir, "grid.csv"), row.names = FALSE)
+write.csv(data.frame(v = as.vector(pr$cif)), file.path(dir, "cif.csv"), row.names = FALSE)
+rng <- if (exists("rfsrc.RNGversion")) rfsrc.RNGversion() else "3.2.3"
+writeLines(c(format(packageVersion("randomForestSRC")), rng, R.version.string),
+  file.path(dir, "version.txt"))
+"""
 
 
 def _fit_rfsrc(
@@ -148,62 +185,49 @@ def _fit_rfsrc(
     seed: int,
     cfg: Config,
     p: int,
+    rlib: str | None = None,
+    rng: str | None = None,
 ) -> dict:
-    import rpy2.robjects as ro
-    from rpy2.robjects.conversion import localconverter
-    from rpy2.robjects.packages import importr
-
-    from validation.alignment import _rpy2_converter
-
-    importr("randomForestSRC")
-    converter = _rpy2_converter()
-
     feat_cols = [f"x{j}" for j in range(p)]
     train_df = pd.DataFrame(X_tr, columns=feat_cols)
     train_df["time"] = t_tr
     train_df["event"] = e_tr.astype(np.int32)
     test_df = pd.DataFrame(X_te, columns=feat_cols)
-
-    with localconverter(converter):
-        ro.globalenv["train_df"] = train_df
-        ro.globalenv["test_df"] = test_df
-
-    bootstrap_arg = '"by.root"' if cfg.bootstrap else '"none"'
-    mtry_expr = f"{p}" if cfg.mtry == "full" else f"ceiling(sqrt({p}))"
-    ro.r(
-        f"""
-        fit__ <- rfsrc(
-            Surv(time, event) ~ .,
-            data       = train_df,
-            ntree      = {cfg.ntree},
-            nodesize   = 15,
-            mtry       = {mtry_expr},
-            splitrule  = "logrankCR",
-            bootstrap  = {bootstrap_arg},
-            samptype   = "swr",
-            nsplit     = {cfg.nsplit},
-            ntime      = {cfg.rf_ntime},
-            seed       = -{int(seed)}
-        )
-        pred__ <- predict(fit__, newdata = test_df)
-        """
-    )
-    with localconverter(converter):
-        time_interest = np.asarray(ro.r("fit__$time.interest"), dtype=np.float64)
-        cif_flat = np.asarray(ro.r("pred__$cif"), dtype=np.float64)
-        ro.r("rm(fit__); rm(pred__)")
-
-    n_test = X_te.shape[0]
-    n_time = len(time_interest)
-    if cif_flat.size != n_test * n_time * 2:
-        raise RuntimeError(
-            f"rfSRC pred$cif size {cif_flat.size} != {n_test}*{n_time}*2 (n_causes assumed 2)"
-        )
-    cif_rf = cif_flat.reshape(n_test, n_time, 2)
-    return {"time_grid": time_interest, "cif": cif_rf}
+    d = tempfile.mkdtemp(prefix="tiebreak_")
+    try:
+        train_df.to_csv(os.path.join(d, "train.csv"), index=False)
+        test_df.to_csv(os.path.join(d, "test.csv"), index=False)
+        pd.DataFrame(
+            [
+                dict(
+                    ntree=cfg.ntree,
+                    mtry=cfg.mtry,
+                    bootstrap=cfg.bootstrap,
+                    nsplit=cfg.nsplit,
+                    ntime=cfg.rf_ntime,
+                    seed=int(seed),
+                    rng=rng or "",
+                )
+            ]
+        ).to_csv(os.path.join(d, "cfg.csv"), index=False)
+        script = os.path.join(d, "fit.R")
+        with open(script, "w") as fh:
+            fh.write(R_SCRIPT)
+        env = dict(os.environ, OMP_NUM_THREADS="1", RF_CORES="1")
+        subprocess.run(["Rscript", script, rlib or "", d], check=True, env=env)
+        time_interest = pd.read_csv(os.path.join(d, "grid.csv"))["t"].to_numpy(np.float64)
+        cif_flat = pd.read_csv(os.path.join(d, "cif.csv"))["v"].to_numpy(np.float64)
+        with open(os.path.join(d, "version.txt")) as fh:
+            version = fh.read().splitlines()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    n_test, n_time = X_te.shape[0], len(time_interest)
+    n_causes = cif_flat.size // (n_test * n_time)
+    cif_rf = cif_flat.reshape(n_test, n_time, n_causes, order="F")
+    return {"time_grid": time_interest, "cif": cif_rf, "version": version}
 
 
-def _run_cell(dataset: str, seed: int, cfg: Config) -> dict:
+def _run_cell(dataset: str, seed: int, cfg: Config, rlib=None, rng=None) -> dict:
     X, time, event = load_dataset(dataset)
     ref_grid = build_reference_grid(time, event)
 
@@ -228,7 +252,15 @@ def _run_cell(dataset: str, seed: int, cfg: Config) -> dict:
     t0 = _time.perf_counter()
     print(f"[{cfg.name} seed={seed}] rf_fit_start", flush=True)
     rf = _fit_rfsrc(
-        X[train_idx], time[train_idx], event[train_idx], X[test_idx], seed=seed, cfg=cfg, p=p
+        X[train_idx],
+        time[train_idx],
+        event[train_idx],
+        X[test_idx],
+        seed=seed,
+        cfg=cfg,
+        p=p,
+        rlib=rlib,
+        rng=rng,
     )
     print(f"[{cfg.name} seed={seed}] rf_fit_done wall={_time.perf_counter() - t0:.1f}s", flush=True)
 
@@ -243,6 +275,7 @@ def _run_cell(dataset: str, seed: int, cfg: Config) -> dict:
         "cif_rf": cif_rf,
         "risk_cr": cif_cr[:, -1].copy(),
         "risk_rf": cif_rf[:, -1].copy(),
+        "rfsrc": rf["version"],
     }
 
 
@@ -341,6 +374,8 @@ def _write_report(
         f"Timestamp: {header['timestamp']}",
         f"Dataset: `{dataset}`  |  seeds: {header['n_seeds']}  |  commit: {header['commit_sha']}",
         f"Machine: {header['machine']}",
+        f"comprisk {header['comprisk']}; randomForestSRC {header['rfsrc']}; "
+        f"seed protocol {header['protocol']}; {header['r']}",
         "",
         "## Attribution of the cross-lib residual",
         "",
@@ -376,8 +411,10 @@ def main(argv: list[str] | None = None) -> int:
         "--configs",
         nargs="*",
         default=None,
-        help="Subset of cell names to run (default: all 5).",
+        help="Subset of cell names to run (default: all).",
     )
+    parser.add_argument("--rlib", default=None, help="randomForestSRC library directory")
+    parser.add_argument("--rng", default=None, help="protocol for rfsrc.RNGversion")
     args = parser.parse_args(argv)
 
     if args.seeds % 2 != 0:
@@ -395,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     for cfg in active_cfgs:
         cells: list[dict] = []
         for s in range(args.seeds):
-            cells.append(_run_cell(args.dataset, s, cfg))
+            cells.append(_run_cell(args.dataset, s, cfg, rlib=args.rlib, rng=args.rng))
         agg = aggregate_dataset(cells)
         rows.append(
             {
@@ -414,7 +451,14 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     ts = _dt.datetime.now().isoformat(timespec="seconds")
+    import comprisk
+
+    rf_version, protocol, r_version = cells[-1]["rfsrc"]
     header = {
+        "comprisk": comprisk.__version__,
+        "rfsrc": rf_version,
+        "protocol": protocol,
+        "r": r_version,
         "timestamp": ts,
         "commit_sha": _git_sha(),
         "python_version": sys.version.split()[0],

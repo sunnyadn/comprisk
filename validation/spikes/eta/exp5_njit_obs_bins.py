@@ -7,6 +7,8 @@ algorithm: bincount + flatnonzero) and re-times.
 
 If the swap shrinks fit wall by ~30%, that's the cheapest possible
 v1.0 win — not a kernel rewrite, just a missing decorator equivalent.
+
+It patches ``find_best_split_hist``, which comprisk 0.12.0 was the last to have.
 """
 
 from __future__ import annotations

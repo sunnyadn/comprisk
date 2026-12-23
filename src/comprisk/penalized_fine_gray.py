@@ -97,16 +97,15 @@ from comprisk._sklearn_compat import (
     resolve_time_event,
 )
 from comprisk._validation import (
-    check_finite_X,
-    recode_censoring,
+    as_array,
+    check_design,
+    check_groups,
     record_feature_names,
     validate_predict_X,
 )
 from comprisk.fine_gray import (
     _baseline_subdist_hazard,
-    _build_event_time_grid,
     _cumsum_ignoring_overflow,
-    _km_censoring_left_limit,
     _log_cum_parts,
     _log_cum_parts_fields,
     _negative_log_pl,
@@ -115,6 +114,8 @@ from comprisk.fine_gray import (
     _predict_cif_v0_11_0,
     _relative_linear,
     _restore_prediction_mode,
+    _risk_sets_of,
+    _stored_centre,
     _undefined_baseline,
     _working_units,
 )
@@ -2758,8 +2759,8 @@ class _PFGState:
     # "log" for models fitted now; "0.11.0" predicts exactly as 0.11.0 did. A
     # pickled state without it gets it from __setstate__ (see _FGState).
     prediction: str = "log"
-    # The covariate values the baseline is at (None: zero); as in _FGState,
-    # predictions use X - x_centre.
+    # The covariate values the baseline is at; as in _FGState, predictions
+    # use X - x_centre.
     x_centre: np.ndarray | None = None
     # log Λ_0 = rel - offset where baseline_log_cum_hazard cannot hold its
     # O(1) part (None otherwise); as in _FGState.
@@ -3065,7 +3066,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
     def _explicit_lambdas(self) -> np.ndarray:
         """``lambdas`` as a descending float64 grid: a non-empty 1-D array of
         finite, non-negative values."""
-        lambdas = np.asarray(self.lambdas, dtype=np.float64)
+        lambdas = as_array(self.lambdas, "lambdas", np.float64)
         if lambdas.ndim != 1:
             raise ValueError(f"lambdas must be a 1-D array; got shape {lambdas.shape}")
         if lambdas.size < 1:
@@ -3085,51 +3086,8 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         Returns ``(x, ctx)``: the design as floats and its
         :class:`RiskSetContext` (internal event coding, censoring = 0).
         """
-        x = np.asarray(x, dtype=np.float64)
-        if x.ndim != 2:
-            raise ValueError(f"X must be 2-D; got shape {x.shape}")
-        check_finite_X(x)
-        n = x.shape[0]
-        time_arr = np.asarray(time_arr, dtype=np.float64)
-        event_arr = np.asarray(event_arr, dtype=np.int64)
-        if time_arr.shape[0] != n or event_arr.shape[0] != n:
-            raise ValueError(f"time/event length must match X.shape[0]={n}")
-        if cengroup is None:
-            cengroup_arr = np.zeros(n, dtype=np.int64)
-        else:
-            cengroup_arr = np.asarray(cengroup)  # any labels; strata by np.unique
-            if cengroup_arr.shape[0] != n:
-                raise ValueError("cengroup length must match X")
-
-        event_internal, cause = recode_censoring(event_arr, self.cause, self.cencode)
-
-        cengroups = np.unique(cengroup_arr)
-        cg_index = np.searchsorted(cengroups, cengroup_arr)
-
-        if not np.any(event_internal == cause):
-            raise ValueError(
-                f"no subjects have event == cause ({self.cause}); "
-                f"unique events seen: {sorted(np.unique(event_arr).tolist())}"
-            )
-        event_times = _build_event_time_grid(time_arr, event_internal, cause)
-        if event_times.size == 0:
-            raise ValueError("no positive-time cause-of-interest events; cannot fit")
-
-        g_at_event_times = _km_censoring_left_limit(
-            time_arr, event_internal, cengroup_arr, event_times
-        )
-        g_at_subject_times = np.empty(n, dtype=np.float64)
-        for ki, cg in enumerate(cengroups):
-            mask = cengroup_arr == cg
-            if not np.any(mask):
-                continue
-            g_at_subject_times[mask] = _km_censoring_left_limit(
-                time_arr, event_internal, cengroup_arr, time_arr[mask].astype(np.float64)
-            )[:, ki]
-        ctx = RiskSetContext.build(
-            time_arr, event_internal, cg_index, cause, event_times,
-            g_at_event_times, g_at_subject_times, X=x,
-        )  # fmt: skip
+        x = check_design(x)
+        ctx, _, _ = _risk_sets_of(x, time_arr, event_arr, cengroup, self.cause, self.cencode)
         return x, ctx
 
     # -- fit ----------------------------------------------------------------
@@ -3339,6 +3297,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             The same structured array passed by keyword, ``fit(X, y=...)``.
         cengroup : array-like of int, shape (n_samples,), optional
             Censoring stratum for each subject. ``None`` -> single stratum.
+            A missing label raises ``ValueError``.
             As in ``crr``, a stratum's censoring survival is 0 at times
             strictly later than the stratum's last observed time. Its
             subjects with a competing event then leave the later risk sets.
@@ -3540,7 +3499,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
             baseline_cum_hazard=_cumsum_ignoring_overflow(bdl),
             baseline_log_cum_hazard=log_cum,
             prediction="log",
-            x_centre=centre if centre.any() else None,
+            x_centre=centre,
             **_log_cum_parts_fields(parts),
         )
 
@@ -3736,7 +3695,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         rng.shuffle(fold_of)
 
         n_lambda = lambdas.shape[0]
-        cengroup_arr = None if cengroup is None else np.asarray(cengroup)
+        cengroup_arr = None if cengroup is None else check_groups(cengroup, "cengroup")
         template = clone(self).set_params(lambdas=lambdas, cv=None)
         cause_rows = ctx_full.is_cause
         # A model can be fitted only with cause-of-interest events in the
@@ -3980,7 +3939,7 @@ class PenalizedFineGrayRegression(ConcordanceScoreMixin, BaseEstimator):
         check_is_fitted(self, "coef_")
         X = validate_predict_X(self, X)
         state = self._state
-        centre = state.x_centre
+        centre = _stored_centre(state.x_centre)
         if state.prediction == "0.11.0":
             return _predict_cif_v0_11_0(
                 X @ self.coef_, times, state.baseline_times, state.baseline_cum_hazard

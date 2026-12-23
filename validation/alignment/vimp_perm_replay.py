@@ -32,6 +32,7 @@ from comprisk import CompetingRiskForest
 from comprisk._importance import _predict_tree_mortality
 from comprisk.metrics import compute_uno_weights, concordance_index_uno_cr
 from validation.alignment import _rpy2_converter
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -96,9 +97,10 @@ def main() -> int:
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     ).fit(Xtr, Ttr, Etr)
     bin_edges = forest.bin_edges_
     time_grid = np.asarray(forest.time_grid_, dtype=np.float64)

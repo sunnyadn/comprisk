@@ -12,11 +12,14 @@ import functools
 import numpy as np
 from numba import njit
 
+from comprisk._estimators import _exhausted_by_one_cause, _finish_cif
+from comprisk._hist_splits import resolve_histogram_split
+
 # Device-helper buffer caps mirrored as module-level Python constants.
 # Bounds checked at launch time inside ``best_split_kernel_per_node``;
 # the v2 scan kernel allocates shared memory dynamically per launch,
 # up to the device's opt-in per-block limit (see ``smem_bytes`` and
-# ``_allow_dynamic_shared_memory`` below; about 26 KB at K=2, T=256 and 82 KB
+# ``_allow_dynamic_shared_memory`` below; about 27 KB at K=2, T=256 and 83 KB
 # at K=8, T=256). The default ``split_ntime=10`` keeps T small.
 MAX_GPU_CAUSES = 8
 MAX_GPU_TIME_BINS = 256
@@ -41,7 +44,7 @@ extern "C" __global__ void histogram_kernel_per_level(
     unsigned int* __restrict__ event_hist_out,    // (N_nodes, mtry, n_bins, n_causes, n_time_bins)
     unsigned int* __restrict__ n_at_out,          // (N_nodes, mtry, n_bins, n_time_bins)
     unsigned int* __restrict__ n_bin_out,         // (N_nodes, mtry, n_bins) every sample
-    int n_bins, int n_causes, int n_time_bins, int mtry, int N_total)
+    int n_bins, int n_causes, int n_time_bins, int mtry)
 {
     // grid: (N_nodes, mtry, 1); block: (THREADS, 1, 1)
     const int node = blockIdx.x;
@@ -96,7 +99,6 @@ def histogram_kernel_per_level(
     must pre-zero event_hist_out, n_at_out and n_bin_out.
     """
     N_nodes = node_starts.shape[0]
-    N_total = X_binned.shape[0]
     threads_per_block = 256
     grid = (N_nodes, mtry, 1)
     block = (threads_per_block, 1, 1)
@@ -118,7 +120,6 @@ def histogram_kernel_per_level(
             np.int32(n_causes),
             np.int32(n_time_bins),
             np.int32(mtry),
-            np.int32(N_total),
         ),
     )
 
@@ -126,9 +127,8 @@ def histogram_kernel_per_level(
 _BEST_SPLIT_V2_SRC = r"""
 // best_split_kernel_per_node_v2: running prefix-sum scan.
 //
-// Replaces v1's per-(feat, b_cut) recomputation of the full reverse cumsum
-// (O(B^2 * K * T) per node) with a serial-in-b, parallel-in-t scan that
-// advances running prefix sums once per cut point (O(B * K * T) per node).
+// A serial-in-b, parallel-in-t scan: running prefix sums advance once per cut
+// point (O(B * K * T) per node).
 //
 // Block layout:
 //   grid  = (N_nodes, mtry, 1)
@@ -141,12 +141,27 @@ _BEST_SPLIT_V2_SRC = r"""
 // open (iii) compute their stripe's contribution to (num_sum, var_sum),
 // reduce to a block scalar, and tid==0 updates the per-block best.
 //
-// A second tiny kernel (one block per node) reduces the per-(node, feat)
-// (best_b, best_stat) outputs into per-node (best_feat, best_bin, best_stat)
-// using the same lex tie-break rule (lowest feat then lowest bin on stat tie).
+// Each block writes its feature's best cut with bounds on the exact statistic
+// (see _split_decision.py); the host combines the features and settles any
+// node the bounds cannot decide exactly from that node's counts.
 
 #define MAX_CAUSES 8
 #define MAX_TIME_BINS 256
+
+// Bounds on the exact statistic for var > 0, as _split_decision.stat_bounds.
+__device__ void stat_bounds(double num, double var, double magnitude, int n_terms,
+                            double* stat, double* lo, double* hi, int* nonzero) {
+    double err = (n_terms + 16) * 2.220446049250313e-16 * magnitude;
+    double rel = (n_terms + 16) * 2.220446049250313e-16;
+    double a = fabs(num);
+    double low = a - err;
+    if (low < 0.0) low = 0.0;
+    double high = a + err;
+    *stat = num * num / var;
+    *lo = low * low / (var * (1.0 + rel));
+    *hi = high * high / (var * (1.0 - rel));
+    *nonzero = a > err ? 1 : 0;
+}
 
 // Sum parts[0], parts[stride], ... (n of them) in ascending order, as the CPU
 // _sum_sorted does: a sum over causes taken in cause-number order changes in
@@ -171,6 +186,10 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     const bool* __restrict__ cand_mask,           // (N_nodes, mtry, n_bins-1)
     int* __restrict__ pf_bin,                     // (N_nodes, mtry) per-(node,feat) best bin
     double* __restrict__ pf_stat,                 // (N_nodes, mtry) per-(node,feat) best stat
+    double* __restrict__ pf_lo,                   // bounds on the best cut's exact statistic
+    double* __restrict__ pf_hi,
+    int* __restrict__ pf_nz,                      // best cut's numerator certainly nonzero
+    double* __restrict__ pf_ohi,                  // upper bound over the feature's other cuts
     int n_bins, int n_causes, int n_time_bins, int mtry,
     int min_samples_leaf, int splitrule_code, int cause)
 {
@@ -190,8 +209,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     //   ar_left_inc   [n_causes * n_time_bins] (Lau cumsum, splitrule 0 only)
     //   red_num       [n_causes * THREADS] (one block reduction per cause)
     //   red_var       [n_causes * THREADS]
-    //   s_scalars     [4 ints] (n_left, best_b, n_total, _)
-    //   s_best_stat   [1 double]
+    //   red_mag       [THREADS] (sum of the numerator terms' magnitudes)
+    //   s_scalars     [4 ints] (n_left, best_b, n_total, last evaluated n_left)
+    //   s_best_stat   [5 doubles] (stat, lo, hi, others' hi, nonzero)
     extern __shared__ char smem[];
     double* s_at_risk_left  = (double*)smem;
     double* s_at_risk_total = s_at_risk_left  + n_time_bins;
@@ -203,7 +223,8 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     double* s_ar_left_inc   = s_ar_total_inc  + n_causes * n_time_bins;
     double* s_red_num       = s_ar_left_inc   + n_causes * n_time_bins;
     double* s_red_var       = s_red_num       + n_causes * blockDimX;
-    int*    s_scalars       = (int*)(s_red_var + n_causes * blockDimX);
+    double* s_red_mag       = s_red_var       + n_causes * blockDimX;
+    int*    s_scalars       = (int*)(s_red_mag + blockDimX);
     double* s_best_stat     = (double*)(s_scalars + 4);  // 8-byte aligned
 
     // Initialize accumulators (each thread inits its t-stripe).
@@ -221,7 +242,12 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
         s_scalars[0] = 0;       // n_left
         s_scalars[1] = 0;       // best_b
         s_best_stat[0] = 0.0;   // best_stat init = 0.0 matches CPU's best_s = 0.0
+        s_best_stat[1] = 0.0;   // lo
+        s_best_stat[2] = 0.0;   // hi
+        s_best_stat[3] = 0.0;   // others' hi
+        s_best_stat[4] = 0.0;   // nonzero
         s_scalars[2] = 0;       // n_total (set in setup pass)
+        s_scalars[3] = -1;      // n_left of the last evaluated cut
     }
     __syncthreads();
 
@@ -291,6 +317,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     int n_left = 0;
 
     for (int b = 0; b < B_minus_1; b++) {
+        // Every thread has read the previous cut's shared scalars before
+        // tid 0 overwrites them (an ineligible cut skips the later barriers).
+        __syncthreads();
         // (i) advance prefix sums by bin b
         // at_risk_left += reverse_cumsum_t(n_at[b, :]). Reverse cumsum over t
         // is a serial scan; tid==0 does it in O(T), then all threads see it
@@ -321,18 +350,23 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
 
         n_left = s_scalars[0];
 
-        // (ii) cand_mask + min-samples gate. cand_mask is the SAME mechanism
-        // as v1: prefix sums advance regardless, mask only gates evaluation.
+        // (ii) cand_mask + min-samples gate: prefix sums advance regardless,
+        // the mask only gates evaluation.
         bool eligible = cand_mask[((long long)node * mtry + feat) * B_minus_1 + b];
         int n_right = n_total - n_left;
         if (n_left < min_samples_leaf || n_right < min_samples_leaf) eligible = false;
+        // A cut with the same left side as the previous one ties it and comes later.
+        if (n_left == s_scalars[3]) eligible = false;
         if (!eligible) continue;
+        __syncthreads();
+        if (tid == 0) s_scalars[3] = n_left;
 
         // (iii) per-thread partial sums over t-stripe, kept per cause so the
         // causes can be combined in value order below (the statistic must not
         // depend on how the causes are numbered).
         double thread_num[MAX_CAUSES];
         double thread_var[MAX_CAUSES];
+        double thread_mag = 0.0;
         for (int k = 0; k < MAX_CAUSES; k++) { thread_num[k] = 0.0; thread_var[k] = 0.0; }
         int n_parts = (splitrule_code == 0) ? n_causes : 1;
 
@@ -355,7 +389,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                     double arlinc_t = s_ar_left_inc[k * n_time_bins + t];
                     double d_t  = s_d_k_total[k * n_time_bins + t];
                     double dl_t = s_d_k_left[k * n_time_bins + t];
-                    thread_num[k] += dl_t - d_t * arlinc_t / arinc_t;
+                    double expected = d_t * arlinc_t / arinc_t;
+                    thread_num[k] += dl_t - expected;
+                    thread_mag += dl_t + expected;
                     if (ar_total_t >= 2.0) {
                         thread_var[k] += d_t * arlinc_t * (arinc_t - arlinc_t) * (arinc_t - d_t)
                                      / (arinc_t * arinc_t * (arinc_t - 1.0));
@@ -370,7 +406,9 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                 double d_t  = s_d_k_total[kc * n_time_bins + t];
                 double dl_t = s_d_k_left[kc * n_time_bins + t];
                 double arl_t = s_at_risk_left[t];
-                thread_num[0] += dl_t - d_t * arl_t / ar_t;
+                double expected = d_t * arl_t / ar_t;
+                thread_num[0] += dl_t - expected;
+                thread_mag += dl_t + expected;
                 thread_var[0] += d_t * arl_t * (ar_t - arl_t) * (ar_t - d_t)
                              / (ar_t * ar_t * (ar_t - 1.0));
             }
@@ -381,6 +419,7 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
             s_red_num[k * blockDimX + tid] = thread_num[k];
             s_red_var[k * blockDimX + tid] = thread_var[k];
         }
+        s_red_mag[tid] = thread_mag;
         __syncthreads();
         for (int s = blockDimX / 2; s > 0; s >>= 1) {
             if (tid < s) {
@@ -388,6 +427,7 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
                     s_red_num[k * blockDimX + tid] += s_red_num[k * blockDimX + tid + s];
                     s_red_var[k * blockDimX + tid] += s_red_var[k * blockDimX + tid + s];
                 }
+                s_red_mag[tid] += s_red_mag[tid + s];
             }
             __syncthreads();
         }
@@ -397,11 +437,21 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
         if (tid == 0) {
             double num_sum = sum_sorted_strided(s_red_num, n_parts, blockDimX);
             double var_sum = sum_sorted_strided(s_red_var, n_parts, blockDimX);
-            if (var_sum >= 1e-12) {
-                double stat = num_sum * num_sum / var_sum;
-                if (!isnan(stat) && stat > s_best_stat[0]) {
+            // Each variance term is >= 0, so a zero sum means a zero exact variance.
+            if (var_sum > 0.0) {
+                double stat, lo, hi;
+                int nz;
+                stat_bounds(num_sum, var_sum, s_red_mag[0], n_parts * n_time_bins,
+                            &stat, &lo, &hi, &nz);
+                if (stat > s_best_stat[0]) {
+                    if (s_best_stat[2] > s_best_stat[3]) s_best_stat[3] = s_best_stat[2];
                     s_best_stat[0] = stat;
+                    s_best_stat[1] = lo;
+                    s_best_stat[2] = hi;
+                    s_best_stat[4] = (double)nz;
                     s_scalars[1] = b;
+                } else if (hi > s_best_stat[3]) {
+                    s_best_stat[3] = hi;
                 }
             }
         }
@@ -411,80 +461,19 @@ extern "C" __global__ void best_split_kernel_per_node_v2_scan(
     // Write per-(node, feat) result.
     if (tid == 0) {
         long long off = (long long)node * mtry + feat;
+        pf_ohi[off] = s_best_stat[3];
         if (s_best_stat[0] > 0.0) {
             pf_bin[off]  = s_scalars[1];
             pf_stat[off] = s_best_stat[0];
+            pf_lo[off]   = s_best_stat[1];
+            pf_hi[off]   = s_best_stat[2];
+            pf_nz[off]   = (int)s_best_stat[4];
         } else {
             pf_bin[off]  = -1;
             pf_stat[off] = 0.0;
-        }
-    }
-}
-
-
-// Tiny per-node lex-argmax over (mtry,) per-(node,feat) results.
-// One block per node, mtry_pow2 threads (>= mtry); inactive threads init to
-// (stat=0, feat=-1, bin=0). Lex tie-break: lowest feat, then lowest bin.
-extern "C" __global__ void best_split_v2_reduce_features(
-    const int* __restrict__ pf_bin,     // (N_nodes, mtry)
-    const double* __restrict__ pf_stat, // (N_nodes, mtry)
-    int* __restrict__ out_feat,         // (N_nodes,)
-    int* __restrict__ out_bin,          // (N_nodes,)
-    double* __restrict__ out_stat,      // (N_nodes,)
-    int mtry)
-{
-    const int node = blockIdx.x;
-    const int tid  = threadIdx.x;
-
-    extern __shared__ char smem[];
-    double* s_stat = (double*)smem;
-    int*    s_feat = (int*)(s_stat + blockDim.x);
-    int*    s_bin  = s_feat + blockDim.x;
-
-    double init_stat = 0.0;
-    int init_feat = -1;
-    int init_bin  = 0;
-
-    if (tid < mtry) {
-        long long off = (long long)node * mtry + tid;
-        double st = pf_stat[off];
-        int bn = pf_bin[off];
-        if (bn >= 0 && st > 0.0) {
-            init_stat = st;
-            init_feat = tid;
-            init_bin = bn;
-        }
-    }
-    s_stat[tid] = init_stat;
-    s_feat[tid] = init_feat;
-    s_bin[tid]  = init_bin;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            double oa = s_stat[tid], ob = s_stat[tid + s];
-            int fa = s_feat[tid], fb = s_feat[tid + s];
-            int ba = s_bin[tid],  bb = s_bin[tid + s];
-            bool take_other = (ob > oa) ||
-                              (ob == oa && fb >= 0 && (fa < 0 || fb < fa || (fb == fa && bb < ba)));
-            if (take_other) {
-                s_stat[tid] = ob;
-                s_feat[tid] = fb;
-                s_bin[tid]  = bb;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        if (s_feat[0] < 0) {
-            out_feat[node] = -1;
-            out_bin[node]  = 0;
-            out_stat[node] = 0.0;
-        } else {
-            out_feat[node] = s_feat[0];
-            out_bin[node]  = s_bin[0];
-            out_stat[node] = s_stat[0];
+            pf_lo[off]   = 0.0;
+            pf_hi[off]   = 0.0;
+            pf_nz[off]   = 0;
         }
     }
 }
@@ -517,9 +506,6 @@ def best_split_kernel_per_node(
     n_at,  # cupy (N_nodes, mtry, n_bins, n_time_bins) uint32
     n_bin,  # cupy (N_nodes, mtry, n_bins) uint32: every sample per bin
     cand_mask,  # cupy (N_nodes, mtry, n_bins-1) bool
-    out_feat,  # cupy (N_nodes,) int32
-    out_bin,  # cupy (N_nodes,) int32
-    out_stat,  # cupy (N_nodes,) float64
     *,
     n_bins: int,
     n_causes: int,
@@ -529,29 +515,9 @@ def best_split_kernel_per_node(
     splitrule_code: int,
     cause: int,
 ):
-    """Per-node argmax over (feature, bin) candidates using the logrankCR/logrank statistic.
-
-    Two-kernel orchestration:
-      1. ``best_split_kernel_per_node_v2_scan`` — block per (node, feat),
-         running prefix-sum scan over cut points b. Writes per-(node, feat)
-         best (bin, stat) into temporary buffers.
-      2. ``best_split_v2_reduce_features`` — block per node, lex-argmax across
-         the mtry per-(node, feat) results into final out_feat/out_bin/out_stat.
-
-    Bit-identical to the prior single-kernel v1 implementation: same lex
-    tie-break (lowest feat, then lowest bin on stat tie) and same
-    cand_mask / min_samples_leaf semantics (prefix sums always advance,
-    mask only gates which b are evaluated).
-
-    Caller is responsible for pre-zeroing histograms and pre-filling outputs
-    (out_feat=-1, out_bin=-1, out_stat=-inf is the conventional sentinel; the
-    kernel overwrites unconditionally).
-
-    ``n_causes`` and ``n_time_bins`` are bounded by module-level
-    ``MAX_GPU_CAUSES`` / ``MAX_GPU_TIME_BINS`` (mirrors of the kernel's
-    ``#define`` shared-memory caps); oversized inputs raise ``ValueError``
-    before launch rather than overrunning the per-block shared-memory budget.
-    """
+    """NumPy arrays ``(feature, bin, stat)``, one entry per node (feature -1:
+    no split), chosen by the exact rule of ``_split_decision``: the scan kernel
+    bounds each feature's best cut, the host settles undecided nodes exactly."""
     import cupy as cp
 
     if n_causes > MAX_GPU_CAUSES:
@@ -568,27 +534,29 @@ def best_split_kernel_per_node(
     scan_kernel = _compile(
         _BEST_SPLIT_V2_SRC, "best_split_kernel_per_node_v2_scan", options=("-std=c++14",)
     )
-    reduce_kernel = _compile(
-        _BEST_SPLIT_V2_SRC, "best_split_v2_reduce_features", options=("-std=c++14",)
-    )
 
     # Per-(node, feat) scratch outputs for the scan kernel.
     pf_bin = cp.full((N_nodes, mtry), -1, dtype=cp.int32)
     pf_stat = cp.zeros((N_nodes, mtry), dtype=cp.float64)
+    pf_lo = cp.zeros((N_nodes, mtry), dtype=cp.float64)
+    pf_hi = cp.zeros((N_nodes, mtry), dtype=cp.float64)
+    pf_nz = cp.zeros((N_nodes, mtry), dtype=cp.int32)
+    pf_ohi = cp.zeros((N_nodes, mtry), dtype=cp.float64)
 
     # --- Scan kernel: grid (N_nodes, mtry, 1), block (THREADS,) ---
     # Per-block shared-memory budget (doubles unless noted):
     #   at_risk_left, at_risk_total, d_any_left, d_any_total: 4 * T
     #   d_k_left, d_k_total, ar_total_inc, ar_left_inc:       4 * K * T
     #   red_num, red_var:                                     2 * K * THREADS
-    #   best_stat:                                            1
+    #   red_mag:                                              THREADS
+    #   best stat, lo, hi, others' hi, nonzero:               5
     #   plus s_scalars (4 ints = 16 B) + alignment slack
-    # At T=256, THREADS=64 this is about 26 KB for K=2 and 82 KB for K=8.
+    # At T=256, THREADS=64 this is about 27 KB for K=2 and 83 KB for K=8.
     # Above the 48 KB default per-block cap the kernel opts in to the
     # device's larger limit (99 KB on A6000 / L40S).
     threads = 64
     smem_bytes = (
-        8 * (4 * n_time_bins + 4 * n_causes * n_time_bins + 2 * n_causes * threads + 1)
+        8 * (4 * n_time_bins + 4 * n_causes * n_time_bins + (2 * n_causes + 1) * threads + 5)
         + 16  # s_scalars (4 ints)
         + 16  # alignment slack
     )
@@ -603,6 +571,10 @@ def best_split_kernel_per_node(
             cand_mask,
             pf_bin,
             pf_stat,
+            pf_lo,
+            pf_hi,
+            pf_nz,
+            pf_ohi,
             np.int32(n_bins),
             np.int32(n_causes),
             np.int32(n_time_bins),
@@ -614,25 +586,78 @@ def best_split_kernel_per_node(
         shared_mem=smem_bytes,
     )
 
-    # --- Reduce kernel: grid (N_nodes,), block (mtry_pow2,) ---
-    # Power-of-2 block size >= mtry; inactive threads init to (stat=0, feat=-1).
-    mtry_pow2 = 1
-    while mtry_pow2 < mtry:
-        mtry_pow2 <<= 1
-    rd_smem = mtry_pow2 * (8 + 4 + 4)  # double + int + int per thread
-    reduce_kernel(
-        (N_nodes, 1, 1),
-        (mtry_pow2, 1, 1),
-        (
-            pf_bin,
-            pf_stat,
-            out_feat,
-            out_bin,
-            out_stat,
-            np.int32(mtry),
-        ),
-        shared_mem=rd_smem,
+    def fetch(i, rows):
+        return (
+            cp.asnumpy(event_hist[i, rows]),
+            cp.asnumpy(n_at[i, rows]),
+            cp.asnumpy(n_bin[i, rows]),
+            cp.asnumpy(cand_mask[i, rows]),
+        )
+
+    return _choose_splits(
+        *(cp.asnumpy(a) for a in (pf_bin, pf_stat, pf_lo, pf_hi, pf_nz, pf_ohi)),
+        fetch,
+        min_samples_leaf,
+        splitrule_code,
+        cause,
     )
+
+
+def _choose_splits(
+    pf_bin, pf_stat, pf_lo, pf_hi, pf_nz, pf_ohi, fetch, min_samples_leaf, rule, cause
+):
+    """Per-node ``(feature, bin, stat)`` from the scan kernel's per-feature
+    outputs; ``fetch(node, rows)`` returns those features' histograms for
+    nodes the bounds leave undecided."""
+    feat, bins, stat, floor, undecided = _combine_features(
+        pf_bin, pf_stat, pf_lo, pf_hi, pf_nz, pf_ohi
+    )
+    for i in np.flatnonzero(undecided):
+        # Only features whose cuts can still reach the floor are fetched.
+        hi = np.maximum(pf_hi[i], pf_ohi[i])
+        rows = np.flatnonzero((hi > 0.0) & (hi >= floor[i]))
+        event_hist, n_at, n_bin, cand_mask = fetch(i, rows)
+        at_risk = np.cumsum(n_at.astype(np.int64)[..., ::-1], axis=-1)[..., ::-1]
+        f, b, st = resolve_histogram_split(
+            event_hist, at_risk, n_bin, cand_mask, min_samples_leaf, rule, cause
+        )
+        feat[i], bins[i], stat[i] = (int(rows[f]), b, st) if f >= 0 else (-1, 0, 0.0)
+    return feat, bins, stat
+
+
+@njit(cache=True)
+def _combine_features(pf_bin, pf_stat, pf_lo, pf_hi, pf_nz, pf_ohi):
+    """Per node: best feature in scan order, the lower bound its cut must beat,
+    and whether the bounds leave the choice undecided."""
+    n_nodes, mtry = pf_bin.shape
+    feat = np.full(n_nodes, -1, dtype=np.int32)
+    bins = np.zeros(n_nodes, dtype=np.int32)
+    stat = np.zeros(n_nodes)
+    floor = np.zeros(n_nodes)
+    undecided = np.zeros(n_nodes, dtype=np.bool_)
+    for i in range(n_nodes):
+        best = -1
+        others_hi = 0.0
+        for f in range(mtry):
+            if pf_ohi[i, f] > others_hi:
+                others_hi = pf_ohi[i, f]
+            if pf_bin[i, f] < 0:
+                continue
+            if pf_stat[i, f] > (pf_stat[i, best] if best >= 0 else 0.0):
+                if best >= 0 and pf_hi[i, best] > others_hi:
+                    others_hi = pf_hi[i, best]
+                best = f
+            elif pf_hi[i, f] > others_hi:
+                others_hi = pf_hi[i, f]
+        if best >= 0 and pf_nz[i, best] != 0:
+            floor[i] = pf_lo[i, best]
+            if others_hi < floor[i]:
+                feat[i] = best
+                bins[i] = pf_bin[i, best]
+                stat[i] = pf_stat[i, best]
+                continue
+        undecided[i] = best >= 0 or others_hi > 0.0
+    return feat, bins, stat, floor, undecided
 
 
 def _accumulate_leaf_cpu(
@@ -808,7 +833,7 @@ def aalen_johansen_from_counts_batched_gpu(
     # CIF per cause: cumsum_t(surv * h_k) where h_k = ec[:, k, :] / ar.
     h_k = cp.where(ar[:, None, :] > 0, ec / safe_ar[:, None, :], 0.0)  # (L, K, T)
     cif = cp.cumsum(surv[:, None, :] * h_k, axis=2)  # (L, K, T)
-    return cif
+    return _finish_cif(_exhausted_by_one_cause(cif, ec, ar, cp), n_times)
 
 
 def _partition_inplace(sample_perm, start, end, X_binned, feat, bin_idx):
@@ -1214,17 +1239,11 @@ def build_flat_tree_gpu(
             mtry=mtry,
         )
 
-        out_feat_d = cp.full((N_active,), -1, dtype=cp.int32)
-        out_bin_d = cp.full((N_active,), -1, dtype=cp.int32)
-        out_stat_d = cp.full((N_active,), -np.inf, dtype=cp.float64)
-        best_split_kernel_per_node(
+        best_feat, best_bin, _ = best_split_kernel_per_node(
             ehist,
             nat,
             nbin,
             cand_mask_d,
-            out_feat_d,
-            out_bin_d,
-            out_stat_d,
             n_bins=n_bins,
             n_causes=n_causes,
             n_time_bins=n_time_bins_split,
@@ -1233,9 +1252,6 @@ def build_flat_tree_gpu(
             splitrule_code=splitrule_code,
             cause=cause,
         )
-        # cp.asnumpy implicitly syncs on the default stream — no explicit deviceSync needed.
-        out_feat_h = cp.asnumpy(out_feat_d)
-        out_bin_h = cp.asnumpy(out_bin_d)
 
         # Pre-pass: classify each splittable into success-vs-fail + apply the
         # n_nodes_used overflow gate up front so we know exactly which nodes
@@ -1245,8 +1261,8 @@ def build_flat_tree_gpu(
         # Each task is a tuple (node_idx, start, end, depth, actual_feat, bin_idx)
         partition_tasks = []
         for i, (node_idx, start, end, depth) in enumerate(splittable):
-            f_sel = int(out_feat_h[i])
-            bin_idx = int(out_bin_h[i])
+            f_sel = int(best_feat[i])
+            bin_idx = int(best_bin[i])
             if f_sel < 0 or len(partition_tasks) >= slots_left:
                 mid_leaf_batch.append((start, end, n_leaves_used))
                 out_features[node_idx] = -1

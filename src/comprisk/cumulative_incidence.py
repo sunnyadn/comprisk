@@ -32,7 +32,15 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.stats import beta, norm
 
-from comprisk._validation import check_time_event
+from comprisk._estimators import _finish_cif
+from comprisk._validation import (
+    as_array,
+    check_cause,
+    check_groups,
+    check_prediction_times,
+    check_time_event,
+    prediction_indices,
+)
 
 __all__ = ["CIFCurve", "CumulativeIncidence"]
 
@@ -81,12 +89,12 @@ class CIFCurve:
             Pointwise variance at the query times, with the same step
             convention.
         """
-        t = np.asarray(t, dtype=np.float64)
+        t = as_array(t, "Prediction times", np.float64)
+        idx = prediction_indices(self.times, t)
         if self.times.size == 0:
             cif_out, var_out = np.zeros_like(t), np.zeros_like(t)
         else:
             # Right-continuous: index of latest jump time <= q.
-            idx = np.searchsorted(self.times, t, side="right") - 1
             cif_out = np.where(idx >= 0, self.cif[np.clip(idx, 0, None)], 0.0)
             var_out = np.where(idx >= 0, self.var[np.clip(idx, 0, None)], 0.0)
         beyond = t > self.last_time
@@ -234,7 +242,7 @@ def _aalen_johansen_curves(
     fitted = {
         k: CIFCurve(
             times=np.asarray(jump_times[k], dtype=np.float64),
-            cif=np.asarray(jump_cif[k], dtype=np.float64),
+            cif=_finish_cif(np.asarray(jump_cif[k], dtype=np.float64), n_t),
             var=np.asarray(jump_var[k], dtype=np.float64),
             last_time=last_time,
         )
@@ -308,7 +316,7 @@ class CumulativeIncidence:
             fractional codes raise ``ValueError``.
         group : array-like of shape (n,), optional
             Grouping variable. When supplied, a separate CIF is fit per
-            ``(group, cause)`` pair.
+            ``(group, cause)`` pair. A missing label raises ``ValueError``.
 
         Returns
         -------
@@ -324,14 +332,14 @@ class CumulativeIncidence:
         if self.cause_codes is None:
             causes = sorted(int(c) for c in np.unique(event_int) if c > 0)
         else:
-            causes = list(self.cause_codes)
+            causes = [check_cause(c) for c in self.cause_codes]
 
         # Determine grouping.
         if group is None:
             group_arr: np.ndarray | None = None
             group_keys: list = [None]
         else:
-            group_arr = np.asarray(group)
+            group_arr = check_groups(group, "group")
             group_keys = sorted({g.item() if hasattr(g, "item") else g for g in group_arr})
 
         curves: dict[tuple, CIFCurve] = {}
@@ -370,7 +378,8 @@ class CumulativeIncidence:
         if not hasattr(self, "curves_"):
             raise RuntimeError("CumulativeIncidence must be fit before timepoints().")
 
-        t_arr = np.asarray(t, dtype=np.float64)
+        # Here too, since an all-censored fit has no curve to evaluate.
+        t_arr = check_prediction_times(t)
         keys = sorted(self.curves_.keys(), key=lambda gk: (str(gk[0]), gk[1]))
         self._timepoints_keys_ = keys
 

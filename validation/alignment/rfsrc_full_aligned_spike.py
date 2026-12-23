@@ -88,7 +88,7 @@ def run_cell(
         min_samples_leaf=min_samples_leaf,
         min_samples_split=min_samples_split,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         mode="default",
         time_grid=200,

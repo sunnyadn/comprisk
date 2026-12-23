@@ -21,8 +21,10 @@ import numpy as np
 from sklearn.utils.validation import check_is_fitted
 
 from comprisk._validation import (
+    as_array,
     check_int64_range,
     check_time_event,
+    integer_list_codes,
     recode_censoring,
     validate_predict_X,
 )
@@ -65,6 +67,8 @@ class Surv:
             Observed time-to-event or censoring.
         name_event, name_time : str
             Field names in the structured array. Defaults match sksurv.
+            Custom names keep ``event`` and ``time`` as NumPy field titles.
+            Neither name can be used for the opposite field.
 
         Returns
         -------
@@ -72,8 +76,10 @@ class Surv:
             Fields ``(name_event, name_time)``, dtypes ``int64`` and
             ``float64``.
         """
-        event_arr = np.asarray(event)
-        time_arr = np.asarray(time, dtype=np.float64)
+        event_arr = integer_list_codes(event)
+        if event_arr is None:
+            event_arr = as_array(event, "event")
+        time_arr = as_array(time, "time", np.float64)
         if event_arr.ndim != 1 or time_arr.ndim != 1:
             raise ValueError("event and time must be 1-D arrays")
         if len(event_arr) != len(time_arr):
@@ -85,9 +91,19 @@ class Surv:
         ):
             raise TypeError(f"event must be integer-typed (or bool); got dtype {event_arr.dtype}")
         check_int64_range(event_arr)
+        if not all(isinstance(name, str) and name for name in (name_event, name_time)):
+            raise ValueError("Field names must be non-empty strings")
+        if name_event == name_time:
+            raise ValueError("Event and time need distinct field names")
+        if name_event == "time" or name_time == "event":
+            raise ValueError("The field names 'event' and 'time' are reserved for their own roles")
+        # NumPy field titles are aliases. Keep the requested names and
+        # make the semantic roles available even after slicing the array.
+        event_key = name_event if name_event == "event" else ("event", name_event)
+        time_key = name_time if name_time == "time" else ("time", name_time)
         out = np.zeros(
             len(time_arr),
-            dtype=[(name_event, np.int64), (name_time, np.float64)],
+            dtype=[(event_key, np.int64), (time_key, np.float64)],
         )
         out[name_event] = event_arr  # numpy auto-casts bool/int to int64
         out[name_time] = time_arr
@@ -98,8 +114,8 @@ def is_structured_survival_y(y) -> bool:
     """True if ``y`` is a structured array carrying ``time`` and ``event`` fields."""
     if not hasattr(y, "dtype") or y.dtype.names is None:
         return False
-    names = y.dtype.names
-    return "time" in names and "event" in names
+    fields = y.dtype.fields
+    return "time" in fields and "event" in fields
 
 
 def unpack_structured_y(y) -> tuple[np.ndarray, np.ndarray]:
@@ -113,7 +129,7 @@ def unpack_structured_y(y) -> tuple[np.ndarray, np.ndarray]:
             "Build it via comprisk.Surv.from_arrays(event=..., time=...) or "
             "use the legacy three-argument form fit(X, time, event)."
         )
-    return np.asarray(y["time"]), np.asarray(y["event"])
+    return as_array(y["time"], "time"), as_array(y["event"], "event")
 
 
 def resolve_time_event(time, event, y=None, cencode: int = 0) -> tuple[np.ndarray, np.ndarray]:

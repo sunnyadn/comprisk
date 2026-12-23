@@ -74,88 +74,15 @@ def test_histogram_kernel_matches_numpy_reference():
 
 @pytest.mark.parametrize("splitrule_code", [0, 1])
 def test_best_split_kernel_matches_cpu_reference(splitrule_code):
-    """GPU best-split scan picks the same (feat, bin) as the existing CPU njit
-    kernel (find_best_split_hist_batched) on a tiny fixture."""
-    import cupy as cp
-
-    from comprisk._gpu_kernels import (
-        best_split_kernel_per_node,
-        histogram_kernel_per_level,
-    )
-    from comprisk._hist_splits import find_best_split_hist_batched
-
+    """GPU best-split scan picks the same (feat, bin) as the CPU kernel."""
     rng = np.random.default_rng(1)
     n = 200
-    mtry = 4
-    n_bins = 16
-    n_causes = 2
-    n_time_bins = 32
-    X = rng.integers(0, n_bins, size=(n, mtry), dtype=np.uint8)
-    t_idx = rng.integers(-1, n_time_bins, size=n, dtype=np.int32)
-    event = rng.integers(0, n_causes + 1, size=n, dtype=np.int64)
+    X = rng.integers(0, 16, size=(n, 4), dtype=np.uint8)
+    t_idx = rng.integers(-1, 32, size=n, dtype=np.int32)
+    event = rng.integers(0, 3, size=n, dtype=np.int64)
     event[t_idx < 0] = 0
-    cand_mask = np.ones((mtry, n_bins - 1), dtype=np.bool_)
-
-    cpu_feat, cpu_bin, _stat = find_best_split_hist_batched(
-        X,
-        t_idx,
-        event,
-        n_bins,
-        n_causes,
-        n_time_bins,
-        10,
-        splitrule_code,
-        1,
-        cand_mask,
-    )
-
-    Xb = cp.asarray(X)
-    td = cp.asarray(t_idx)
-    ed = cp.asarray(event.astype(np.int32))
-    perm = cp.arange(n, dtype=np.int32)
-    node_starts = cp.asarray([0], dtype=np.int32)
-    node_ends = cp.asarray([n], dtype=np.int32)
-    ehist = cp.zeros((1, mtry, n_bins, n_causes, n_time_bins), dtype=cp.uint32)
-    nat = cp.zeros((1, mtry, n_bins, n_time_bins), dtype=cp.uint32)
-    nbin = cp.zeros((1, mtry, n_bins), dtype=cp.uint32)
-    histogram_kernel_per_level(
-        Xb,
-        td,
-        ed,
-        perm,
-        node_starts,
-        node_ends,
-        ehist,
-        nat,
-        nbin,
-        n_bins=n_bins,
-        n_causes=n_causes,
-        n_time_bins=n_time_bins,
-        mtry=mtry,
-    )
-
-    cm = cp.asarray(cand_mask[None, ...])
-    out_feat = cp.full((1,), -1, dtype=cp.int32)
-    out_bin = cp.full((1,), -1, dtype=cp.int32)
-    out_stat = cp.full((1,), -np.inf, dtype=cp.float64)
-    best_split_kernel_per_node(
-        ehist,
-        nat,
-        nbin,
-        cm,
-        out_feat,
-        out_bin,
-        out_stat,
-        n_bins=n_bins,
-        n_causes=n_causes,
-        n_time_bins=n_time_bins,
-        mtry=mtry,
-        min_samples_leaf=10,
-        splitrule_code=splitrule_code,
-        cause=1,
-    )
-    assert int(out_feat[0]) == int(cpu_feat)
-    assert int(out_bin[0]) == int(cpu_bin)
+    args = (16, 2, 32, splitrule_code, 1, 10)
+    assert _gpu_best_splits([(X, t_idx, event)], *args) == [_cpu_best_split(X, t_idx, event, *args)]
 
 
 def test_leafify_kernel_matches_cpu_helper():
@@ -366,18 +293,12 @@ def test_best_split_kernel_rejects_oversized_inputs():
     nat = cp.zeros((N_nodes, mtry, n_bins, 8), dtype=cp.uint32)
     nbin = cp.zeros((N_nodes, mtry, n_bins), dtype=cp.uint32)
     cm = cp.zeros((N_nodes, mtry, n_bins - 1), dtype=cp.bool_)
-    out_feat = cp.full((N_nodes,), -1, dtype=cp.int32)
-    out_bin = cp.full((N_nodes,), -1, dtype=cp.int32)
-    out_stat = cp.full((N_nodes,), -np.inf, dtype=cp.float64)
     with pytest.raises(ValueError, match="MAX_GPU_CAUSES"):
         best_split_kernel_per_node(
             ehist,
             nat,
             nbin,
             cm,
-            out_feat,
-            out_bin,
-            out_stat,
             n_bins=n_bins,
             n_causes=MAX_GPU_CAUSES + 1,
             n_time_bins=8,
@@ -395,9 +316,6 @@ def test_best_split_kernel_rejects_oversized_inputs():
             nat,
             nbin,
             cm,
-            out_feat,
-            out_bin,
-            out_stat,
             n_bins=n_bins,
             n_causes=2,
             n_time_bins=MAX_GPU_TIME_BINS + 1,
@@ -406,3 +324,103 @@ def test_best_split_kernel_rejects_oversized_inputs():
             splitrule_code=0,
             cause=1,
         )
+
+
+def test_gpu_cif_rounding_at_full_incidence():
+    import cupy as cp
+
+    from comprisk._gpu_kernels import aalen_johansen_from_counts_batched_gpu
+
+    ec = cp.ones((1, 1, 47), dtype=cp.uint32)
+    risk = cp.arange(47, 0, -1).astype(cp.uint32)[None]
+    cif = aalen_johansen_from_counts_batched_gpu(ec, risk, 1)
+    assert isinstance(cif, cp.ndarray)
+    # Every subject has an event of the one cause, so the counts give exactly 1.
+    assert float(cif[0, 0, -1]) == 1
+    ec[0, 0, 0] = 94
+    with pytest.raises(FloatingPointError):
+        aalen_johansen_from_counts_batched_gpu(ec, risk, 1)
+
+
+def _gpu_best_splits(nodes, n_bins, n_causes, n_time_bins, splitrule_code, cause, min_leaf=1):
+    """GPU (feature, bin) per node for a list of (X_binned, t_idx, event) nodes."""
+    import cupy as cp
+
+    from comprisk._gpu_kernels import best_split_kernel_per_node, histogram_kernel_per_level
+
+    mtry = nodes[0][0].shape[1]
+    X = np.concatenate([n[0] for n in nodes]).astype(np.uint8)
+    t_idx = np.concatenate([n[1] for n in nodes]).astype(np.int32)
+    event = np.concatenate([n[2] for n in nodes]).astype(np.int32)
+    ends = np.cumsum([len(n[1]) for n in nodes]).astype(np.int32)
+    starts = np.concatenate([[0], ends[:-1]]).astype(np.int32)
+    N = len(nodes)
+    ehist = cp.zeros((N, mtry, n_bins, n_causes, n_time_bins), dtype=cp.uint32)
+    nat = cp.zeros((N, mtry, n_bins, n_time_bins), dtype=cp.uint32)
+    nbin = cp.zeros((N, mtry, n_bins), dtype=cp.uint32)
+    histogram_kernel_per_level(
+        cp.asarray(X),
+        cp.asarray(t_idx),
+        cp.asarray(event),
+        cp.arange(len(t_idx), dtype=cp.int32),
+        cp.asarray(starts),
+        cp.asarray(ends),
+        ehist,
+        nat,
+        nbin,
+        n_bins=n_bins,
+        n_causes=n_causes,
+        n_time_bins=n_time_bins,
+        mtry=mtry,
+    )
+    feat, bins, _ = best_split_kernel_per_node(
+        ehist,
+        nat,
+        nbin,
+        cp.ones((N, mtry, n_bins - 1), dtype=cp.bool_),
+        n_bins=n_bins,
+        n_causes=n_causes,
+        n_time_bins=n_time_bins,
+        mtry=mtry,
+        min_samples_leaf=min_leaf,
+        splitrule_code=splitrule_code,
+        cause=cause,
+    )
+    return [None if f < 0 else (int(f), int(b)) for f, b in zip(feat, bins, strict=True)]
+
+
+def _cpu_best_split(X, t_idx, event, n_bins, n_causes, n_time_bins, rule, cause, min_leaf=1):
+    from tests._hist_search import batched_search
+
+    X, t_idx, event = X.astype(np.uint8), t_idx.astype(np.int32), event.astype(np.int64)
+    f, b, _ = batched_search(X, t_idx, event, n_bins, n_causes, n_time_bins, min_leaf, rule, cause)
+    return None if f < 0 else (f, b)
+
+
+def test_best_split_kernel_does_not_split_on_a_zero_statistic():
+    # Nodes whose every exact statistic is zero while rounding leaves a residual
+    # (tests/test_exact_split_rule.py), each with a mirrored second feature.
+    from tests.test_exact_split_rule import CANCELLING_HISTOGRAM
+
+    for rule, bins, t_idx, event in CANCELLING_HISTOGRAM:
+        x = np.array(bins)[:, None]
+        X = np.hstack([x, 1 - x])
+        node = (X, np.array(t_idx), np.array(event))
+        assert _gpu_best_splits([node], 2, 2, 5, rule, 1) == [None]
+
+
+@pytest.mark.parametrize("splitrule_code,cause", [(0, 1), (1, 1), (1, 2)])
+def test_best_split_kernel_follows_the_exact_rule_on_ties(splitrule_code, cause):
+    # Copied and mirrored features tie the first feature exactly; many nodes per
+    # launch, so undecided nodes are settled among decided ones.
+    rng = np.random.default_rng(splitrule_code * 10 + cause)
+    nodes = []
+    for _ in range(64):
+        n = int(rng.integers(6, 40))
+        x = rng.integers(0, 4, size=(n, 1))
+        X = np.hstack([x, rng.integers(0, 4, size=(n, 1)), x, 3 - x])
+        t_idx = rng.integers(-1, 6, size=n)
+        event = np.where(t_idx < 0, 0, rng.integers(0, 3, size=n))
+        nodes.append((X, t_idx, event))
+    expected = [_cpu_best_split(*node, 4, 2, 6, splitrule_code, cause) for node in nodes]
+    assert _gpu_best_splits(nodes, 4, 2, 6, splitrule_code, cause) == expected

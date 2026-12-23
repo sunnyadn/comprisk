@@ -38,10 +38,11 @@ def test_event_counts_roundtrip_random(seed: int) -> None:
         (255, np.uint8),
         (256, np.uint16),
         (65_535, np.uint16),
+        (65_536, np.uint32),
     ],
 )
 def test_event_counts_dtype_boundary(max_val: int, expected_dtype) -> None:
-    """δ.3 dtype selector: uint8 if max ≤ 255 else uint16."""
+    """δ.3 dtype selector: uint8 if max ≤ 255, uint16 if ≤ 65,535, else uint32."""
     from comprisk._sparse_leaves import to_sparse_event_counts
 
     dense = np.zeros((2, 50), dtype=np.uint32)
@@ -168,3 +169,90 @@ def test_pickle_size_regression_small_fixture() -> None:
         f"HistTreeNode (equivalence='rfsrc') pickle = {len(rfsrc_pkl)} bytes "
         f"(>500 KB); sparse-leaf rep regressed to dense"
     )
+
+
+@pytest.mark.parametrize("n_time_bins", [1 << 16, (1 << 16) + 1, 70_000])
+def test_time_indices_past_16_bits_roundtrip(n_time_bins: int) -> None:
+    """equivalence="rfsrc" keeps every event time, so a grid can have more
+    than 65,536 times. Indices were stored as uint16 and wrapped: event counts
+    landed at the wrong time and the at-risk steps did not tile the grid."""
+    from comprisk._sparse_leaves import (
+        to_dense_at_risk,
+        to_dense_event_counts,
+        to_sparse_at_risk,
+        to_sparse_event_counts,
+    )
+    from comprisk._tree_flat import pack_leaf_counts, unpack_leaf_counts
+
+    last = n_time_bins - 1
+    ec = np.zeros((2, n_time_bins), dtype=np.uint32)
+    ec[0, [3, last - 1]] = [2, 70_000]
+    ec[1, last] = 1
+    ar = np.zeros(n_time_bins, dtype=np.uint32)
+    ar[: last - 1] = 70_004
+    ar[last - 1] = 70_001
+    ar[last] = 1
+    sparse_ec = to_sparse_event_counts(ec)
+    np.testing.assert_array_equal(to_dense_event_counts(sparse_ec, 2, n_time_bins), ec)
+    np.testing.assert_array_equal(to_dense_at_risk(to_sparse_at_risk(ar), n_time_bins), ar)
+    got_ec, got_ar = unpack_leaf_counts(pack_leaf_counts(ec[None], ar[None]))
+    np.testing.assert_array_equal(got_ec[0], ec)
+    np.testing.assert_array_equal(got_ar[0], ar)
+
+
+def test_rfsrc_forest_keeps_more_than_65535_tied_events() -> None:
+    """A leaf with 70,000 events of one cause at one time stored the count as
+    uint16 (4,464), so with the 2 later events of cause 2 the cumulative
+    incidence of cause 1 was 0.064 instead of 70,000/70,002."""
+    import comprisk
+
+    n = 70_000
+    time = np.r_[np.ones(n), [2.0, 3.0]]
+    event = np.r_[np.ones(n, dtype=int), [2, 2]]
+    x = np.random.default_rng(0).random((n + 2, 1))
+    forest = comprisk.CompetingRiskForest(
+        n_estimators=1, max_depth=0, sampsize=n + 2, n_jobs=1, random_state=0,
+        max_features=1, equivalence="rfsrc", split_ntime=None,
+    ).fit(x, time, event)  # fmt: skip
+    cif = forest.predict_cif(x[:1])[0]
+    np.testing.assert_allclose(cif[0], n / (n + 2), rtol=1e-12)
+    np.testing.assert_allclose(cif[1], [0, 1 / (n + 2), 2 / (n + 2)], rtol=1e-12, atol=0)
+
+
+def _forest_past_16_bit_grid():
+    """An rfSRC-aligned forest whose grid keeps 70,000 distinct event times."""
+    import comprisk
+
+    n = 70_000
+    rng = np.random.default_rng(0)
+    time = np.arange(1, n + 1, dtype=float)
+    event = np.where(rng.random(n) < 0.5, 1, 2)
+    x = rng.random((n, 1))
+    forest = comprisk.CompetingRiskForest(
+        n_estimators=2, max_depth=1, min_samples_leaf=300, sampsize=700, n_jobs=1, random_state=0,
+        max_features=1, equivalence="rfsrc", split_ntime=None,
+    ).fit(x, time, event)  # fmt: skip
+    assert len(forest.time_grid_) == n
+    return forest, x
+
+
+def test_rfsrc_forest_with_more_than_65536_event_times_predicts() -> None:
+    """Leaf time indices wrapped at 65,536, so prediction failed with
+    "operands could not be broadcast together"."""
+    import pickle
+
+    forest, x = _forest_past_16_bit_grid()
+    cif = forest.predict_cif(x[:3])
+    chf = forest.predict_chf(x[:3])
+    assert cif.shape == chf.shape == (3, 2, 70_000)
+    assert np.all(np.diff(cif, axis=2) >= 0) and np.all(np.diff(chf, axis=2) >= 0)
+    np.testing.assert_allclose(cif[:, :, -1].sum(axis=1), 1.0, rtol=1e-12)
+    again = pickle.loads(pickle.dumps(forest))
+    np.testing.assert_array_equal(again.predict_cif(x[:3]), cif)
+    assert np.isfinite(forest.oob_score())
+
+
+def test_rfsrc_forest_with_more_than_65536_event_times_integrates_risk() -> None:
+    forest, x = _forest_past_16_bit_grid()
+    risk = forest.predict_risk(x[:3])
+    assert np.all(np.isfinite(risk)) and np.all(risk > 0)

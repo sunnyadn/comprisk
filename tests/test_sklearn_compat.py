@@ -64,6 +64,19 @@ def test_surv_from_arrays_accepts_lists():
     np.testing.assert_array_equal(y["time"], [1.0, 2.0, 3.0, 0.5])
 
 
+def test_surv_from_arrays_reads_mixed_integer_types_exactly():
+    # NumPy gives [np.uint64(1), 2] a float dtype; each code is read as an int.
+    y = Surv.from_arrays(event=[np.uint64(1), 2, np.int8(0)], time=[1.0, 2.0, 3.0])
+    assert y["event"].tolist() == [1, 2, 0]
+    big = 2**53 + 1
+    y = Surv.from_arrays(event=[np.uint64(big), 0], time=[1.0, 2.0])
+    assert y["event"].tolist() == [big, 0]
+    with pytest.raises(ValueError, match="64-bit"):
+        Surv.from_arrays(event=[np.uint64(2**63), 0], time=[1.0, 2.0])
+    with pytest.raises(TypeError, match="integer-typed"):
+        Surv.from_arrays(event=[1, 2.0], time=[1.0, 2.0])
+
+
 def test_surv_from_arrays_length_mismatch():
     with pytest.raises(ValueError, match="same length"):
         Surv.from_arrays(event=[0, 1], time=[1.0, 2.0, 3.0])
@@ -196,7 +209,7 @@ def test_set_params_changes_the_value(cls):
     # Every estimator takes `cause`; set it to something other than the default
     # so a no-op set_params would fail rather than pass vacuously.
     est = cls()
-    assert est.get_params()["cause"] == 1
+    assert est.get_params()["cause"] is (None if cls is CompetingRiskForest else 1)
     assert est.set_params(cause=2) is est
     assert est.get_params()["cause"] == 2
     assert est.cause == 2

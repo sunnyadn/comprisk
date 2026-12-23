@@ -20,15 +20,16 @@ _STRICT = 1e3
 _SNAP = (1e-7, 1e-9, 1e-11, 0.0)
 _SNAP_ROUNDS = 6
 _REFINE = 2.0**-20
+# Options of each solve with highs-ds, in the order tried. Not highs-ipm: it
+# can run far past its time limit (seen: 11 minutes).
 _SOLVERS = (
-    ("highs-ds", {"primal_feasibility_tolerance": 1e-10, "dual_feasibility_tolerance": 1e-10}),
-    ("highs-ds", {}),
-    ("highs-ipm", {}),
+    {"primal_feasibility_tolerance": 1e-10, "dual_feasibility_tolerance": 1e-10},
+    {},
 )
 # Tried next once a solver stops at a limit: without presolve there is no postsolve,
 # after which the solvers with presolve crawled (20,000 to 100,000 people). The
 # refinement after the tight solver's limit starts at the default tolerance.
-_AFTER_LIMIT = ("highs-ds", {"presolve": False})
+_AFTER_LIMIT = {"presolve": False}
 _REFINE_AFTER_LIMIT = _SOLVERS[1:]
 # Per solve, _ITER[0] + _ITER[1] iterations per column (measured: at most 3.1).
 # Near an optimum of 0 the tight solver can crawl (an infeasibility proof per
@@ -213,7 +214,7 @@ def _linprog(c, A, b, bounds, end, unit, solvers=None, refine=False):
     tight_at_limit = after_limit = False
     queue = list(_SOLVERS if solvers is None else solvers)
     while queue:
-        method, options = queue.pop(0)
+        options = queue.pop(0)
         left = end - time.perf_counter()
         if left <= 0.0:
             break
@@ -222,7 +223,7 @@ def _linprog(c, A, b, bounds, end, unit, solvers=None, refine=False):
             left = min(left, _TIGHT[0] + _TIGHT[1] * unit)
         limits = {"maxiter": _ITER[0] + _ITER[1] * A.shape[1], "time_limit": left}
         res = linprog(
-            c, A_ub=A, b_ub=b, bounds=bounds, method=method, options={**options, **limits}
+            c, A_ub=A, b_ub=b, bounds=bounds, method="highs-ds", options={**options, **limits}
         )
         if res.status == 0:
             return res.x, tight_at_limit

@@ -4,23 +4,31 @@ so no pickled code executes on load. Full docs: docs/persistence.md."""
 
 from __future__ import annotations
 
+import io
 import json
 import zipfile
+from pathlib import Path
 
 import numpy as np
 
 from comprisk._tree_flat import FlatTree
 
-# The newest format this version reads. The version is set by how the model
-# predicts, not by its data: a FineGrayRegression fitted by this version
-# predicts from its log baseline, which 0.11.0 ignores (it would read such a
-# file and predict differently), so it is written as version 2, which 0.11.0
-# refuses, or as version 3 when the log baseline is kept as offset and
-# remainder (linear predictors too large for one float), which readers that
-# would predict from the rounded log baseline refuse. A model loaded from a
-# 0.11.0 file still predicts as 0.11.0 did and is written as version 1, with
-# only the constructor parameters 0.11.0 has.
-FORMAT_VERSION = 3
+# The newest format this version reads and writes. The version is set by how
+# the model predicts, not by its data.
+#   1: a model loaded from a 0.11.0 file still predicts as 0.11.0 did, and is
+#      written as version 1 with only the constructor parameters 0.11.0 has.
+#   2: written by earlier versions. The model predicts from its log baseline,
+#      which 0.11.0 ignores, so 0.11.0 refuses the file instead of predicting
+#      differently.
+#   3: written by earlier versions. As 2, with the log baseline kept as offset
+#      and remainder (linear predictors too large for one float), so readers
+#      that would predict from the rounded log baseline refuse it.
+#   4: written for every model this version fits. The meta lists the optional
+#      state fields the model does not have ("absent_state"), and every other
+#      one must be in the file, so a file that lost an array is refused
+#      instead of loading as a model that, for example, centred nothing.
+# Versions 1 to 3 are still read.
+FORMAT_VERSION = 4
 _TREE_STATE_VERSION = 2  # the FlatTree.__getstate__ layout this container encodes
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)  # fixed timestamp -> deterministic bytes
 
@@ -59,52 +67,52 @@ _FG_SCALAR_ATTRS = (
     "log_likelihood_null_",
 )
 _FG_ARRAY_ATTRS = ("coef_", "var_", "se_", "score_", "information_")
+# The constructor parameters of 0.11.0's FineGrayRegression. 0.11.0 passes the
+# stored params to the constructor, so a version-1 archive (which it reads)
+# holds only these; a parameter added since (separation_check) is left out and
+# takes its default on load.
+_FG_PARAMS_V1 = ("cause", "cencode", "max_iter", "gtol", "robust_se")
+# State arrays an archive of that format version must carry.
+_FG_BASELINE_V2 = ("baseline_log_cum_hazard",)
+_FG_BASELINE_V3 = (
+    "baseline_log_cum_hazard_offset",
+    "baseline_log_cum_hazard_rel",
+    "baseline_offset_x",
+    "baseline_offset_at",
+)
+
+# Fields a model may not have (None on load): a file written by an earlier
+# version, or a fit that kept no offset and remainder or no variance parts.
+# A version 4 file lists the ones its model lacks.
+_FG_STATE_OPTIONAL = (
+    *_FG_BASELINE_V2,
+    "x_centre",
+    *_FG_BASELINE_V3,
+    "var_information",
+    "var_score_factor",
+    "var_shift",
+    "var_basis",
+)
 _FG_STATE_ARRAY_FIELDS = (
     "cengroups",
     "cengroup_event_times",
     "G_at_event_times",
     "baseline_times",
     "baseline_hazard_increments",
-    "baseline_log_cum_hazard",
-    "x_centre",
-    "baseline_log_cum_hazard_offset",
-    "baseline_log_cum_hazard_rel",
-    "baseline_offset_x",
-    "baseline_offset_at",
-    "var_information",
-    "var_score_factor",
-    "var_shift",
-    "var_basis",
-)
-# The constructor parameters of 0.11.0's FineGrayRegression. 0.11.0 passes the
-# stored params to the constructor, so a version-1 archive (which it reads)
-# holds only these; a parameter added since (separation_check) is left out and
-# takes its default on load.
-_FG_PARAMS_V1 = ("cause", "cencode", "max_iter", "gtol", "robust_se")
-# Fields a file written by an earlier version, or a fit that centred nothing
-# or kept no offset and remainder, may not have (None on load).
-_FG_STATE_OPTIONAL = (
-    "baseline_log_cum_hazard",
-    "x_centre",
-    "baseline_log_cum_hazard_offset",
-    "baseline_log_cum_hazard_rel",
-    "baseline_offset_x",
-    "baseline_offset_at",
-    "var_information",
-    "var_score_factor",
-    "var_shift",
-    "var_basis",
+    *_FG_STATE_OPTIONAL,
 )
 
 
 def _write_array(zf: zipfile.ZipFile, name: str, arr: np.ndarray) -> None:
+    if arr.dtype == object:  # e.g. censoring strata from a pandas column
+        arr = np.array(arr.tolist())
     info = zipfile.ZipInfo(f"arrays/{name}.npy", date_time=_ZIP_EPOCH)
     info.compress_type = zf.compression
     # zf.open(ZipInfo) ignores the ZipFile-level compresslevel (stdlib default
     # would be level 6, measured ~4.5x slower than 3 for the same ratio here).
     info._compresslevel = zf.compresslevel
     with zf.open(info, "w") as f:
-        np.save(f, np.ascontiguousarray(arr))
+        np.save(f, np.ascontiguousarray(arr), allow_pickle=False)
 
 
 def _read_array(zf: zipfile.ZipFile, name: str) -> np.ndarray:
@@ -184,6 +192,15 @@ def _save_forest(forest, zf: zipfile.ZipFile) -> None:
         )
 
     meta = _base_meta(forest, "CompetingRiskForest", _FOREST_SCALAR_ATTRS)
+    # Only default-path forests are saved, and rfsrc_rng_version does not
+    # touch them; 0.11.0 reads this format and does not take the parameter,
+    # but it skips a key it does not know.
+    meta["rfsrc_rng_version"] = meta["params"].pop("rfsrc_rng_version")
+    # Earlier releases need an integer cause. On this path None means cause 1;
+    # the extra key, which they skip, lets this one restore None.
+    meta["cause_is_default"] = meta["params"]["cause"] is None
+    if meta["cause_is_default"]:
+        meta["params"]["cause"] = 1
     meta["n_trees"] = len(trees)
     _write_meta(zf, meta)
 
@@ -218,6 +235,10 @@ def _load_forest(meta: dict, zf: zipfile.ZipFile):
     from comprisk.forest import CompetingRiskForest
 
     forest = CompetingRiskForest(**meta["params"])
+    if meta.get("cause_is_default"):
+        forest.cause = None
+    if "rfsrc_rng_version" in meta:
+        forest.rfsrc_rng_version = meta["rfsrc_rng_version"]
     for attr, value in meta["scalars"].items():
         setattr(forest, attr, value)
     if meta["feature_names_in"] is not None:
@@ -285,18 +306,17 @@ def _save_fine_gray(model, zf: zipfile.ZipFile) -> None:
 
     check_is_fitted(model, "coef_")
     state = model._state
-    if state.prediction == "0.11.0":
-        version = 1
-    else:
-        version = 3 if state.baseline_log_cum_hazard_offset is not None else 2
+    version = 1 if state.prediction == "0.11.0" else FORMAT_VERSION
     meta = _base_meta(model, "FineGrayRegression", _FG_SCALAR_ATTRS, version)
     if version == 1:
         meta["params"] = {k: v for k, v in meta["params"].items() if k in _FG_PARAMS_V1}
+    else:
+        meta["absent_state"] = [f for f in _FG_STATE_OPTIONAL if getattr(state, f) is None]
     _write_meta(zf, meta)
     for attr in _FG_ARRAY_ATTRS:
         _write_array(zf, attr, np.asarray(getattr(model, attr)))
     for field in _FG_STATE_ARRAY_FIELDS:
-        value = getattr(model._state, field, None)
+        value = getattr(state, field)
         if value is not None:
             _write_array(zf, f"state_{field}", value)
 
@@ -318,6 +338,28 @@ def _load_fine_gray(meta: dict, zf: zipfile.ZipFile):
         else _read_array(zf, f"state_{field}")
         for field in _FG_STATE_ARRAY_FIELDS
     }
+    # Version 1 predates the log baseline. Version 3 stores a split
+    # representation. Version 4 lists the optional fields the model does not
+    # have; every other one must be present. Losing any part must not select
+    # an older formula.
+    version = meta["format_version"]
+    required = ()
+    if version >= 2:
+        required += _FG_BASELINE_V2
+    if version == 3:
+        required += _FG_BASELINE_V3
+    if version >= 4:
+        absent = meta.get("absent_state")
+        if (
+            not isinstance(absent, list)
+            or not set(absent) <= set(_FG_STATE_OPTIONAL)
+            or any(arrays[f] is not None for f in absent)
+        ):
+            raise ValueError(f"Incomplete FineGrayRegression archive, absent_state is {absent!r}")
+        required += tuple(f for f in _FG_STATE_OPTIONAL if f not in absent and f not in required)
+    for field in required:
+        if arrays[field] is None:
+            raise ValueError(f"Incomplete FineGrayRegression archive, missing {field}")
     # An archive written by 0.11.0 has no log baseline: it predicts as 0.11.0 did.
     legacy = arrays["baseline_log_cum_hazard"] is None
     model._state = _FGState(**arrays, prediction="0.11.0" if legacy else "log")
@@ -354,8 +396,14 @@ def save_estimator(estimator, path, *, compress: bool = True) -> None:
     if cls not in _SAVERS:
         raise NotImplementedError(f"save() is not implemented for {cls}")
     compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
-    with zipfile.ZipFile(path, "w", compression=compression, compresslevel=3) as zf:
+    # In memory first: a model that cannot be saved must not empty the old file.
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=compression, compresslevel=3) as zf:
         _SAVERS[cls](estimator, zf)
+    if hasattr(path, "write"):
+        path.write(archive.getbuffer())
+    else:
+        Path(path).write_bytes(archive.getbuffer())
 
 
 def load(path):

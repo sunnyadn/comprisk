@@ -11,6 +11,252 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `from crforest import …` was the supported form for those versions. See
 > the 0.3.1 entry below for the migration recipe.
 
+## [0.13.0] — 2026-12-23
+
+### Changed (results can change)
+
+What to do with results from 0.12.0:
+
+- Refit forests that use `cause_weights` in reference mode with
+  `splitrule="logrank"`. When all the weights were small, for example
+  [6e-7, 3e-7], 0.12.0 left out valid splits, and the cumulative incidence
+  could be wrong while the C-index stayed almost the same.
+- Refit forests that use `equivalence="rfsrc"` or
+  `rng_mode="rfsrc_aligned"`.
+- Other forests can also grow different trees, for example where two
+  splits tie exactly. Refit them if you need the trees of this version.
+- Compute integrated risks, C-indices and permutation importance again. A
+  saved forest is enough for this. It keeps its splits.
+- Compute calibration again if a requested time was not exactly on the
+  time grid of the predictions.
+
+The changes:
+
+- With cause weights (`splitrule="logrank"`, reference mode), the forest
+  uses each weight at its exact binary value and compares candidate splits
+  on exact values from the counts. It does not split when the weighted
+  causes cancel exactly, for example with weights [1, 2, 3]. When two
+  splits have the same statistic, it keeps the first one it found. So
+  exactly proportional weights select the same split at any scale, for
+  example [4, 3], [2, 1.5] and [4 * 2^-1074, 3 * 2^-1074]. A decimal weight
+  is its nearest float: [0.3, 0.1] is not exactly 3:1, and [0.1, 0.2, 0.3]
+  does not cancel. For an exact ratio pass whole numbers up to 2^53, for
+  example [3, 1].
+- Without cause weights, every forest outside `equivalence="rfsrc"`
+  chooses its splits by one exact rule, in reference and default mode and
+  on the GPU. Each candidate's
+  log-rank statistic gets a rounding bound. When the bounds cannot tell
+  the best candidate from the others, or from zero, the forest compares
+  those candidates exactly from the integer counts. When two candidates
+  tie exactly, it keeps the one tried first: features in the order drawn
+  at the node, and within a feature, cut points in the order tried. A node whose best statistic is exactly
+  zero is a leaf. Before, rounding noise could pick a later candidate of
+  an exact tie, and a statistic of zero up to rounding could split a node.
+  Trees can therefore change where candidates tie exactly, and their
+  predictions with them. The single-tree, fully deterministic comparison
+  with randomForestSRC on pbc and hd gives the same predictions as
+  before this change.
+  `cause=k` splits exactly as the one-hot weight vector with 1 at cause
+  k. Candidates with the same counts at every event time, or mirrored
+  counts, tie without exact arithmetic. Fitting is still faster than in
+  0.12.0, because the split search now skips empty bins and reference mode
+  counts each node once (100 trees in default mode, one thread: pbc 0.20 s
+  to 0.15 s, hd 0.30 s to 0.21 s).
+- With `equivalence="rfsrc"`, the forest chooses splits by
+  randomForestSRC's own rules. Each cut scores
+  |num| / √var in floating point, as randomForestSRC computes it. A later
+  cut, or a later feature in draw order, replaces the best only when its
+  statistic is larger by more than 1e-9. A node with only censored rows,
+  or with one event type and a single time, is a leaf. Any other node
+  splits on its best valid cut, even at a statistic of zero. Before,
+  rounding noise decided between features with equal statistics, cuts
+  with zero variance were skipped, and these nodes could draw features
+  that randomForestSRC does not draw, which moved the rest of the tree.
+  In the node-by-node comparison with randomForestSRC 3.6.2 and 3.10.0
+  (`validation/alignment/rfsrc_nodes.py`, seeds 1 to 3, one tree or five
+  trees, `nsplit` 0 or 10, with and without subsampling), every tree on
+  pbc, follic, hd and synthetic is now identical. With 0.12.0, 6,833 of the 15,515
+  `logrankCR` nodes of randomForestSRC 3.6.2 differed.
+- `equivalence="rfsrc"` no longer bins features. It ignores `n_bins` and
+  keeps every distinct value, as randomForestSRC does. Before, a feature
+  with more than 256 distinct values was binned, so on synthetic every
+  tree differed from randomForestSRC at the root. Now every tree on it is
+  identical too.
+- `mode="reference"` with `equivalence="rfsrc"` now raises a
+  `ValueError`. Use the default mode, where the preset now tries every
+  distinct value itself.
+- `equivalence="rfsrc"` cuts at a training value, as randomForestSRC does,
+  and not halfway to the next one. A new row whose value lies between two
+  training values now goes the same way as in randomForestSRC. Held-out
+  rows of all four datasets now get the same cumulative incidence in both
+  libraries, to within 1e-15.
+- `equivalence="rfsrc"` grows trees more than 10 times faster than 0.12.0
+  on simulated data with 500 to 50,000 rows (one thread; 50,000 rows and
+  six features: 2.2 s to 0.1 s for one tree).
+- The default `cause` of a forest is now `None`. It means cause 1, as
+  before, except for the splits of `equivalence="rfsrc"`. There it weights
+  every cause by 1, as randomForestSRC's default does, and a `cause` you
+  give splits on that cause alone, under both split rules. For other
+  weights pass `cause_weights`, for example `[2, 1]` for randomForestSRC's
+  `cause = c(2, 1)`; it now works in this mode for both split rules, and
+  only the ratios of the weights matter.
+  Before, the preset split `splitrule="logrank"` on cause 1 only, so every
+  such tree differed from randomForestSRC at the root, and it ignored
+  `cause` under `splitrule="logrankCR"`. Now every node agrees, also with
+  the weights [2, 1], [1, 0] and [0.5, 3]. A forest pickled by an earlier
+  version with `splitrule="logrankCR"` and `cause=1`, its default then,
+  gets `cause=None` on load, so a new fit still splits on every cause. One
+  with another `cause` keeps it, and a new fit splits on that cause alone.
+- `equivalence="rfsrc"` turns
+  `random_state` into one seed per tree as randomForestSRC 3.10.0 does by
+  default, so the same seed grows different trees than before. The new
+  parameter `rfsrc_rng_version="3.2.3"` keeps the earlier protocol, which
+  randomForestSRC used before 3.10.0 and uses after
+  `rfsrc.RNGversion("3.2.3")`. In the node-by-node comparison every tree
+  on pbc, follic, hd and synthetic agrees with randomForestSRC 3.10.0 under both
+  protocols, and with 3.6.2 under `"3.2.3"`. A forest pickled by an
+  earlier version keeps `"3.2.3"` if it is fitted again.
+- The random numbers inside these trees are rounded to single precision, as
+  in randomForestSRC. Before, about one draw in 5,000 differed when a feature
+  had 20,000 candidate cuts.
+- `rng_mode="rfsrc_aligned"` now means `equivalence="rfsrc"` and gives a
+  warning that says so. Before, it used randomForestSRC's random numbers
+  but the bins and the time grids of the default mode, so its trees agreed
+  with neither.
+- A cumulative incidence is exactly 1 when the counts show that one cause
+  removed every subject at risk. Before, it could be 1 or 2 units in the
+  last place below 1, which can reverse a ranking between leaves.
+- `predict_risk` with `kind="integrated_cif"` (the default),
+  `predict_oob_risk`, `score`, `oob_score` and permutation importance
+  integrate each leaf's cumulative incidence exactly from the counts,
+  average the trees exactly, and round once. Before, two subjects with the
+  same integrated risk could differ in the last place, for example 0.6 and
+  0.6000000000000001, so they were ranked apart and the C-index and
+  importance changed. This happened within one leaf and, when each leaf
+  was rounded before the average, between subjects in different leaves
+  with the same forest mean. Trees saved without counts use their stored
+  values.
+- Forests reject missing and infinite features before they route a row.
+  Before, such a row followed one branch and got a finite prediction.
+  Forests, Fine–Gray models and the Aalen–Johansen estimator reject NaN
+  query times. Before, a NaN time gave a finite estimate.
+- `cause_weights` must be non-negative, with at least one positive
+  weight. Before, the forest accepted negative weights, and all-zero
+  weights gave a tree with one leaf.
+- A forest `cause` must be an integer.
+  Before, `cause=True` meant cause 1, and `cause=1.0` failed with a
+  Numba or indexing error.
+- Numeric arrays, `cause`, `cencode` and `tau` must hold real numbers, not
+  dates, durations or complex numbers. Before, NumPy converted dates and
+  durations to counts of their storage unit, and a missing one (`NaT`) to
+  about -9.2e18, so a missing feature or query time could still give a
+  finite prediction. It also dropped the imaginary part of a complex
+  number. Pass a duration as a number, for example of days.
+- Missing labels in `group` and `cengroup` raise an error. Before, some
+  missing labels became a group of their own, for example a NaN in a list
+  of strings, and others failed with an unrelated error.
+- `cause` in the C-index functions, `score_cr`, `calibration_cr` and
+  `gray_test`, and each of the `cause_codes` of `CumulativeIncidence`, must
+  be a positive whole number. Before, a NaN `cause` gave a result in some of
+  them, and a float `cause` above 2^53 could match the next code too.
+- `tau` in `concordance_index_ci`, `concordance_index_delta_ci` and
+  `concordance_index_uno_cr` must be a non-negative number or None.
+  Before, a NaN `tau` gave a NaN result.
+
+### Fixed
+
+- Forests with `equivalence="rfsrc"` or `rng_mode="rfsrc_aligned"` store
+  leaf counts in types wide enough for them. Their leaves stored a time
+  index and an event count in 16 bits. With `equivalence="rfsrc"` the time
+  grid keeps every event time, so with more than 65,536 distinct event
+  times prediction failed. A leaf with more than 65,535 events of one cause
+  at one time got a wrapped count: in a leaf with 70,000 tied events of
+  one cause and 2 later events of another, the cumulative incidence was
+  0.064 instead of 70,000/70,002. Other forests already used wide enough
+  types and are unchanged. A forest saved by an earlier version with such
+  a leaf already holds the wrapped count, which loading cannot repair:
+  refit it.
+- Forests with `equivalence="rfsrc"` and `max_depth=None` can grow trees
+  with more levels than Python's recursion limit. Prediction, importance,
+  SHAP values, pickling and copying now work on them.
+- `separation_check="thorough"` no longer falls back on SciPy's
+  interior-point solver, which can run far past its time limit. On a busy
+  machine, a fit of 20,000 people near a separating direction ran for more
+  than 11 minutes; it takes 2 s when the machine is idle. If the simplex
+  solver does not finish in time, the fit now says so and goes on.
+- `predict_oob_risk`, `oob_score` and out-of-bag importance refuse a
+  forest whose saved training data are not finite, and say to refit.
+  comprisk 0.12.0 kept a reference to the caller's array instead of a
+  copy, so values changed after the fit, for example set to NaN, went into
+  the forest and into files saved from it, and these methods used them.
+  Forests fitted by this version keep a copy. A change to other finite
+  values cannot be detected, so refit forests saved by 0.12.0 if their
+  training array may have changed after the fit.
+- `concordance_index_delta_ci` refuses masked estimates. Before, it
+  used the hidden values. A list that holds masked values is also
+  refused in every public input. Before, NumPy changed masked float
+  values in a list to NaN.
+- Forests correct roundoff above 1 in cumulative incidence estimates.
+  You can pass these predictions to `score_cr` and `calibration_cr`.
+- Reference forests scale the cause weights by a power of two before
+  they compute the weighted log-rank statistic. This scaling is exact, so
+  it adds no rounding error. Both forest modes keep
+  adjacent feature values apart when a midpoint rounds to an endpoint.
+- Forests check cause labels without allocating space for missing labels.
+  They keep a copy of the training features for out-of-bag prediction.
+- Forests integrate each curve in the same order for single rows and
+  batches, in any memory layout. This keeps batch size from changing ties in permutation importance.
+  The endpoint is the last time on the fitted grid.
+- Regression models preserve distinct integer event codes when they
+  recode censoring. Censoring codes must be finite integers in the signed
+  64-bit range.
+- `score_cr` and `calibration_cr` require probabilities in [0, 1].
+  Calibration uses the same grid time for predictions and outcomes.
+  It accepts an exact match or one unambiguous floating-point step.
+- `Surv.from_arrays` keeps the roles of custom field names. It rejects
+  the use of `time` for events or `event` for times. It reads each event
+  code of a list on its own, so a list of different integer types such as
+  `[np.uint64(1), 2]` no longer fails as a float array.
+- A `FineGrayRegression` fitted with `cengroup` labels that are strings,
+  numbers or booleans in an object array, for example a pandas column of
+  strings, can be saved and loaded. With other objects, such as dates,
+  `save` raises an error. Before, `save` wrote a file that `load` refused.
+- `load` rejects a Fine–Gray archive if its format requires a baseline
+  array that is missing. Version 1 archives remain readable.
+- A `FineGrayRegression` fitted by this version is saved as `.crm` format
+  version 4, which 0.12.0 refuses. The file lists the optional arrays the
+  model does not have, and `load` rejects a version 4 file that lacks any
+  other array. Fits now always keep their centre, with 0 for columns they
+  did not centre, so a file that lost the centre is rejected instead of
+  loading as a model that centred nothing. Predictions do not change, and
+  versions 1 to 3 remain readable.
+- Reference forests do not save leaf tables in a pickle. They discard the
+  tables in pickles from earlier versions and compute them again from the
+  stored counts.
+- `save()` writes the file only after the whole model is converted. Before,
+  a `save()` that raised, for example for a reference forest, left an
+  earlier file at that path empty.
+- Composite importance leaves out causes with weight 0. Before, it was NaN
+  when the importance of such a cause was undefined.
+- Composite importance scales the cause weights before it adds them, so
+  very large weights do not overflow. Scaling a weight far below the
+  largest no longer stops a fit run under `np.errstate(all="raise")`; such
+  a weight already goes to exact arithmetic.
+- Forests accept `cause` in fitting and prediction, and the `causes` list
+  of `compute_importance`, in any NumPy or Python integer type, mixed in
+  one call. Before, a list such as `[1, np.uint64(2)]` made out-of-bag
+  importance fail with an IndexError.
+- Forests keep a copy of `cause_weights` at fit. Before, changing the
+  caller's array after the fit changed composite importance.
+- Estimators and evaluation functions reject NumPy masked entries in
+  features, times, events, groups, cause weights and predicted
+  probabilities. This includes structured outcome arrays and masked arrays
+  inside a list. All these inputs go through one conversion function. A
+  masked element stored inside an ordinary NumPy object array is not
+  detected: NumPy converts it to NaN, as in 0.12.0.
+- A forest pickled by an earlier version drops its cached importance on
+  load, because its predictions now come from this version.
+
 ## [0.12.0] — 2026-12-16
 
 Includes the responses to pyOpenSci review #340 (reviewer 2, third round), among other changes.

@@ -58,8 +58,14 @@ The two splitrules:
 | `"logrank"` | Cause-specific log-rank for one cause; competing events remove the subject from the risk set | When one cause is your primary outcome — fits faster than `logrankCR` |
 
 For `splitrule="logrank"`, set `cause=k` to choose the cause to optimise,
-or supply `cause_weights=[w_1, …, w_K]` (reference mode only) for a
-weighted combination.
+or supply `cause_weights=[w_1, …, w_K]` (with `mode="reference"` or
+`equivalence="rfsrc"`) for a weighted combination. The weights must be finite and non-negative, with
+at least one positive. Exactly proportional weights select the same
+splits. A decimal weight is its nearest float: `[0.3, 0.1]` is not exactly
+3:1, so for an exact ratio pass whole numbers up to 2^53, such as `[3, 1]`. The two
+modes compare splits differently. Reference mode compares the exact
+statistic. `equivalence="rfsrc"` follows randomForestSRC's floating-point
+rule, where a later split must be better by more than 1e-9.
 
 After `.fit()`:
 
@@ -67,13 +73,18 @@ After `.fit()`:
 |---|---|
 | `forest.n_causes_` | number of causes inferred from training event labels |
 | `forest.n_features_in_` | number of features at fit time |
-| `forest.unique_times_` | union of training event times (used as the prediction time grid) |
+| `forest.unique_times_` | prediction grid of event times in default mode or all observation times in reference mode |
 | `forest.time_grid_` | the histogram-mode internal grid (≤ `time_grid` points; `unique_times_` is identical to it in default mode) |
 | `forest.trees_` | list of fitted trees; each is a flat-tree node array (default mode) or a tree-node object graph (reference mode) |
 
 ## 3. Prediction
 
-Three call shapes covering the standard CR-survival outputs:
+Use finite features for forest predictions. A missing or infinite value
+in any row raises `ValueError`. Query times must not contain NaN.
+Pass times as numbers, for example days. Dates and durations raise
+`ValueError`.
+The forest keeps a copy of the training features for out-of-bag prediction
+when it has out-of-bag samples.
 
 ```python
 # (a) Cumulative incidence (Aalen-Johansen). Shape: (n_samples, n_causes, n_times).
@@ -100,6 +111,11 @@ risk_cif_last = forest.predict_risk(X, cause=1, kind="cif_last")  # CIF at t_max
   default before 0.11.
 - `"cif_last"` — single-time-point summary (`CIF[k, t_max]`). Simpler but
   loses signal when CIF saturates near 1.
+
+The integral ends at `forest.unique_times_[-1]`. In reference mode this
+can be a censoring time after the last event. The endpoint can change
+the order of risks and the permutation importance of features. To compare
+models at one horizon, evaluate their CIFs at the same time.
 
 If you need raw per-tree CIFs, walk `forest.trees_` directly — each tree's
 predict function lives in `comprisk._tree.predict_tree` (reference mode) or
@@ -371,7 +387,7 @@ parallelism saturates near ``n_jobs ≈ 4`` (memory-bandwidth bound).
 | `split_ntime` | `10` | Coarse time bins for split-search log-rank; full grid is kept for CIF/CHF output. λ.exp6 measured 5.5× wall reduction at zero accuracy delta on real CHF. For very small cohorts (n ≲ 500) prefer `50` or `None`. |
 | `nsplit` | `10` (default mode), `0` (reference mode) | rfSRC-style random split-point sampling. `0` evaluates every threshold (slower, exact). |
 | `time_grid` | `200` | Cap on internal time-grid size. Larger means more memory; smaller means coarser CIF. |
-| `mode` | `"default"` | Histogram tree (uint8-binned features). Use `"reference"` only when you need exhaustive split search for equivalence work. |
+| `mode` | `"default"` | Histogram tree (uint8-binned features). Use `"reference"` only when you need every distinct value tried as a cut. To match randomForestSRC, use `equivalence="rfsrc"` instead. |
 
 For repeated fits at the same n / p / ntree, the histogram split kernel
 benefits from numba caching after the first call — second-run wall is a
@@ -398,8 +414,7 @@ single-tree wall (kernels themselves are 4 % of total). The full GPU
 rewrite is scheduled for v1.1; until then `device="cuda"` is a preview
 flag for benchmarking and for users with low-p problems.
 
-`device="cuda"` is incompatible with `equivalence="rfsrc"` /
-`rng_mode="rfsrc_aligned"`.
+`device="cuda"` is incompatible with `equivalence="rfsrc"`.
 
 ## 10. Migrating from rfSRC
 
@@ -410,7 +425,7 @@ to the Z-cell numerical floor:
 ```python
 forest = CompetingRiskForest(
     n_estimators=100,
-    equivalence="rfsrc",       # bundles rng_mode='rfsrc_aligned' + split_ntime=None
+    equivalence="rfsrc",       # rfSRC's random numbers and split rules, all event times
     random_state=42,           # explicit random_state required
 ).fit(X, time, event)
 
@@ -431,10 +446,8 @@ during a fit. Fixing it requires rebuilding R against a Homebrew
 gcc/clang with OpenMP support. comprisk gets parallelism out of the box
 (`n_jobs=-1` default) without any compile-time setup.
 
-Cost: the aligned RNG runs the per-tree state in pure Python (correctness
-over speed), so `equivalence="rfsrc"` is ~2–3× slower than the default
-numpy-RNG path. Use it for cross-checks; leave the default on for
-production fits.
+Use it for cross-checks. It needs a `random_state`, runs on the CPU only,
+and `save()` does not support it (use pickle).
 
 ## What's not here yet
 

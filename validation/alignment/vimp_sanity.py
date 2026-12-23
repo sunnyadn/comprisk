@@ -102,7 +102,7 @@ def fit_one(
         min_samples_leaf=1,
         min_samples_split=20,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=fit_seed,
         equivalence="rfsrc",
     ).fit(X, T, event)

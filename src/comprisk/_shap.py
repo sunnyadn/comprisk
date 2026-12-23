@@ -25,44 +25,30 @@ from sklearn.utils.validation import check_is_fitted
 from comprisk._binning import apply_bins
 from comprisk._importance import _left_riemann
 from comprisk._shap_alg2 import _tree_height, max_path_offset, shap_phi_prange
-from comprisk._tree_flat import FlatTree, flatten_tree
-from comprisk._validation import validate_predict_X
+from comprisk._tree_flat import FlatTree, leaves_in_order
+from comprisk._validation import check_prediction_times, time_projection, validate_forest_X
 
 # ---------------------------------------------------------------------------
 # Tree representation helpers (cover counts, flattening)
 # ---------------------------------------------------------------------------
 
 
-def _extract_leaf_counts_reftree(node) -> list[int]:
-    """Recursively extract leaf sample counts from a RefTreeNode."""
-    if node.is_leaf:
-        if node.at_risk is not None and len(node.at_risk) > 0:
-            return [round(node.at_risk[0])]
-        return [0]
-    counts: list[int] = []
-    if node.left is not None:
-        counts.extend(_extract_leaf_counts_reftree(node.left))
-    if node.right is not None:
-        counts.extend(_extract_leaf_counts_reftree(node.right))
-    return counts
+def _leaf_count_ref(leaf) -> int:
+    """In-bag samples in a leaf of a reference tree."""
+    if leaf.at_risk is not None and len(leaf.at_risk) > 0:
+        return round(leaf.at_risk[0])
+    return 0
 
 
-def _extract_leaf_counts_histtree(node) -> list[int]:
-    """Recursively extract leaf sample counts from a HistTreeNode."""
-    if node.is_leaf:
-        if node.n_samples is not None:
-            return [node.n_samples]
-        # Trees built before n_samples was recorded: every in-bag sample was
-        # at risk at the first grid time then.
-        if node.at_risk_sparse is not None and len(node.at_risk_sparse.values) > 0:
-            return [int(node.at_risk_sparse.values[0])]
-        return [0]
-    counts: list[int] = []
-    if node.left is not None:
-        counts.extend(_extract_leaf_counts_histtree(node.left))
-    if node.right is not None:
-        counts.extend(_extract_leaf_counts_histtree(node.right))
-    return counts
+def _leaf_count_hist(leaf) -> int:
+    """In-bag samples in a leaf of a histogram tree."""
+    if leaf.n_samples is not None:
+        return leaf.n_samples
+    # Trees built before n_samples was recorded: every in-bag sample was
+    # at risk at the first grid time then.
+    if leaf.at_risk_sparse is not None and len(leaf.at_risk_sparse.values) > 0:
+        return int(leaf.at_risk_sparse.values[0])
+    return 0
 
 
 def _get_flat_and_leaf_counts(tree):
@@ -78,31 +64,18 @@ def _get_flat_and_leaf_counts(tree):
         else:
             leaf_counts = None
     elif hasattr(tree, "threshold"):
-        flat = flatten_tree(
-            tree,
-            get_split_value=lambda n: n.threshold,
-            get_leaf_table=lambda n: _ensure_cif_refnode(n),
-            split_dtype=np.float64,
-        )
-        leaf_counts = np.asarray(_extract_leaf_counts_reftree(tree), dtype=np.int64)
+        from comprisk._tree import _flatten_tree
+
+        flat = _flatten_tree(tree)
+        leaf_counts = np.array([_leaf_count_ref(n) for n in leaves_in_order(tree)], dtype=np.int64)
     elif hasattr(tree, "bin_idx"):
         from comprisk._hist_tree import _flatten_tree_hist
 
         flat = _flatten_tree_hist(tree)
-        leaf_counts = np.asarray(_extract_leaf_counts_histtree(tree), dtype=np.int64)
+        leaf_counts = np.array([_leaf_count_hist(n) for n in leaves_in_order(tree)], dtype=np.int64)
     else:
         raise TypeError(f"Unknown tree type: {type(tree)}")
     return flat, leaf_counts
-
-
-def _ensure_cif_refnode(node):
-    """Lazy materialise CIF on a RefTreeNode (mirrors _tree.py logic)."""
-    from comprisk._estimators import aalen_johansen_from_counts
-
-    if node._cif is None:
-        n_causes = node.event_counts.shape[0]
-        node._cif = aalen_johansen_from_counts(node.event_counts, node.at_risk, n_causes)
-    return node._cif
 
 
 def _compute_node_covers(
@@ -116,17 +89,13 @@ def _compute_node_covers(
     n_nodes = len(is_leaf_flags)
     covers = np.zeros(n_nodes, dtype=np.int64)
 
-    def visit(j: int) -> None:
+    for j in range(n_nodes - 1, -1, -1):  # children have larger indices than their parent
         if is_leaf_flags[j]:
             li = leaf_idx_of_node[j]
             if li >= 0:
                 covers[j] = leaf_counts[li]
         else:
-            visit(left_children[j])
-            visit(right_children[j])
             covers[j] = covers[left_children[j]] + covers[right_children[j]]
-
-    visit(0)
     return covers
 
 
@@ -182,22 +151,22 @@ def shap_values(
         raise ValueError(
             f"time_aggregate must be None or one of {_TIME_AGGREGATORS}; got {time_aggregate!r}"
         )
-    X = validate_predict_X(forest, X)
+    X = validate_forest_X(forest, X)
 
     n_features = X.shape[1]
     if times is None:
         times_out = forest.unique_times_
-        time_projection = None
+        project = None
     else:
-        times_out = np.asarray(times, dtype=np.float64)
-        time_projection = _make_time_projection(forest.unique_times_, times_out)
+        times_out = check_prediction_times(times)
+        project = time_projection(forest.unique_times_, times_out)
     n_times_out = len(times_out)
     n_causes = forest.n_causes_
 
     X_input = apply_bins(X, forest.bin_edges_) if forest.mode == "default" else X
     X_input = np.ascontiguousarray(X_input, dtype=np.float64)
 
-    arrays = _build_concat(forest, time_projection, time_aggregate, times_out)
+    arrays = _build_concat(forest, project, time_aggregate, times_out)
 
     nthreads = _resolve_threads(n_jobs)
     old_nthreads = numba.get_num_threads()
@@ -266,7 +235,7 @@ _CONCAT_DTYPES = {
 }
 
 
-def _build_concat(forest, time_projection, time_aggregate, times_out) -> dict:
+def _build_concat(forest, project, time_aggregate, times_out) -> dict:
     """Flatten every tree into single concatenated arrays for the prange kernel.
 
     ``left``/``right``/``leaf_idx`` are pre-offset to *global* indices (and -1 at
@@ -304,9 +273,9 @@ def _build_concat(forest, time_projection, time_aggregate, times_out) -> dict:
             flat._shap_base = b
 
         leaf_table = flat.leaf_table  # (n_leaves, n_causes, n_times_full)
-        if time_projection is not None:
-            leaf_table = time_projection(leaf_table)
-            b = time_projection(b)
+        if project is not None:
+            leaf_table = project(leaf_table)
+            b = project(b)
         if time_aggregate is not None:
             leaf_table = _reduce_time_axis(leaf_table, time_aggregate, times_out)  # (n_leaves, nc)
             bt = _reduce_time_axis(b, time_aggregate, times_out)  # (n_causes,)
@@ -358,19 +327,3 @@ def _base_value(flat: FlatTree, covers: np.ndarray) -> np.ndarray:
             leaf_idx = flat.leaf_idx_of_node[j]
             base += (covers[j] / root_cover) * flat.leaf_table[leaf_idx]
     return base
-
-
-def _make_time_projection(unique_times: np.ndarray, target_times: np.ndarray):
-    """Project ``(..., n_times_full)`` onto ``target_times`` (right-continuous step)."""
-    idx = np.searchsorted(unique_times, target_times, side="right") - 1
-    take = np.clip(idx, 0, None)
-    before = idx < 0
-    before_any = bool(before.any())
-
-    def _project(arr):
-        out = arr[..., take]
-        if before_any:
-            out[..., before] = 0.0
-        return out
-
-    return _project

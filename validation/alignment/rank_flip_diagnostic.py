@@ -21,6 +21,8 @@ rfSRC must be loaded from the instrumented library at
 /tmp/rfsrc_patched_lib (has feat_stat_CR + bin_stat_CR + node_start
 events). Rebuild via ``bash validation/alignment/_rfsrc_patches/regen.sh``.
 
+Needs comprisk 0.12.0: later versions write no trace.
+
 Run:
     uv run --extra maintainer python -m validation.alignment.rank_flip_diagnostic \\
         --dataset synthetic --seed 1
@@ -59,7 +61,7 @@ def _comprisk_per_bin_stats(
     n_time_bins: int,
     min_samples_leaf: int,
 ) -> np.ndarray:
-    """Pure-numpy shadow of _best_split_in_feature (logrankCR), returning
+    """Pure-numpy shadow of the histogram split scan (logrankCR), returning
     the full per-bin stat vector in z-scale (|num|/sqrt(var)) so values
     are directly comparable to rfSRC's bin_stat_CR delta."""
     n_node = X_binned_col.shape[0]

@@ -542,8 +542,8 @@ def test_0_11_0_models_replay_0_11_0_dot_product_on_cancelling_rows():
 
 def test_archive_version_follows_how_the_model_predicts(tmp_path):
     """A model fitted now predicts from its log baseline, which 0.11.0 would
-    ignore, so its archive has a version 0.11.0 refuses (2) even when nothing
-    was centred; a format-1 archive of such a fit loaded in 0.11.0
+    ignore, so its archive has a version 0.11.0 refuses (4 now, 2 in 0.12.0)
+    even when nothing was centred; a format-1 archive of such a fit loaded in 0.11.0
     and gave NaN. A model loaded from a 0.11.0 archive predicts as 0.11.0 did
     and is re-saved as version 1."""
     from comprisk import load
@@ -554,13 +554,159 @@ def test_archive_version_follows_how_the_model_predicts(tmp_path):
 
     x = np.r_[np.ones(15), np.zeros(5), np.ones(5), np.zeros(15)][:, None]
     m = FineGrayRegression().fit(x, np.repeat([1.0, 2.0], 20), np.repeat([1, 2], 20))
-    assert m._state.x_centre is None and m._state.baseline_log_cum_hazard_offset is None
+    assert not m._state.x_centre.any() and m._state.baseline_log_cum_hazard_offset is None
     m.save(tmp_path / "new.crm")
-    assert version(tmp_path / "new.crm") == 2
+    assert version(tmp_path / "new.crm") == 4
     assert load(tmp_path / "new.crm")._state.prediction == "log"
     load(FIXTURES_DIR / "fg_v0_11_0.crm").save(tmp_path / "old.crm")
     assert version(tmp_path / "old.crm") == 1
     assert load(tmp_path / "old.crm")._state.prediction == "0.11.0"
+
+
+def test_version_4_archive_refuses_a_missing_array_it_does_not_declare_absent(tmp_path):
+    """A fit keeps its centre even when it centred nothing, and its archive
+    lists the optional arrays the model does not have. 0.12.0 kept no centre
+    then, so an archive that lost the centre array loaded as a model that
+    centred nothing; now every array not listed must be there."""
+    from comprisk import load
+
+    x = np.r_[np.ones(15), np.zeros(5), np.ones(5), np.zeros(15)][:, None]
+    time, event = np.repeat([1.0, 2.0], 20), np.repeat([1, 2], 20)
+    plain = FineGrayRegression().fit(x, time, event)
+    far = FineGrayRegression().fit(x + 1e9, time, event)
+    assert not plain._state.x_centre.any() and far._state.x_centre.any()
+    q = np.array([[0.0], [0.5], [1.0]])
+
+    # An all-zero centre predicts exactly as no centre did.
+    before = plain.predict_cumulative_incidence(q)
+    plain._state.x_centre = None
+    np.testing.assert_array_equal(plain.predict_cumulative_incidence(q), before)
+    plain = FineGrayRegression().fit(x, time, event)
+
+    def rewrite(src, dst, drop=(), meta_edit=None):
+        with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+            meta = json.loads(zin.read("meta.json"))
+            if meta_edit is not None:
+                meta_edit(meta)
+            zout.writestr("meta.json", json.dumps(meta))
+            for name in zin.namelist():
+                if name != "meta.json" and name not in drop:
+                    zout.writestr(name, zin.read(name))
+        return meta
+
+    for model, rows in ((plain, q), (far, q + 1e9)):
+        path = tmp_path / "m.crm"
+        model.save(path)
+        meta = rewrite(path, tmp_path / "same.crm")
+        assert meta["format_version"] == 4
+        assert "x_centre" not in meta["absent_state"]
+        np.testing.assert_array_equal(
+            load(tmp_path / "same.crm").predict_cumulative_incidence(rows),
+            model.predict_cumulative_incidence(rows),
+        )
+        rewrite(path, tmp_path / "lost.crm", drop={"arrays/state_x_centre.npy"})
+        with pytest.raises(ValueError, match="missing x_centre"):
+            load(tmp_path / "lost.crm")
+        for bad in (None, ["not_a_field"], "x_centre"):
+
+            def edit(meta, bad=bad):
+                meta["absent_state"] = bad
+
+            rewrite(path, tmp_path / "bad.crm", meta_edit=edit)
+            with pytest.raises(ValueError, match="absent_state"):
+                load(tmp_path / "bad.crm")
+
+    # A model loaded from a 0.12.0 archive without a centre is re-saved as
+    # version 4 that declares the centre absent, and loads again.
+    path = tmp_path / "v2.crm"
+    plain.save(path)
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+
+    def as_v2(meta):
+        meta["format_version"] = 2
+        del meta["absent_state"]
+
+    rewrite(path, tmp_path / "old.crm", drop={"arrays/state_x_centre.npy"}, meta_edit=as_v2)
+    old = load(tmp_path / "old.crm")
+    assert old._state.x_centre is None and "arrays/state_x_centre.npy" in names
+    old.save(tmp_path / "resaved.crm")
+    with zipfile.ZipFile(tmp_path / "resaved.crm") as zf:
+        assert "x_centre" in json.loads(zf.read("meta.json"))["absent_state"]
+    np.testing.assert_array_equal(
+        load(tmp_path / "resaved.crm").predict_cumulative_incidence(q),
+        plain.predict_cumulative_incidence(q),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "version", "centred"), [("plain", 2, False), ("centred", 2, True), ("split", 3, False)]
+)
+def test_0_12_0_archives_load_and_are_resaved_as_version_4(tmp_path, name, version, centred):
+    """Archives written by comprisk 0.12.0 (tests/fixtures/make_fg_v0_12_0.py):
+    version 2 with and without a centre, and version 3 with the two-part log
+    baseline. Each loads, predicts as 0.12.0 did, and is re-saved as version 4
+    that lists what the model lacks; 0.12.0 kept no centre when it centred
+    nothing, so that archive's centre is listed as absent."""
+    from comprisk import load
+
+    rows = {
+        "plain": np.r_[np.ones(15), np.zeros(5), np.ones(5), np.zeros(15)][:, None],
+        "split": np.array([2.0**53, 2.0**53, 1, 0, 1, 0, 0, 0, 0, 0])[:, None],
+    }
+    rows["centred"] = rows["plain"] + 1e9
+    path = FIXTURES_DIR / f"fg_v0_12_0_{name}.crm"
+    with zipfile.ZipFile(path) as zf:
+        assert json.loads(zf.read("meta.json"))["format_version"] == version
+    model = load(path)
+    assert model._state.prediction == "log"
+    assert (model._state.x_centre is not None) == centred
+    # Predictions 0.12.0 made where it wrote the fixtures; float64 exp can
+    # differ by an ulp between machines, so allow that against them.
+    written = np.load(FIXTURES_DIR / "fg_v0_12_0_predictions.npz")[name]
+    want = model.predict_cumulative_incidence(rows[name])
+    np.testing.assert_allclose(want, written, rtol=0, atol=np.finfo(float).eps)
+    model.save(tmp_path / "resaved.crm")
+    with zipfile.ZipFile(tmp_path / "resaved.crm") as zf:
+        meta = json.loads(zf.read("meta.json"))
+    assert meta["format_version"] == 4
+    assert ("x_centre" in meta["absent_state"]) != centred
+    split_parts = {"baseline_log_cum_hazard_offset", "baseline_offset_x"}
+    assert split_parts.isdisjoint(meta["absent_state"]) == (version == 3)
+    again = load(tmp_path / "resaved.crm")
+    np.testing.assert_array_equal(again.predict_cumulative_incidence(rows[name]), want)
+
+
+@pytest.mark.parametrize("name", ["plain", "centred", "split"])
+def test_version_4_archive_refuses_each_missing_optional_array(tmp_path, name):
+    """Every optional array a version 4 file has, centre, two-part baseline and
+    variance parts alike, is required unless the file lists it as absent; an
+    array both listed and present is refused too."""
+    from comprisk import load
+    from comprisk._serialize import _FG_STATE_OPTIONAL
+
+    load(FIXTURES_DIR / f"fg_v0_12_0_{name}.crm").save(tmp_path / "v4.crm")
+    with zipfile.ZipFile(tmp_path / "v4.crm") as zf:
+        meta = json.loads(zf.read("meta.json"))
+        entries = {n: zf.read(n) for n in zf.namelist() if n != "meta.json"}
+    present = [f for f in _FG_STATE_OPTIONAL if f"arrays/state_{f}.npy" in entries]
+    assert set(present) | set(meta["absent_state"]) == set(_FG_STATE_OPTIONAL)
+    assert ("x_centre" in present) == (name == "centred")
+
+    def write(dst, meta, drop=None):
+        with zipfile.ZipFile(dst, "w") as zf:
+            zf.writestr("meta.json", json.dumps(meta))
+            for n, blob in entries.items():
+                if n != drop:
+                    zf.writestr(n, blob)
+
+    for field in present:
+        write(tmp_path / "lost.crm", meta, drop=f"arrays/state_{field}.npy")
+        with pytest.raises(ValueError, match=f"missing {field}"):
+            load(tmp_path / "lost.crm")
+        write(tmp_path / "both.crm", {**meta, "absent_state": [*meta["absent_state"], field]})
+        with pytest.raises(ValueError, match="absent_state"):
+            load(tmp_path / "both.crm")
 
 
 # The constructor parameters of comprisk 0.11.0's FineGrayRegression, the only
@@ -599,7 +745,7 @@ def test_resaved_0_11_0_model_writes_only_0_11_0_params(tmp_path, source):
 
 
 def test_model_fitted_now_keeps_separation_check_in_its_archive(tmp_path):
-    """Version 2 and 3 archives, which 0.11.0 refuses anyway, keep every parameter."""
+    """Archives of version 2 and later, which 0.11.0 refuses anyway, keep every parameter."""
     x, time, event = two_group_data()
     m = FineGrayRegression(separation_check="thorough").fit(x[:, None], time, event)
     m.save(tmp_path / "new.crm")
@@ -902,7 +1048,7 @@ def test_cumulative_incidence_keeps_its_precision_on_centred_columns(tmp_path):
     path = tmp_path / "centred.crm"
     m.save(path)
     with zipfile.ZipFile(path) as zf:
-        assert json.loads(zf.read("meta.json"))["format_version"] == 2
+        assert json.loads(zf.read("meta.json"))["format_version"] == 4
     np.testing.assert_allclose(
         load(path).predict_cumulative_incidence(q + 1e9, [1.0]), want, rtol=1e-12
     )
@@ -1756,7 +1902,7 @@ def test_check_that_does_not_finish_says_so(monkeypatch, model):
     messages = [str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning)]
     assert any(_UNFINISHED in m and "was not checked" in m for m in messages)
     assert not any(_JOINT in m for m in messages)
-    assert [m for m, _, _ in calls] == ["highs-ds", "highs-ds-nopre", "highs-ds", "highs-ipm"]
+    assert [m for m, _, _ in calls] == ["highs-ds", "highs-ds-nopre", "highs-ds"]
 
 
 @pytest.mark.usefixtures("joint_check_on")

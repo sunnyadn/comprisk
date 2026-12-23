@@ -62,7 +62,7 @@ def _fit_comprisk_aligned(X_tr, t_tr, e_tr, X_te, *, seed: int) -> dict:
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         mode="default",
         time_grid=200,

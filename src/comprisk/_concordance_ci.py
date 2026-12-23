@@ -24,7 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import norm
 
-from comprisk._validation import check_cause, check_time_event
+from comprisk._validation import as_array, check_cause, check_time_event
 from comprisk.metrics import _wolbers_influence
 
 
@@ -109,7 +109,7 @@ def concordance_index_ci(
     >>> bool(res.ci_low <= res.estimate <= res.ci_high)
     True
     """
-    check_cause(cause)
+    cause = check_cause(cause)
     if transform not in ("logit", "none"):
         raise ValueError(f"transform must be 'logit' or 'none', got {transform!r}")
     C, phi = _wolbers_influence(time, event, estimate, cause, tau=tau)
@@ -173,9 +173,9 @@ def concordance_index_delta_ci(
     >>> bool(0.0 <= res.pvalue <= 1.0)
     True
     """
-    check_cause(cause)
-    a = np.asarray(estimate_a, dtype=float)
-    b = np.asarray(estimate_b, dtype=float)
+    cause = check_cause(cause)
+    a = as_array(estimate_a, "estimate_a", float)
+    b = as_array(estimate_b, "estimate_b", float)
     t, ev = check_time_event(time, event)  # before any row is dropped
     both = ~np.isnan(a) & ~np.isnan(b)  # the same subjects for both models
     t, ev = t[both], ev[both]

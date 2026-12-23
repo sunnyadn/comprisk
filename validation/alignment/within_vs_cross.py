@@ -32,6 +32,7 @@ from validation.alignment.equivalence_gate import (
     build_reference_grid,
     eval_on_ref_grid,
 )
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -60,9 +61,10 @@ def _fit_pair(dataset: str, seed: int, n_estimators: int):
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=seed,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     ).fit(X[tr], time_all[tr], event_all[tr])
     cif_cr_raw = np.transpose(forest.predict_cif(X[te]), (0, 2, 1))
     cif_cr = eval_on_ref_grid(cif_cr_raw[:, :, 0], forest.time_grid_, ref_grid)

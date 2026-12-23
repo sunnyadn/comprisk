@@ -38,7 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import chi2
 
-from comprisk._validation import check_time_event
+from comprisk._validation import as_array, check_cause, check_groups, check_time_event
 
 __all__ = ["GrayTestResult", "gray_test"]
 
@@ -89,11 +89,12 @@ def _coerce_inputs(
     event), the integer group index ``group_idx in {0, ..., K-1}``, and
     ``K``.
     """
-    time = np.asarray(time).ravel()
+    cause = check_cause(cause)
+    time = as_array(time, "time").ravel()
     # Keep mixed Python codes intact until check_time_event validates them.
     dtype = object if isinstance(event, (list, tuple)) else None
-    event = np.asarray(event, dtype=dtype).ravel()
-    group = np.asarray(group).ravel()
+    event = as_array(event, "event", dtype).ravel()
+    group = check_groups(group, "group").ravel()
     if not (time.size == event.size == group.size):
         raise ValueError(
             "time, event, and group must have the same length; "
@@ -187,7 +188,8 @@ def gray_test(
         any other positive code is treated as a competing event.
     group : array-like of shape (n,)
         Group labels. May be integer- or string-typed; labels are sorted
-        and recoded to ``{0, ..., K-1}``. Requires ``K >= 2``.
+        and recoded to ``{0, ..., K-1}``. Requires ``K >= 2``. A missing
+        label raises ``ValueError``.
     cause : int, default 1
         Event code identifying the cause of interest.
     rho : float, default 0.0

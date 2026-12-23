@@ -346,3 +346,14 @@ def test_forest_does_not_depend_on_cause_numbering(mode, n_causes):
     cif1 = f1.predict_cif(X)
     cif2 = f2.predict_cif(X)
     np.testing.assert_array_equal(cif1, cif2[:, perm - 1, :])
+
+
+def test_changing_the_weight_array_after_fit_leaves_the_forest_alone():
+    X, time, event = _make_synthetic_cr()
+    kw = dict(n_estimators=5, samptype="swr", mode="reference", splitrule="logrank", random_state=0)
+    weights = np.array([1.0, 3.0])
+    f = CompetingRiskForest(cause_weights=weights, **kw).fit(X, time, event)
+    before = f.compute_importance(random_state=0)
+    weights[:] = [3.0, 1.0]
+    after = f.compute_importance(random_state=0)
+    assert np.array_equal(before.to_numpy(), after.to_numpy())

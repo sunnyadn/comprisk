@@ -39,6 +39,20 @@ class RefTreeNode:
     _chf: np.ndarray | None = field(default=None, repr=False, compare=False)
     _flat: FlatTree | None = field(default=None, repr=False, compare=False)
     _flat_chf: FlatTree | None = field(default=None, repr=False, compare=False)
+    _flat_icif: FlatTree | None = field(default=None, repr=False, compare=False)
+
+    # Leaf CIFs and CHFs, and every table derived from them, are computed
+    # from the counts on demand. Save only the declared node fields, and keep
+    # only those from files of earlier versions: their tables hold values
+    # computed by those versions, which can differ in the last bits.
+    def __getstate__(self):
+        return {name: self.__dict__[name] for name in _SAVED_FIELDS}
+
+    def __setstate__(self, state):
+        self.__init__(**{name: state[name] for name in _SAVED_FIELDS if name in state})
+
+
+_SAVED_FIELDS = ("is_leaf", "feature", "threshold", "left", "right", "event_counts", "at_risk")
 
 
 @dataclass

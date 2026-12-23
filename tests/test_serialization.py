@@ -199,6 +199,7 @@ def test_forest_archive_v1_keeps_0_11_0_params(tmp_path) -> None:
         meta = json.loads(zf.read("meta.json"))
     assert meta["format_version"] == 1
     assert set(meta["params"]) == _FOREST_PARAMS_0_11_0
+    assert meta["params"]["cause"] == 1  # 0.11.0 cannot read None
 
 
 def test_fine_gray_save_load_bit_identical(tmp_path) -> None:
@@ -220,6 +221,22 @@ def test_fine_gray_save_load_bit_identical(tmp_path) -> None:
         m2.predict_cumulative_incidence(X, times=times),
     )
     assert m2.converged_ == m.converged_ and m2.n_iter_ == m.n_iter_
+
+
+@pytest.mark.parametrize("labels", [[1, 1, 1, 2, 2, 2], ["a", "a", "a", "bb", "bb", "bb"]])
+def test_fine_gray_with_object_strata_can_be_loaded(tmp_path, labels) -> None:
+    from comprisk import FineGrayRegression, load
+
+    X = [[-1.0], [1.0]] * 3
+    model = FineGrayRegression().fit(
+        X, [2, 3, 3, 4, 6, 6], [1, 1, 0, 2, 1, 0], cengroup=np.array(labels, dtype=object)
+    )
+    path = tmp_path / "fg.crm"
+    model.save(path)
+    np.testing.assert_array_equal(
+        load(path).predict_cumulative_incidence(X, [2, 3, 6]),
+        model.predict_cumulative_incidence(X, [2, 3, 6]),
+    )
 
 
 def test_save_uncompressed_and_deterministic_bytes(tmp_path) -> None:
@@ -245,8 +262,14 @@ def test_save_rejects_unsupported_configs(tmp_path) -> None:
     with pytest.raises(ValueError, match="not fitted"):
         CompetingRiskForest(n_estimators=2).save(tmp_path / "x.crm")
     m_ref, _ = _fit_default(mode="reference", n_estimators=2)
+    m, X = _fit_default(n_estimators=2)
+    m.save(tmp_path / "x.crm")
     with pytest.raises(NotImplementedError, match="flat-tree"):
         m_ref.save(tmp_path / "x.crm")
+    _assert_identical_predictions(comprisk.load(tmp_path / "x.crm"), m, X)  # still there
+    with open(tmp_path / "open.crm", "wb") as f:
+        m.save(f)
+    assert (tmp_path / "open.crm").read_bytes() == (tmp_path / "x.crm").read_bytes()
     m_rf, _ = _fit_default(equivalence="rfsrc", n_estimators=2)
     with pytest.raises(NotImplementedError, match="flat-tree"):
         m_rf.save(tmp_path / "x.crm")

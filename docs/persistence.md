@@ -1,8 +1,10 @@
 # Saving and loading models
 
 comprisk offers two ways to persist a fitted estimator. Both are lossless:
-round-tripped predictions are bit-identical to the in-memory model, enforced
-by the test suite.
+with the same comprisk version on the same machine, round-tripped predictions
+are bit-identical to the in-memory model, enforced by the test suite. For a
+forest fitted on a GPU, the last bits may differ, because loading rebuilds its
+tables on the CPU.
 
 ## `save()` / `load()` — the recommended way to ship a model
 
@@ -37,13 +39,20 @@ persist via pickle instead.
 Standard pickling works as always and remains the right choice for
 sklearn-ecosystem plumbing (`joblib` caching, `GridSearchCV`, model
 registries that expect pickles). Old pickles from earlier comprisk versions
-load unchanged. The reverse is not checked: a pickle written by a newer
+load without an error. They predict with the current version, so fixes to the
+estimators can change their predictions, scores and importance. A forest
+pickled by an earlier version drops its cached `feature_importances_` on
+load; call `compute_importance` again. The reverse is not checked: a pickle written by a newer
 comprisk can load in an older one without an error and predict differently
 (a Fine-Gray model fitted by 0.12.0 on covariates far from zero predicts 0 or
 NaN cumulative incidence in 0.11.0). `.crm` files carry a format version,
 and an older comprisk refuses one it cannot read (0.11.0 refuses every
-Fine-Gray model fitted by 0.12.0), so use `.crm` to move models between
-comprisk versions.
+Fine-Gray model fitted by 0.12.0, and 0.12.0 refuses every one fitted by
+this version), so use `.crm` to move models between
+comprisk versions. A `.crm` file keeps the trees and their counts, not the
+predictions. A forest predicts with the comprisk version that loads it. For
+example, a forest saved by this version and loaded by 0.12.0 computes its
+cumulative incidence with the 0.12.0 estimators.
 
 Models saved by 0.11.0 load in 0.12.0 without a warning and predict the
 values 0.11.0 does on the same machine and numpy build (float64 `exp` can

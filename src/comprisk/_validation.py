@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
+from decimal import Decimal
 
 import numpy as np
+import pandas as pd
 
 
 def extract_feature_names(X):
@@ -63,6 +65,87 @@ def warn_if_feature_names_differ(estimator, X):
     )
 
 
+def as_array(value, name: str, dtype=None) -> np.ndarray:
+    """Convert a user input to an ndarray, refusing NumPy masked entries and
+    values that are not real numbers.
+
+    NumPy treats masked entries as missing, but converting to a plain array
+    exposes the hidden values. Every public input goes through this function,
+    or through :func:`check_groups` for group labels, so that no entry point
+    converts first and checks later.
+    """
+    _reject_masked(value, name)
+    _require_real(value, name)
+    return np.asarray(value, dtype=dtype)
+
+
+def _is_real(v) -> bool:
+    """One entry: a real number, text that NumPy parses as one, or missing."""
+    if isinstance(v, np.timedelta64):  # NumPy registers it as an integer
+        return False
+    return v is None or v is pd.NA or isinstance(v, (numbers.Real, np.bool_, Decimal, str, bytes))
+
+
+def _require_real(value, name: str) -> None:
+    """Refuse everything that is not a real number. NumPy would drop the
+    imaginary part of a complex number, and convert a date or a duration to a
+    count of its storage unit, and a missing one (``NaT``) to about -9.2e18."""
+    if isinstance(value, (list, tuple)):
+        # Converting the whole list can hide the type of an array inside it.
+        for item in value:
+            if isinstance(item, (list, tuple, np.ndarray)):
+                _require_real(item, name)
+    raw = np.asarray(value)
+    if raw.dtype.names:  # a structured outcome: event and time fields
+        for field in raw.dtype.names:
+            _require_real(raw[field], name)
+        return
+    if raw.dtype.kind == "O":
+        real = all(_is_real(v) for v in raw.ravel())
+    else:
+        real = raw.dtype.kind in "biufUST"  # U, S and T are text
+    if not real:
+        raise ValueError(f"{name} must hold real numbers")
+
+
+def check_groups(value, name: str) -> np.ndarray:
+    """Group labels of any type, none of them missing. ``np.unique`` would make
+    a missing label a group of its own."""
+    _reject_masked(value, name)
+    if isinstance(value, (list, tuple)):
+        value = [v[()] if isinstance(v, np.ndarray) and v.ndim == 0 else v for v in value]
+    # Look at the labels as given: NumPy turns the NaN of a list of strings into "nan".
+    if pd.isna(np.asarray(value, dtype=object)).any():
+        raise ValueError(f"{name} contains missing labels")
+    return np.asarray(value)
+
+
+def _reject_masked(value, name: str) -> None:
+    """Refuse masked entries, also inside lists."""
+    if isinstance(value, (float, int, str, np.generic)):  # the entries of a list
+        return
+    if isinstance(value, np.ndarray) and not np.ma.isMaskedArray(value):
+        return
+    if isinstance(value, (list, tuple)):
+        # NumPy turns a masked float element of a list into NaN with only a warning.
+        for item in value:
+            _reject_masked(item, name)
+        return
+    if value is np.ma.masked:
+        raise ValueError(f"{name} contains masked (missing) entries")
+    try:
+        mask = np.ma.getmask(np.ma.asarray(value))
+    except (TypeError, ValueError):  # not array-like; the caller's conversion reports it
+        return
+    if mask is np.ma.nomask:
+        return
+    # A structured array has one mask per field.
+    fields = mask.dtype.names or ()
+    masked = any(mask[f].any() for f in fields) if fields else mask.any()
+    if masked:
+        raise ValueError(f"{name} contains masked (missing) entries")
+
+
 def validate_predict_X(estimator, X):
     """Check ``X`` against what ``estimator`` was fitted on and return it as float64.
 
@@ -72,7 +155,7 @@ def validate_predict_X(estimator, X):
     this one function.
     """
     warn_if_feature_names_differ(estimator, X)
-    X = np.asarray(X, dtype=np.float64)
+    X = as_array(X, "X", np.float64)
     if X.ndim != 2:
         raise ValueError(f"X must be 2-D; got ndim={X.ndim}")
     if X.shape[1] != estimator.n_features_in_:
@@ -82,9 +165,68 @@ def validate_predict_X(estimator, X):
     return X
 
 
+def validate_forest_X(estimator, X):
+    """Trees have no fitted branch for missing or infinite features."""
+    values = validate_predict_X(estimator, X)
+    check_finite_X(values)
+    return values
+
+
+def check_design(X) -> np.ndarray:
+    """A regression's covariates as a 2-D float64 array of finite values."""
+    X = as_array(X, "X", np.float64)
+    if X.ndim != 2:
+        raise ValueError(f"X must be 2-D; got shape {X.shape}")
+    check_finite_X(X)
+    return X
+
+
+def check_prediction_times(times) -> np.ndarray:
+    query = as_array(times, "Prediction times", np.float64)
+    if np.isnan(query).any():
+        raise ValueError("Prediction times must not contain NaN")
+    return query
+
+
+def prediction_indices(grid, times):
+    """Last jump at or before each query, or -1 before the first jump."""
+    return np.searchsorted(grid, check_prediction_times(times), side="right") - 1
+
+
+def time_projection(grid, times):
+    """A function that takes ``(..., len(grid))`` step values to ``times``
+    (right-continuous, 0 before the first grid time)."""
+    idx = prediction_indices(grid, times)
+    take = np.clip(idx, 0, None)
+    before = idx < 0
+    before_any = bool(before.any())
+
+    def project(arr):
+        out = arr[..., take]
+        if before_any:
+            out[..., before] = 0.0
+        return out
+
+    return project
+
+
+def _scalar_code(value, name):
+    """Convert a scalar code without introducing a common floating dtype."""
+    _require_real(value, name)
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value != np.floor(value):
+            raise ValueError(f"{name} must be a finite integer")
+    elif not isinstance(value, (numbers.Integral, np.bool_)):
+        raise ValueError(f"{name} must be a finite integer")
+    code = int(value)
+    if not -(2**63) <= code < 2**63:
+        raise ValueError(f"{name} must fit in a 64-bit signed integer")
+    return code
+
+
 def check_time(time) -> np.ndarray:
     """Return ``time`` as a 1-D float64 array of finite, non-negative values."""
-    time = np.asarray(time, dtype=np.float64)
+    time = as_array(time, "time", np.float64)
     if time.ndim != 1:
         raise ValueError(f"time must be 1-D; got ndim={time.ndim}")
     if not np.all(np.isfinite(time)):
@@ -105,7 +247,8 @@ def check_event_codes(event, cencode: int = 0) -> np.ndarray:
     choose a negative one. An object array of numbers (from ``df.to_numpy()``
     on a frame of mixed types) is checked element by element, the same way.
     """
-    event_raw = np.asarray(event)
+    cencode = _scalar_code(cencode, "cencode")
+    event_raw = as_array(event, "event")
     if event_raw.ndim != 1:
         raise ValueError(f"event must be 1-D; got ndim={event_raw.ndim}")
     if event_raw.dtype.kind == "f" and isinstance(event, (list, tuple)):
@@ -168,6 +311,17 @@ def _object_codes(event_raw: np.ndarray) -> np.ndarray:
     return np.array(out, dtype=np.int64)
 
 
+def integer_list_codes(event):
+    """int64 codes of a list or tuple of integers and bools, each read on its own;
+    ``None`` for anything else. NumPy would give a list of different integer
+    types (``[np.uint64(1), 2]``) a float dtype and round large codes."""
+    if not isinstance(event, (list, tuple)) or not event:
+        return None
+    if not all(isinstance(v, (numbers.Integral, np.bool_)) for v in event):
+        return None
+    return _object_codes(as_array(event, "event", object))
+
+
 def check_int64_range(event_raw: np.ndarray) -> None:
     """Raise unless every code of an integer, bool or (finite) float array fits int64.
 
@@ -213,9 +367,11 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     accepts ``cencode`` recodes the events and the cause together through this
     function.
     """
+    cause = _scalar_code(cause, "cause")
+    cencode = _scalar_code(cencode, "cencode")
     if cause == cencode:
         raise ValueError(f"cause ({cause}) and cencode ({cencode}) must differ")
-    event = np.asarray(event)
+    event = np.asarray(event, dtype=np.int64)
     if cencode == 0:
         return event, cause
     # A negative cencode would make the recoded 0 negative, which the internal
@@ -226,20 +382,68 @@ def recode_censoring(event: np.ndarray, cause: int, cencode: int) -> tuple[np.nd
     else:
         used = np.union1d(event, [cause, cencode])
         zero_to = int(np.setdiff1d(np.arange(1, used.size + 2), used)[0])
-    swapped = np.where(event == cencode, 0, np.where(event == 0, zero_to, event))
+    # Keep int64 labels distinct even if the caller supplied an unsigned
+    # scalar or a whole-number float. Always mask against the original codes.
+    swapped = event.copy()
+    swapped[event == cencode] = 0
+    swapped[event == 0] = zero_to
     return swapped, zero_to if cause == 0 else cause
 
 
-def check_cause(cause) -> None:
-    """Raise unless ``cause`` is a positive event code: 0 is censoring. For the
-    functions that read event codes with 0 as censoring (no ``cencode``)."""
-    if cause < 1:
+def check_cause(cause) -> int:
+    """``cause`` as a Python int; it must be a positive event code, since 0 is
+    censoring. For the functions without ``cencode``. A float cause would
+    compare with the codes as floats and match 2**53 + 1 for 2**53."""
+    code = _scalar_code(cause, "cause")
+    if code < 1:
         raise ValueError(f"cause must be a positive event code (0 = censored); got {cause}")
+    return code
+
+
+def cause_code(value, n_causes: int, name: str = "cause") -> int:
+    """``value`` as a Python int in ``[1, n_causes]``. Codes of different NumPy
+    integer types would otherwise promote to float when combined in one array."""
+    _require_real(value, name)
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer event code; got {value!r}")
+    code = int(value)
+    if not 1 <= code <= n_causes:
+        raise ValueError(f"{name}={code} out of range [1, {n_causes}]")
+    return code
+
+
+def check_cause_weights(value, n_causes: int) -> np.ndarray:
+    """Per-cause split weights: finite, non-negative, and not all zero."""
+    weights = as_array(value, "cause_weights", np.float64)
+    if weights.ndim != 1 or len(weights) != n_causes:
+        raise ValueError(
+            f"cause_weights must be a 1-D vector of length n_causes={n_causes}; "
+            f"got shape {weights.shape}"
+        )
+    if not np.isfinite(weights).all():
+        raise ValueError("cause_weights must be finite")
+    if (weights < 0).any():
+        raise ValueError("cause_weights must be non-negative")
+    if not (weights > 0).any():
+        raise ValueError("cause_weights must have at least one positive weight")
+    return weights
+
+
+def check_tau(tau) -> float | None:
+    """A truncation time: None, or a number that is not NaN and not negative."""
+    if tau is None:
+        return None
+    _require_real(tau, "tau")
+    if isinstance(tau, (bool, np.bool_)) or not isinstance(tau, numbers.Real):
+        raise ValueError(f"tau must be a number or None; got {tau!r}")
+    tau = float(tau)
+    if math.isnan(tau) or tau < 0:
+        raise ValueError(f"tau must be a non-negative time; got {tau}")
+    return tau
 
 
 def check_finite_X(X: np.ndarray) -> None:
-    """Raise unless every covariate value is finite; every ``fit`` that takes
-    ``X`` calls this (``predict`` keeps NaN rows, which give NaN)."""
+    """Require finite features for all training and all forest predictions."""
     if not np.all(np.isfinite(X)):
         raise ValueError("X contains non-finite values (NaN or inf)")
 
@@ -265,7 +469,7 @@ def check_inputs(X, time, event):
     event : ndarray, int64, shape (n_samples,)
     n_causes : int
     """
-    X = np.asarray(X, dtype=np.float64)
+    X = as_array(X, "X", np.float64)
     time, event = check_time_event(time, event)
 
     if X.ndim != 2:
@@ -284,11 +488,11 @@ def check_inputs(X, time, event):
     if not causes_present:
         raise ValueError("event must contain at least one event (> 0)")
     n_causes = max(causes_present)
-    expected = set(range(1, n_causes + 1))
-    if causes_present != expected:
+    # The distinct positive integers fill 1..max exactly when their count
+    # equals max. A sparse label must not allocate a set of that size.
+    if len(causes_present) != n_causes:
         raise ValueError(
-            "event codes must be contiguous from 1 to n_causes; "
-            f"got causes {sorted(causes_present)}, expected {sorted(expected)}"
+            f"event codes must be contiguous from 1 to n_causes. Got {sorted(causes_present)}"
         )
 
     return X, time, event, n_causes

@@ -9,6 +9,7 @@ from rpy2.robjects.packages import importr
 
 from comprisk import CompetingRiskForest
 from validation.alignment import _rpy2_converter
+from validation.alignment.rfsrc_nodes import installed_protocol
 from validation.datasets import load as load_dataset
 from validation.splits import _SPLITS_DIR
 
@@ -29,9 +30,10 @@ def main():
         min_samples_leaf=1,
         min_samples_split=30,
         max_features="sqrt",
-        bootstrap=True,
+        samptype="swr",
         random_state=1,
         equivalence="rfsrc",
+        rfsrc_rng_version=installed_protocol(),
     ).fit(X[tr], time_all[tr], event_all[tr])
     cr_grid = np.asarray(forest.unique_times_, dtype=np.float64)
 

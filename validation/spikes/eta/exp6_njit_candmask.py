@@ -15,6 +15,8 @@ NOT bit-match numpy MT19937, so this is a perf-only test, not a
 correctness preservation. The split decisions and tree structure differ;
 fit wall is still a fair comparison because the per-node algorithmic
 work is the same shape.
+
+It patches ``find_best_split_hist``, which comprisk 0.12.0 was the last to have.
 """
 
 from __future__ import annotations
@@ -106,7 +108,6 @@ def _make_patched_find_best_split_hist():
         nsplit=0,
         rng=None,
         use_batched=False,
-        skip_nsplit_rng_when_deterministic=False,
     ):
         if not (use_batched and nsplit > 0):
             # Defer to original for any path we don't optimize.
@@ -124,7 +125,6 @@ def _make_patched_find_best_split_hist():
                 nsplit=nsplit,
                 rng=rng,
                 use_batched=use_batched,
-                skip_nsplit_rng_when_deterministic=skip_nsplit_rng_when_deterministic,
             )
 
         # Fast batched-with-nsplit path.

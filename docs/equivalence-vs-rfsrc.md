@@ -28,7 +28,7 @@ the academic-defensibility narrative of the library.
   order, tiebreak in split-winner selection). None of it is
   algorithmic divergence.
 - **Reproducible production-config alignment (Tier 1+)**: setting
-  `CompetingRiskForest(rng_mode="rfsrc_aligned")` and supplying
+  `CompetingRiskForest(equivalence="rfsrc")` and supplying
   `bootstrap="by.user"` with a matched in-bag matrix to rfSRC collapses
   the cross-library `p95 |ΔCIF|` from ~0.057 to ~0.005 on hd (the
   Z-cell numerical floor). This empirically validates the
@@ -46,22 +46,43 @@ output?
 
 **Yes on 2 of 4 gate datasets at full deterministic config**
 (`samptype="swor", sampsize=1.0`, `max_features=p`, `nsplit=0`,
-`n_estimators=1`, `split_ntime=None`, rfSRC `ntime=0`):
+`n_estimators=1`, `split_ntime=None`, rfSRC `ntime=0`; seeds 0 to 9;
+`tiebreak_diagnostic --configs G_strict_alignment`, R 4.5.2):
 
-| dataset    | `cross_p95_cif` at G cell | note |
-|------------|---------------------------|------|
-| pbc        | **0.0000**                | bit-identical |
-| hd         | **0.0000**                | bit-identical |
-| follic     | 0.0366                    | small-n tiebreak residual (~4pp) |
-| synthetic  | 0.5635                    | **stopping-rule semantic mismatch** (see below); not a kernel gap |
+| dataset    | 0.12.0 vs rfSRC 3.6.2 | this release vs rfSRC 3.6.2 | this release vs rfSRC 3.10.0 | note |
+|------------|------------|------------|------------|------|
+| pbc        | **0.0000** | **0.0000** | **0.0000** | bit-identical in 0.12.0; now 1,206 values differ in the last bits (see below) |
+| hd         | **0.0000** | **0.0000** | **0.0000** | bit-identical |
+| follic     | 0.0250     | 0.0250     | 0.0250     | small-n tiebreak residual |
+| synthetic  | 0.5635     | 0.5630     | 0.5630     | **stopping-rule semantic mismatch** (see below); not a kernel gap |
 
-On pbc and hd this proves the underlying log-rank computation, split
-selection given identical candidates, tree construction given
-identical data, and leaf-level Aalen–Johansen CIF estimation are
-mathematically equivalent. The default-config gap cannot be a kernel
+Each cell is `cross_p95_cif` at the G cell. randomForestSRC 3.10.0 ran
+with its default seed protocol. An earlier version of this table gave
+0.0366 for follic; that value came from crforest 0.1.0 and was not
+re-measured until now.
+
+From the release after 0.12.0, a cumulative incidence is exactly 1 when
+the counts show that one cause removed every subject at risk. At this cell
+on pbc, this changes 1,206 of 111,760 values, from 1 plus or minus at most
+2 units in the last place to exactly 1. On hd, no value changes.
+
+From the same release, when two split candidates have exactly the same
+log-rank statistic, every mode outside `equivalence="rfsrc"` keeps the one
+tried first, and a node whose best statistic is exactly zero is a leaf. At this cell this changes no
+prediction on pbc or hd. On follic and synthetic it changes the tree of
+one seed out of ten, and in both that tree moves closer to
+randomForestSRC 3.6.2: the mean |ΔCIF| of that seed falls from 0.0085 to
+0.0010 on follic and from 0.137 to 0.135 on synthetic. `cross_p95_cif`
+stays 0.0250 on follic and goes from 0.5635 to 0.5630 on synthetic.
+
+On hd, and on pbc for 0.12.0, this shows that the underlying log-rank
+computation, split selection given identical candidates, tree
+construction given identical data, and leaf-level Aalen–Johansen CIF
+estimation are mathematically equivalent. The current pbc difference is
+the exact 1 described above, which does not change the trees. The default-config gap cannot be a kernel
 bug on these datasets.
 
-Follic's 0.037 is a small-n split-tiebreak residual (single-tree,
+Follic's 0.0250 is a small-n split-tiebreak residual (single-tree,
 only 433 training samples, many near-tied log-rank statistics whose
 tiebreak rule differs marginally between libs).
 
@@ -187,9 +208,9 @@ set**. Evidence flow (measure → localize → intervene):
   candidate splits per node vs O(256 · p) for the histogram mode,
   so it is substantially slower at production n. The histogram
   mode was adopted for the 24× → 9× fit-time reduction in the ε
-  sprint. Users who need exact algorithmic parity with rfSRC on
-  continuous-feature datasets can select ``mode="reference"``
-  with the cost-performance trade-off documented in the PRD.
+  sprint. To match rfSRC on continuous features, use
+  ``equivalence="rfsrc"``, which tries every distinct value (see
+  "node-by-node agreement" below).
 
 This localization refines two earlier conjectures in this document
 that turned out to be incorrect or over-stated:
@@ -226,7 +247,8 @@ Reproduce:
 uv run --extra maintainer python -m validation.alignment.tiebreak_diagnostic \
     --dataset hd --seeds 10 --configs G_strict_alignment
 
-# Root-divergence localization (same-partition alignment) on synthetic:
+# Root-divergence localization (same-partition alignment) on synthetic
+# (this and the cascade walk need comprisk 0.12.0, which wrote traces):
 uv run --extra maintainer python -m validation.alignment.rank_flip_diagnostic \
     --dataset synthetic --seed 1
 
@@ -243,9 +265,95 @@ Sources: [`validation/alignment/tiebreak_diagnostic.py`](https://github.com/sunn
 [`validation/alignment/cascade_diagnostic.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/cascade_diagnostic.py),
 [`validation/alignment/grid_mismatch_falsification.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/alignment/grid_mismatch_falsification.py).
 
+### Tier 1, `equivalence="rfsrc"`: node-by-node agreement
+
+With `equivalence="rfsrc"`, matching randomForestSRC comes first. The
+forest then chooses each split by randomForestSRC's own rules, not by the
+exact rule of the other modes:
+
+- features are not binned: every distinct value is a possible cut, and
+  `n_bins` is ignored. A row goes left when its value is at most the
+  training value at the cut, also when the row is new;
+- each cut scores `|num| / sqrt(var)` in floating point, summed over causes
+  with the cause weights. Every cause has weight 1 unless `cause` or
+  `cause_weights` is given, for both split rules, as with randomForestSRC's
+  `cause`. Given weights are divided by their sum first, so only their
+  ratios matter;
+- features are drawn and tried one at a time; within a feature, cuts are
+  tried in increasing order; a later cut or feature replaces the best only
+  when its statistic is larger by more than `1e-9`, so the first of two
+  equal candidates wins;
+- a node with only censored rows, or with one event type and one time, is
+  a leaf and draws no features;
+- any other node splits on its best valid cut, even when the statistic is
+  zero;
+- per-tree seeds come from `random_state` by randomForestSRC's seed
+  protocol: `rfsrc_rng_version="3.10.0"` (the default, as randomForestSRC
+  3.10.0) or `"3.2.3"` (randomForestSRC before 3.10.0, or 3.10.0 after
+  `rfsrc.RNGversion("3.2.3")`).
+
+`validation/alignment/rfsrc_nodes.py` fits the same data in both libraries
+and walks every tree from the root. Two nodes agree when both are leaves,
+or both split on the same feature and send the same rows left. It also
+compares the cumulative incidence of the held-out rows. Settings:
+randomForestSRC `nodesize=5`, `nodedepth=-1`, `ntime=0`,
+`mtry=ceiling(sqrt(p))`; comprisk `min_samples_split=10`,
+`min_samples_leaf=1`, `max_depth=None`. With subsampling, randomForestSRC
+uses `bootstrap="by.user"` and the forest's `inbag_`. Seeds 1 to 3,
+randomForestSRC 3.6.2, `rfsrc_rng_version="3.2.3"`:
+
+| configuration | trees per seed | pbc | follic | hd | synthetic |
+|---|---|---|---|---|---|
+| one tree, `nsplit=0` | 1 | 0 / 257 | 0 / 601 | 0 / 879 | 0 / 1,173 |
+| one tree, `nsplit=0`, `splitrule="logrank"` | 1 | 0 / 285 | 0 / 611 | 0 / 893 | 0 / 1,221 |
+| five trees, `nsplit=10` | 5 | 0 / 1,297 | 0 / 2,871 | 0 / 4,295 | 0 / 5,453 |
+| five trees, `nsplit=10`, subsampled | 5 | 0 / 805 | 0 / 1,745 | 0 / 2,765 | 0 / 3,513 |
+
+Each cell gives the randomForestSRC nodes that differ over all nodes. The
+cumulative incidence of cause 1 for the held-out rows differs by at most
+4e-16. In
+0.12.0 the same `logrankCR` cells differed at 126, 951 and 481 nodes on
+pbc, 118, 191 and 274 on follic, and 410, 2,976 and 1,306 on hd, and the
+`logrank` trees differed from the root, because 0.12.0 split on cause 1
+only while randomForestSRC weights every cause by 1. Under the preset,
+`cause_weights` is randomForestSRC's `cause` vector; the weights [2, 1],
+[1, 0], [0, 1] and [0.5, 3] also agree at every node on all four datasets
+(seeds 1 and 2, both split rules, randomForestSRC 3.6.2). On pbc and hd so
+do [2e-150, 1e-150] and [2e200, 1e200] (`--weights`, 3.6.2 and 3.10.0). The features of `synthetic` have 1,000 distinct
+values. 0.12.0 binned them to 256 bins, and every tree differed from the root.
+
+randomForestSRC 3.10.0 with `rfsrc.RNGversion("3.2.3")` grows the same
+trees as 3.6.2, and every cell above is the same. With its default
+protocol and comprisk's default `rfsrc_rng_version="3.10.0"`, every node
+also agrees:
+
+| configuration | trees per seed | pbc | follic | hd | synthetic |
+|---|---|---|---|---|---|
+| one tree, `nsplit=0` | 1 | 0 / 245 | 0 / 573 | 0 / 847 | 0 / 1,125 |
+| one tree, `nsplit=0`, `splitrule="logrank"` | 1 | 0 / 275 | 0 / 617 | 0 / 871 | 0 / 1,237 |
+| five trees, `nsplit=10` | 5 | 0 / 1,273 | 0 / 2,997 | 0 / 4,305 | 0 / 5,487 |
+| five trees, `nsplit=10`, subsampled | 5 | 0 / 779 | 0 / 1,841 | 0 / 2,779 | 0 / 3,483 |
+
+0.12.0 has only the earlier protocol. On pbc, follic and hd it differs from
+this run at 17,388 of the 17,402 nodes.
+
+Three limits:
+
+- For a node with a single event type and no censored row, randomForestSRC
+  also makes a leaf when the variance of its times is at most about 1e-9.
+  comprisk makes a leaf only when the times are equal, so its trees do not
+  depend on the unit of time.
+- When the weights leave only causes with a tiny weight in a node, every
+  cut is scored directly. That is correct, but slow in a large node.
+- A cut replaces the best one so far when its statistic is larger by more
+  than 1e-9. When two statistics differ by 1e-9 up to rounding error, the
+  last bits of the statistic decide, and the two libraries can choose
+  different cuts. In 1,500 one-split problems made to hit this, 1,097
+  choices agreed.
+
 ### Tier 3 — production statistical equivalence
 
-At production config (`bootstrap=True`, `max_features="sqrt"`,
+At production config (bootstrap resampling, `samptype="swr"`, `max_features="sqrt"`,
 `nsplit=10`, `n_estimators=500`), is the cross-library agreement at
 least as tight as each library's own seed-to-seed variance?
 
@@ -435,8 +543,8 @@ dominate.
 - **If you need near-bit-identity to rfSRC at production config**:
   pass `equivalence="rfsrc"` to `CompetingRiskForest` and pair with
   rfSRC `bootstrap="by.user"` using `forest.inbag_` as the inbag
-  matrix. The preset flips the underlying flags (`rng_mode="rfsrc_aligned"`,
-  `split_ntime=None`) and exposes `forest.inbag_` (n × ntree int32),
+  matrix. The preset uses rfSRC's random numbers and split rules, sets
+  `split_ntime=None`, and exposes `forest.inbag_` (n × ntree int32),
   so the recipe is just:
 
   ```python
@@ -454,6 +562,10 @@ dominate.
       nsplit = 10, ntime = 0, seed = -42
   )
   ```
+
+  With randomForestSRC before 3.10.0, or after `rfsrc.RNGversion("3.2.3")`,
+  also pass `rfsrc_rng_version="3.2.3"`, so both libraries seed the trees
+  the same way.
 
   This collapses the cross-lib `p95 |ΔCIF|` to the Z-cell numerical
   floor (~0.005-0.03 depending on dataset-specific numerical
@@ -519,6 +631,13 @@ evidence — each one independent, none relying on elimination:
   same algorithm.**
 
 ##### Why the cross-lib VIMP Spearman against rfSRC default is moderate
+
+  > These figures were first published with crforest 0.1.0. They use the
+  > Harrell-type C-index that importance used before the change to Uno IPCW
+  > described below. In the
+  > [node-by-node comparison](#tier-1-equivalencerfsrc-node-by-node-agreement)
+  > with this release, every tree of `equivalence="rfsrc"` is identical, so
+  > the second mechanism in the table no longer applies there.
 
   Numerical comparison of comprisk VIMP rankings against rfSRC's default
   `vimp(importance="permute")` at ntree=100, paired bootstrap, on hd
@@ -743,6 +862,70 @@ All produce markdown reports under `validation/reports/` (gitignored
 by convention, regenerate locally). Numbers in this document come
 from `2026-04-24` runs on `Apple M4 / 10 physical cores / 16 GB RAM /
 R 4.5.2 / randomForestSRC 3.6.2`.
+
+## Rounding bounds of the split rule
+
+Outside `equivalence="rfsrc"`, a search compares two candidates in
+floating point only when the comparison cannot be changed by rounding;
+otherwise it recomputes both statistics exactly from the integer counts
+(`comprisk._split_decision`). This section derives the interval
+`[lo, hi]` that `stat_bounds` returns and shows that it holds the exact
+statistic.
+
+**Model.** Every floating-point operation returns
+`fl(a op b) = (a op b)(1 + δ)` with `|δ| ≤ u = 2⁻⁵³`, and
+`γ_k = k·u / (1 − k·u)` (Higham, *Accuracy and Stability of Numerical
+Algorithms*, 2nd ed., §2.2 and §3.1). Counts of rows and events, and the
+at-risk numbers built from them by adding and subtracting counts, are
+integers below 2⁵³ and therefore exact. The code writes `eps = 2u`.
+
+**Numerator.** `N = Σ_t (dl_t − e_t)` with `e_t = d_t·AL_t / A_t`: one
+term per time, per cause where the rule sums over causes. Write `n` for
+the number of terms. The computed `ẽ_t` has two roundings, so
+`|ẽ_t − e_t| ≤ γ_2·e_t`, and the subtraction adds one more, so each
+computed term differs from its exact value by at most `γ_3·(dl_t + e_t)`.
+Summing `n` terms in any order adds at most `γ_{n−1}` times the sum of
+their absolute values (Higham, (4.4)). Together,
+`|Ñ − N| ≤ γ_{n+2}·M` with `M = Σ_t (dl_t + e_t)`; `stat_bounds` receives
+`M` as `magnitude`, and the computed `M̃` is at least `M(1 − γ_{n+2})`.
+
+The rest assumes `(n + 16)·u ≤ 0.01`, which holds for fewer than 10¹³
+terms. Then `γ_{n+2} ≤ 1.02(n + 2)u` and `M̃ ≥ 0.98·M`. The code uses
+`err = (n + 16)·eps·M̃ = 2(n + 16)·u·M̃ ≥ 1.96(n + 16)·u·M`, which is
+larger than the bound `1.02(n + 2)·u·M` by at least `0.9(n + 30)·u·M`.
+So `|N|` lies in `[|Ñ| − err, |Ñ| + err]`, and `|Ñ| > err` proves
+`N ≠ 0`.
+
+**Variance.** Each term `d·AL·(A − AL)·(A − d) / (A²·(A − 1))` has
+non-negative integer factors and six roundings, and every term is
+non-negative. A weight on a cause adds at most two more, one for its
+square and one for the product. So the computed sum satisfies
+`Ṽ = V(1 + θ)` with `|θ| ≤ γ_{n+7}`, a relative bound, since there is no
+cancellation. Then `V = Ṽ(1 + ρ)` with
+`|ρ| ≤ γ_{n+7} / (1 − γ_{n+7}) ≤ 1.03(n + 7)·u`, and
+`rel = (n + 16)·eps = 2(n + 16)·u` is larger by at least
+`0.9(n + 25)·u`.
+
+**Statistic.** The exact statistic is `N² / V` with
+`|N| ∈ [low, high]` and `V ∈ [Ṽ(1 − rel), Ṽ(1 + rel)]`, so it lies in
+`[low² / (Ṽ(1 + rel)), high² / (Ṽ(1 − rel))]`, which is what
+`stat_bounds` computes. The computation of `err`, `low`, `high`, `lo` and
+`hi` adds at most eight more roundings, a relative error of about `8u`.
+The spare parts of `err` and `rel` absorb it. Since
+`|N| ≤ M`, `high ≤ |N| + 2·err ≤ 1.05·M`, so the spare part of `err` is
+at least `0.8(n + 30)·u·high ≥ 24·u·high`, and that of `rel` is at least
+`22u`. A weighted sum over causes (`_weighted_log_rank`) scales the
+weights by a power of two, which is exact, multiplies each cause's
+numerator by its weight and its variance by the square of the weight, and
+counts the sum over causes in `n`.
+
+**Use.** `select` keeps every candidate whose `hi` reaches the largest
+`lo` among the candidates whose numerator is certainly not zero. When one
+candidate is left and its numerator is certainly not zero, it wins without
+exact arithmetic. Otherwise each remaining candidate's statistic is
+recomputed as an exact fraction from the integer counts; the largest
+wins, an exact tie keeps the candidate tried first, and a zero numerator
+never splits.
 
 ## Glossary
 
