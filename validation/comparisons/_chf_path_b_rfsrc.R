@@ -1,6 +1,6 @@
-# Single-seed rfSRC fit at n=75k for the n75k_path_b harness.
+# Single-seed rfSRC fit on the CHF cohort for the chf_path_b harness.
 #
-# CLI: Rscript _n75k_path_b_rfsrc.R <seed> <rf.cores>
+# CLI: Rscript _chf_path_b_rfsrc.R <seed> <rf.cores>
 #   <seed>     integer (-s seeds rfSRC's RNG; we pass the same seed comprisk uses)
 #   <rf.cores> integer; 1 = OMP-off (R-on-macOS default), $(nproc) = OMP-on
 #
@@ -15,7 +15,7 @@ suppressPackageStartupMessages({
 })
 
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) != 2L) stop("usage: _n75k_path_b_rfsrc.R <seed> <rf.cores>")
+if (length(args) != 2L) stop("usage: _chf_path_b_rfsrc.R <seed> <rf.cores>")
 seed     <- as.integer(args[[1]])
 rf_cores <- as.integer(args[[2]])
 options(rf.cores = rf_cores)
@@ -46,7 +46,7 @@ c2 <- 1 - tail(pred$err.rate[, "event.2"], 1)
 # concordance_index_cr the README's existing 0.8642/0.8643 used (Wolbers
 # cause-specific), not rfSRC's native err.rate (Ishwaran integrated
 # mortality). Two metrics differ by ~0.01-0.02 on this cohort.
-risk_path <- sprintf("/tmp/rfsrc_n75k_seed%d_cores%d_risk.parquet", seed, rf_cores)
+risk_path <- sprintf("/tmp/rfsrc_chf_seed%d_cores%d_risk.parquet", seed, rf_cores)
 arrow::write_parquet(
   data.frame(test_idx = test_idx - 1L,
              risk1 = pred$predicted[, 1],

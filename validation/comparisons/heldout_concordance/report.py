@@ -8,10 +8,10 @@ import pandas as pd
 
 root = Path.home() / "comprisk-bench-370"
 logs = Path.home() / "crforest-bench/logs"
-old = {"chf": "n75k-rfsrc-only-41963793.parquet", "seer": "seer-path-b-41964815.parquet"}
+old = {"chf": "*-rfsrc-only-41963793.parquet", "seer": "seer-path-b-41964815.parquet"}
 allout = {}
 for cohort, source in old.items():
-    archived = pd.read_parquet(logs / source)
+    archived = pd.read_parquet(next(logs.glob(source)))
     hist = archived[
         (archived.lib == "rfsrc") & (archived.status == "ok") & (archived.rf_cores == 32)
     ]

@@ -1,4 +1,4 @@
-"""Paired rfSRC (OMP-off + OMP-on) vs comprisk at real CHF n=75k.
+"""Paired rfSRC (OMP-off + OMP-on) vs comprisk at real CHF training set.
 
 Cited by the README "vs rfSRC" table to give R-on-macOS users (where
 rfSRC's OpenMP requires rebuilding R) a quantified single-thread number,
@@ -11,9 +11,9 @@ validation/spikes/kappa/exp1_chf_smoke.py once to stage it).
 
 Run on the bench host (Linux):
   PYTHONUNBUFFERED=1 ~/.local/bin/uv run --extra dev \\
-    python -u validation/comparisons/n75k_path_b.py --seeds 42,43,44
+    python -u validation/comparisons/chf_path_b.py --seeds 42,43,44
 
-Output: /tmp/n75k_path_b.parquet + .fingerprint.json.
+Output: /tmp/chf_path_b.parquet + .fingerprint.json.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import pandas as pd
 
 THIS = Path(__file__).resolve()
 HERE = THIS.parent
-RFSRC_R = HERE / "_n75k_path_b_rfsrc.R"
+RFSRC_R = HERE / "_chf_path_b_rfsrc.R"
 
 CHF_PATH = Path("/tmp/chf_2012_clean.parquet")
 TRAIN_IDX = Path("/tmp/chf_2012_train_idx.txt")
@@ -52,7 +52,7 @@ def _emit(row: dict) -> None:
 
 
 def child_comprisk(seed: int, n_jobs: int) -> None:
-    """Single comprisk fit at n=75k. Holdout C-index + wall reported."""
+    """Single comprisk fit on the CHF cohort. Holdout C-index + wall reported."""
     import numpy as np
     import pandas as pd
 
@@ -170,7 +170,7 @@ def main() -> None:
         default=14400,
         help="per-cell timeout in s (default 4hr; OMP-off can be slow)",
     )
-    parser.add_argument("--out", default="/tmp/n75k_path_b.parquet")
+    parser.add_argument("--out", default="/tmp/chf_path_b.parquet")
     parser.add_argument(
         "--cells",
         default="rfsrc_off,rfsrc_on,comprisk",

@@ -1,13 +1,13 @@
-"""λ.exp1 — η-style profile of Plan 2 GPU on real CHF p=58.
+"""λ.exp1 — η-style profile of Plan 2 GPU on the real CHF cohort.
 
 Plan 3 pre-flight gate. η.exp1 measured single-tree wall 3.0s with kernel-only
-floor 0.03s = 99% non-kernel overhead, but on synthetic p=8. At real CHF p=58
+floor 0.03s = 99% non-kernel overhead, but on synthetic p=8. At real CHF width
 each split evaluates ~8 candidate features (mtry≈√58), so cand_mask + xb_view
 host loops do ~2.5× more iterations. Question: is host orchestration STILL
-dominant at p=58, or has the kernel slice grown?
+dominant at that width, or has the kernel slice grown?
 
 Two sweeps:
-  A. Real CHF (n=75k train, p=58)   single-tree GPU fit → cProfile
+  A. Real CHF (training set)   single-tree GPU fit → cProfile
   B. Synthetic competing risks p=10 single-tree GPU fit → cProfile (control)
 
 For each: total wall + cProfile top 30 by cumulative + tottime, plus a
@@ -186,7 +186,7 @@ def main() -> None:
     addr = real["addressable_share_of_wall"]
     if addr >= 0.85:
         verdict = "PASS"
-        msg = "η's 99%-non-kernel finding extends to GPU at p=58. Phase A 2-3× ceiling holds."
+        msg = "η's 99%-non-kernel finding extends to GPU on real CHF. Phase A 2-3× ceiling holds."
     elif addr >= 0.65:
         verdict = "MARGINAL"
         msg = "Phase A still pays off but ceiling shaves to maybe 1.5-2× on real CHF."

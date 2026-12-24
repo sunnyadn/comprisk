@@ -95,7 +95,7 @@ def main() -> None:
 
     # --- Side-by-side print ---
     print("\n" + "=" * 70)
-    print(" apples-to-apples: comprisk vs rfSRC on real CHF cohort (n=75k/19k)")
+    print(" apples-to-apples: comprisk vs rfSRC on real CHF cohort")
     print("=" * 70)
     print(f"{'metric':<32}{'comprisk':>14}{'rfSRC':>14}{'Δ (cr − rf)':>14}")
     print("-" * 70)

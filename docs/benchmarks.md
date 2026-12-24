@@ -10,8 +10,8 @@ that any reviewer with the cited cohort access can rerun.
 
 ## vs randomForestSRC, matched-pair across hardware
 
-Real CHF cohort, HF / death competing risks; 75 278 training and 18 820
-held-out patients, 58 features, ntree = 100, leaf = 3, nsplit = 10, seeds 42–44 (mean wall):
+Real CHF cohort, HF / death competing risks; tens of thousands of patients,
+several dozen features, 80% for training and 20% held out, ntree = 100, leaf = 3, nsplit = 10, seeds 42–44 (mean wall):
 
 | Hardware | comprisk (`n_jobs=-1`) | rfSRC OMP-on | Speedup | RSS ratio |
 |---|---|---|---|---|
@@ -21,7 +21,7 @@ held-out patients, 58 features, ntree = 100, leaf = 3, nsplit = 10, seeds 42–4
 
 Discrimination is comparable. Scored with the same estimator (the weighted
 Wolbers C-index, `concordance_index_uno_cr`, comprisk 0.13) on the same
-18 820 held-out patients, for HF, with each library's default risk output (the
+held-out patients, for HF, with each library's default risk output (the
 cumulative incidence integrated over time, for both since comprisk 0.11), the
 C-index is 0.842 for comprisk and 0.842 for rfSRC 3.6.2, the version timed
 here (mean of seeds 42–44, full follow-up; 0.8415 and 0.8422). The paired 95% interval crosses
@@ -30,7 +30,7 @@ zero for two seeds and lies below zero for the third. See
 scales with per-core speed: the i7's high-clock P-cores benefit rfSRC
 most, so the gap is smallest there; on slower-per-core HPC silicon the
 gap widens. Reproducible via
-[`validation/comparisons/n75k_path_b.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/n75k_path_b.py).
+[`validation/comparisons/chf_path_b.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/chf_path_b.py).
 
 R-on-macOS users hit a separate scenario: rfSRC's OpenMP requires
 rebuilding R against Homebrew gcc/clang, which most Mac R installs lack.
@@ -67,7 +67,7 @@ without a depth limit. On the held-out patients above, with 500 trees on both
 sides, comprisk 0.11, the same risk output and the weighted Wolbers C (mean of
 seeds 42–44):
 
-| | CHF (18 820 held out) | SEER (47 612 held out) |
+| | CHF | SEER |
 |---|---:|---:|
 | rfSRC 3.10.0, defaults | 0.843 | 0.835 |
 | comprisk, `max_depth=15` (default) | 0.842 | **0.838** |
@@ -131,9 +131,9 @@ histogram split kernel:
 
 | Workload (default config, ntree = 100) | comprisk CPU wall | rfSRC | sksurv |
 |---|---|---|---|
-| n = 75 278 (real CHF training set, paired on i7) | 5.79 s | 84.75 s | extrapolated ~2.4 hr (`low_memory=True`); `low_memory=False` exceeds 21.5 GB at n = 10k already |
+| real CHF training set, paired on i7 | 5.79 s | 84.75 s | extrapolated ~2.4 hr (`low_memory=True`); `low_memory=False` exceeds 21.5 GB at n = 10k already |
 | n = 190 445 (real SEER training set, paired on HPC) | 7.02 s | 81.56 s | extrapolated ~7 hr (n^2.2 from the n = 50k data point) |
-| n = 1 000 000 (UKB-scale feasibility, on i7) | **63 s** | not measured (rfSRC peak RSS at n = 75 000 already 22.7 GB OMP-on; rfSRC's per-tree storage roughly doubles with n) | not feasible at full output capability |
+| n = 1 000 000 (UKB-scale feasibility, on i7) | **63 s** | not measured (rfSRC peak RSS on the CHF training set already 22.7 GB OMP-on; rfSRC's per-tree storage roughly doubles with n) | not feasible at full output capability |
 
 The n = 1M number reproduces via
 [`validation/spikes/lambda/exp5_paper_scale_bench.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/spikes/lambda/exp5_paper_scale_bench.py).
@@ -156,7 +156,7 @@ proportional to the cohort: n = 100k, ntree = 100 pickles to ~5.0 GB.
 
 | Claim | Script | Cohort access required? |
 |---|---|---|
-| CHF matched-pair (3 hardware rows) | [`validation/comparisons/n75k_path_b.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/n75k_path_b.py) | Yes — see [`validation/spikes/kappa/exp1_chf_smoke.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/spikes/kappa/exp1_chf_smoke.py) for the cohort vendoring step |
+| CHF matched-pair (3 hardware rows) | [`validation/comparisons/chf_path_b.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/chf_path_b.py) | Yes — see [`validation/spikes/kappa/exp1_chf_smoke.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/spikes/kappa/exp1_chf_smoke.py) for the cohort vendoring step |
 | SEER cross-dataset matched-pair | [`validation/comparisons/seer_path_b.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/seer_path_b.py) | Yes — own SEER Research Data agreement; setup in [`validation/comparisons/SEER_README.md`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/SEER_README.md) |
 | Held-out C-index, CHF and SEER (same estimator for both forests) | [`validation/comparisons/heldout_concordance/`](https://github.com/sunnyadn/comprisk/tree/main/validation/comparisons/heldout_concordance) (run order in `REPRODUCE.md`) | Yes — the same cohort access as the two rows above |
 | sksurv comparison (4 n rows) | [`validation/comparisons/sksurv_oom.py`](https://github.com/sunnyadn/comprisk/blob/main/validation/comparisons/sksurv_oom.py) | No — synthetic DGP |

@@ -128,7 +128,7 @@ def main() -> None:
         ("all-left", 1000, 4, 0, 15, 3),  # split_bin>=max → all-left
         ("all-right", 1000, 4, 0, -1, 4),  # split_bin=-1 → all-right (none ≤ -1)
         ("realistic-mid", 5000, 8, 3, 7, 5),
-        ("p=58-style", 3000, 58, 22, 12, 6),  # match real CHF feature width
+        ("p=58-style", 3000, 58, 22, 12, 6),
     ]
 
     all_ok = True

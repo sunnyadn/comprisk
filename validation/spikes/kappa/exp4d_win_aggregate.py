@@ -111,7 +111,7 @@ def main() -> None:
     # --- Aggregate ---
     print("\n" + "=" * 100)
     print(" Canonical bench: same-machine win i7-14700K (28 thread, 24 GB WSL, RTX 5070 Ti)")
-    print(" 5 seeds × 100 trees × 75k train / 19k test (real CHF cohort)")
+    print(" 5 seeds × 100 trees × real CHF cohort")
     print("=" * 100)
     agg = (
         df_all.groupby(["method", "device", "scalar"])

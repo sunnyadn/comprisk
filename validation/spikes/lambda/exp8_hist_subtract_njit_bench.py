@@ -1,7 +1,7 @@
 """λ.exp8 — njit hist-subtract vs from-scratch micro-benchmark.
 
 exp7 validated bit-equivalence in pure numpy. This spike measures the
-actual njit speedup on real-shape histograms (real CHF: p=58, n_bins=32,
+actual njit speedup on real-shape histograms (p=58, n_bins=32,
 n_causes=2, n_time_bins=50, varying n_node from 100 to 50_000).
 
 Compares:
@@ -105,7 +105,7 @@ def main() -> None:
     _ = hist_subtract_njit(eh, nat, eh_l, nat_l)
     print("[warmup] done", flush=True)
 
-    # n_node sweep — what we'd see across tree levels for real CHF (n=75k, depth ~15).
+    # n_node sweep — what we'd see across tree levels for real CHF (depth ~15).
     n_nodes = [100, 1_000, 5_000, 10_000, 25_000, 50_000]
     n_left_fracs = [0.5, 0.2, 0.5, 0.1, 0.5, 0.5]  # vary balance
 

@@ -2,7 +2,7 @@
 #
 # Runs 5 rfsrc fits one at a time with rf.cores=10 (full bandwidth). Earlier
 # parallel mclapply variant was abandoned after it OOM'd the Mac (5 workers
-# each holding the 75k training df + a 100-tree forest peaked > available
+# each holding the CHF training df + a 100-tree forest peaked > available
 # RAM). Serial keeps memory bounded to a single fit's footprint at a time.
 # Wall-time: ~5 × 220s ≈ 18-20 min total. Dumps per-seed risk vectors so
 # Python can re-score with identical metrics.

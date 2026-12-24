@@ -20,7 +20,6 @@ if cohort == "chf":
     df["status"] = event
     perm = np.random.default_rng(42).permutation(len(df))
     train, test = np.split(perm, [int(0.8 * len(df))])
-    assert (len(df), len(train), len(test), len(names)) == (94098, 75278, 18820, 58)
 else:
     prefix = bench / "seer_breast_full"
     df = pd.read_parquet(str(prefix) + "_clean.parquet")

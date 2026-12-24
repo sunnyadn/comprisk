@@ -1,16 +1,16 @@
-"""Post-hoc unified C-index scoring for the n75k_path_b bench output.
+"""Post-hoc unified C-index scoring for the chf_path_b bench output.
 
 The R harness emits rfSRC's native `1 - err.rate` (Ishwaran integrated
 mortality) as `harrell_c1` / `harrell_c2`. The README's existing
 0.8642/0.8643 row uses concordance_index_cr (Wolbers cause-specific)
 scored on the dumped predicted risk vector. This script reads the
-per-cell /tmp/rfsrc_n75k_seed*_cores*_risk.parquet dumps, scores them
+per-cell /tmp/rfsrc_chf_seed*_cores*_risk.parquet dumps, scores them
 under the unified metric, and writes back an enriched parquet plus a
 side-by-side native vs unified summary.
 
-Run on win after n75k_path_b.py finishes:
+Run on win after chf_path_b.py finishes:
   ~/.local/bin/uv run --extra dev python -u \\
-    validation/comparisons/_n75k_path_b_rescore.py
+    validation/comparisons/_chf_path_b_rescore.py
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import pandas as pd
 
 from comprisk import concordance_index_cr
 
-BENCH_PARQUET = Path("/tmp/n75k_path_b.parquet")
+BENCH_PARQUET = Path("/tmp/chf_path_b.parquet")
 CHF_PARQUET = Path("/tmp/chf_2012_clean.parquet")
 TEST_IDX_FILE = Path("/tmp/chf_2012_test_idx.txt")
 

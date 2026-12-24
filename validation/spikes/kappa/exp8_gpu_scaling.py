@@ -4,12 +4,12 @@ Goal: find the (ntree, n) where cuda backend stops being slower than cpu
 backend on this canonical machine (i7-14700K 28-thread + RTX 5070 Ti).
 
 Background: κ.exp4d showed cuda 25.57s vs cpu 22.54s at real CHF
-n=75k × 100 trees — GPU loses. iota.exp5 showed cuda 16.6s vs cpu
+CHF cohort × 100 trees — GPU loses. iota.exp5 showed cuda 16.6s vs cpu
 87.7s at synthetic n=100k × 100 trees — GPU wins by 5.29×.
 The gap between these two is what we're mapping out.
 
 Two sweeps:
-  A. Real CHF (n=75k, p=58) × ntree ∈ {100, 200, 500} × {cpu, cuda} × 2 seeds
+  A. Real CHF × ntree ∈ {100, 200, 500} × {cpu, cuda} × 2 seeds
   B. Synthetic competing-risks (p=10) × n ∈ {100k, 250k} × ntree=100
                                        × {cpu, cuda} × 2 seeds
 

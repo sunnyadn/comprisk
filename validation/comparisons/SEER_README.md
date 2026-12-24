@@ -1,7 +1,7 @@
 # SEER breast cancer matched-pair benchmark
 
 Cross-dataset external-validity benchmark for comprisk. Mirrors the CHF
-matched-pair (`n75k_path_b.py`) but on an oncology cohort with cancer-specific
+matched-pair (`chf_path_b.py`) but on an oncology cohort with cancer-specific
 vs other-cause mortality as the competing risks.
 
 ## Reproducibility status
@@ -70,8 +70,8 @@ script).
 # Vendoring + staging in one step (writes /tmp/seer_breast_*.parquet + idx)
 python validation/gen_seer_breast.py
 
-# Memory-constrained box: subsample to 75k for rfSRC tractability
-python validation/gen_seer_breast.py --subsample 75000
+# Memory-constrained box: subsample to 50k for rfSRC tractability
+python validation/gen_seer_breast.py --subsample 50000
 ```
 
 Cohort filter chain:
@@ -108,7 +108,7 @@ Real EHR-shaped data, breast cancer cohort. Run on HPC fc7
 Speedup: **11.6×** wall, **6.25×** memory; comprisk also wins on accuracy
 (+0.020 C₁, +0.028 C₂).
 
-Cross-dataset comparison with the CHF matched-pair: CHF (n=75k, p=58)
+Cross-dataset comparison with the CHF matched-pair: CHF (several dozen features)
 hits **19.8×**, SEER (n=238k, p=17) hits **11.6×**. The gap shrinks at
 lower p because rfSRC's per-split full-scan cost scales with feature
 count — this is the same mechanism that explains why synthetic-Gaussian
@@ -117,10 +117,9 @@ benchmarks at p=30 produce inflated 200× ratios that don't generalize.
 ## Known environmental constraints
 
 **WSL2 / 23 GB visible RAM:** rfSRC OOMs at full SEER cohort scale
-(needs ~55 GB at n=238k). Use `--subsample 75000` for the matched-pair;
+(needs ~55 GB at n=238k). Use `--subsample 50000` for the matched-pair;
 comprisk itself runs cleanly at full N (~9 s, 8.7 GB RSS) and reports
-the same C-index numbers — that pair (full-N comprisk + 75k matched) is
-itself a reportable headline.
+the same C-index numbers.
 
 **HPC clusters without C++20 compilers:** the R `arrow` package will
 fail to build from source. Patch `_seer_path_b_rfsrc.R` to read CSV

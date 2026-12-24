@@ -2,7 +2,7 @@
 
 Two-axis scan that gives a JSS-style tool paper its headline scaling table:
 
-  n axis  (p=58 fixed, match real CHF feature width):
+  n axis  (p=58 fixed):
       n ∈ {100k, 250k, 500k, 1M}
 
   p axis  (n=250k fixed, conservative on GPU memory):
@@ -12,7 +12,7 @@ Both axes × {cpu, cuda} × 2 seeds. CUDA failures (OOM, kernel cap) skip
 gracefully so a partial cell still ships. Synthetic 2-cause Weibull
 DGP, ntree=100, mtry=ceil(sqrt(p)), nsplit=10.
 
-rfSRC comparison: skipped here (peak RSS at n=75k 100trees = 14.7 GB
+rfSRC comparison: skipped here (peak RSS on CHF, 100 trees = 14.7 GB
 on win; extrapolated n=500k = ~98 GB exceeds WSL 24 GB cap and 64 GB
 host budget. rfSRC at scale is a "OOM" data point, not a wall number.)
 

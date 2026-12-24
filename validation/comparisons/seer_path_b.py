@@ -1,6 +1,6 @@
 """Paired rfSRC OMP-on vs comprisk matched-pair on SEER breast cancer.
 
-Mirrors the n75k_path_b harness structure for cross-dataset comparison.
+Mirrors the chf_path_b harness structure for cross-dataset comparison.
 Reads the staged SEER cohort at /tmp/seer_breast_*.parquet (run
 validation/gen_seer_breast.py once to vendor it).
 
@@ -13,7 +13,7 @@ Run on a Linux box with rfSRC + comprisk installed:
     --seeds 42,43,44 --cells rfsrc_on,comprisk
 
 For memory-constrained boxes (rfSRC at full n=238k needs ~55GB), regenerate
-the cohort with `gen_seer_breast.py --subsample 75000` first.
+the cohort with `gen_seer_breast.py --subsample 50000` first.
 
 Output: /tmp/seer_path_b.parquet + .fingerprint.json.
 """

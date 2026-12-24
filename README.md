@@ -127,7 +127,7 @@ Matched-pair, real EHR data (full tables + methodology in [docs/benchmarks.md](d
 
 | Cohort | n × p | comprisk | rfSRC (OMP-on) | Speedup |
 |---|---|---|---|---|
-| CHF (cardio) | 75k × 58 | 5.6–9.4 s | 84.8–207.3 s | **14–22×** |
+| CHF (cardio) | tens of thousands × several dozen | 5.6–9.4 s | 84.8–207.3 s | **14–22×** |
 | SEER breast | 190k × 17 | 7.0 s | 81.6 s | **11.6×** |
 
 n is the training set. On the held-out patients, scored with the same C-index,

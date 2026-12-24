@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fitting on many cores is faster than in 0.13.0. When two splits were
   too close for floating point, 0.13.0 compared them in Python, one
   thread at a time. Small nodes now do this in compiled code.
-  On a cohort of 75,278 patients and 58 features (100 trees, 32 threads),
+  On a clinical cohort of tens of thousands of patients (100 trees, 32 threads),
   fitting took 4.5 s in 0.12.0, 6.5 s in 0.13.0 and now takes 4.4 s. The
   predictions are identical to 0.13.0.
 
@@ -1365,8 +1365,7 @@ the same kind of problem across the package.
   `predicted` and the score `predict_oob_risk` already returned. The 0.10
   default, the cause-specific cumulative hazard summed over the grid, remains
   available as `kind="integrated_chf"`; its docstring had wrongly said it
-  mirrored randomForestSRC. On two clinical cohorts (18,820 and 47,612
-  held-out patients) the new default ranked patients better under both the
+  mirrored randomForestSRC. On two clinical cohorts the new default ranked patients better under both the
   weighted and unweighted C-index; risk scores and `score()` values change.
 
 ### Documentation
@@ -1777,7 +1776,7 @@ large speedup to the forest's cause-specific TreeSHAP (SUN-74).
   baseline are cached on the (flattened) tree so repeated `shap_values`
   calls don't recompute them. Measured ~14× on an 80-tree depth-15 forest
   (n_test = 500: 171 s → 12 s); the gain grows with tree size and with how
-  few `times=` are requested — on the trees in a real 75 k-row, 500-tree
+  few `times=` are requested — on the trees in a real 500-tree
   CHF model (~25 k leaves each) the prior implementation was ~7.8 s/row.
 - The `shap_explain` example (`examples/shap_explain.py`) is now an
   interactive marimo notebook (still a plain, git-friendly `.py`) with
@@ -1924,7 +1923,7 @@ feature (SUN-42); ships ahead of SHAP support (SUN-43).
 
 Performance + scope expansion. Single-machine fit is ~6–7× faster than
 0.1.2 on real EHR-shaped data; cross-library speedup vs randomForestSRC
-is now anchored on real-cohort matched-pair benchmarks (CHF n=75k,
+is now anchored on real-cohort matched-pair benchmarks (CHF and
 SEER n=238k) instead of synthetic Gaussian data.
 
 ### Added
@@ -1940,7 +1939,7 @@ SEER n=238k) instead of synthetic Gaussian data.
     (`validation/comparisons/seer_path_b.py`,
     `_seer_path_b_rfsrc.R`, `validation/gen_seer_breast.py`,
     `validation/comparisons/SEER_README.md`).
-  - n75k path-b matched-pair (CHF cohort, n=75 278 / p=58),
+  - CHF path-b matched-pair (a CHF cohort of tens of thousands of patients),
     reproducible across mac M4 / i7-WSL2 / HPC Xeon.
 - `bench/` subtree: aligned vs-rfSRC reference benchmark scripts
   (R + Python) and results CSV.
@@ -2052,7 +2051,7 @@ Initial public release. Pre-alpha; API may change before 1.0.
 ### Performance (v0.1 reference workload)
 
 Same-machine benchmark, real CHF cohort with HF/death competing risks
-(n=75 000, p=58, ntree=100, 24-thread CPU): comprisk **22.5 s** vs
+(tens of thousands of patients, ntree=100, 24-thread CPU): comprisk **22.5 s** vs
 randomForestSRC 111.7 s = **4.96× faster** at tied HF Harrell C-index
 (0.8642 vs 0.8643). Apples-to-apples vs rfSRC's best `ntime` config:
 **6.13× faster**. UKB-scale feasibility check (n=1 000 000) completes in
